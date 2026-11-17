@@ -18,7 +18,7 @@
 
 namespace mediaflow::core {
 
-using ClipId = std::uint64_t;
+using SourceId = std::uint64_t;
 using Timestamp = std::chrono::nanoseconds;
 
 // 时间线上的一个片段。
@@ -29,6 +29,10 @@ using Timestamp = std::chrono::nanoseconds;
 struct Clip {
   ClipId id = 0;
   TrackId track = 0;
+  // 素材来源标识：同一轨道的相邻片段可引用不同来源，由链内解码会话切换（design D3）。
+  SourceId source = 0;
+  // 图层序号：合成按 (layer, track, clip_id) 升序确定全序（design D4）。
+  std::uint32_t layer = 0;
   Timestamp timeline_start{0};
   Timestamp source_in{0};
   Timestamp source_out{0};

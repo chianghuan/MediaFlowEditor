@@ -22,11 +22,14 @@ add_executable(mediaflow_unit_tests
   unit/frame_allocator_test.cpp
   unit/frame_ref_test.cpp
   unit/flow_test.cpp
+  unit/flow_compiler_test.cpp
   unit/lifecycle_test.cpp
   unit/platform_queue_executor_test.cpp
   unit/renderer_test.cpp
   unit/timer_executor_test.cpp
   unit/token_admission_test.cpp
+  unit/token_pump_test.cpp
+  unit/track_join_test.cpp
   unit/thread_name_test.cpp
   unit/video_decoder_test.cpp
 )

@@ -8,9 +8,12 @@ add_library(mediaflow_core STATIC
   runtime/buffer_pool.cpp
   runtime/flow.cpp
   runtime/flow_builder.cpp
+  runtime/flow_compiler.cpp
   runtime/lifecycle.cpp
   runtime/stage.cpp
   runtime/token_admission.cpp
+  runtime/token_pump.cpp
+  runtime/track_join.cpp
   timeline/timeline.cpp
   timeline/frame_table.cpp
   timeline/frame_cursor.cpp

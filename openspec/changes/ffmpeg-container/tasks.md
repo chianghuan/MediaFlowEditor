@@ -22,7 +22,8 @@
 ## 3. 时间基与参数集
 
 - [ ] 3.1 新增 `ffmpeg/time_base.hpp/.cpp`：`AVRational ↔ nanoseconds` 双向换算，`AV_NOPTS_VALUE` 走兜底并在 trace 记录一次。验证：单测覆盖 `1/1000`、`1/90000`、负时间戳、`AV_NOPTS_VALUE` 四类输入，换算往返误差不超过一个刻度。
-- [ ] 3.2 新增 `ffmpeg/parameter_sets.hpp/.cpp`：优先解析 `codecpar->extradata`（AVCC/HVCC）分段为 `[SPS,PPS]` 或 `[VPS,SPS,PPS]`，extradata 为空时扫描首个关键帧的 AnnexB 起始码提取。验证：单测对两种来源的样本输出相同的分段序列与顺序，且带内来源的包被标记偏移。
+- [ ] 3.2 新增 `ffmpeg/timestamp_unwrapper.hpp/.cpp`：每流独立展开原始 DTS（原点归一、模回绕、按 DTS 跟踪、不连续阈值与重基），输出 0 起严格递增的纳秒时间。验证：单测覆盖 33 位回绕、32 位微秒回绕、编码器重置为 0、负起点四类输入，断言展开后 DTS 严格递增且回绕处无回退；纪元用例断言首包归一到 0。
+- [ ] 3.3 新增 `ffmpeg/parameter_sets.hpp/.cpp`：优先解析 `codecpar->extradata`（AVCC/HVCC）分段为 `[SPS,PPS]` 或 `[VPS,SPS,PPS]`，extradata 为空时扫描首个关键帧的 AnnexB 起始码提取。验证：单测对两种来源的样本输出相同的分段序列与顺序，且带内来源的包被标记偏移。
 
 ## 4. MultiStreamReader（共享多流读取）
 

@@ -1,0 +1,357 @@
+#include <chrono>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "mediaflow/core/coroutine/sync_wait.hpp"
+#include "mediaflow/core/executor/inline_executor.hpp"
+#include "mediaflow/core/runtime/flow_compiler.hpp"
+#include "support/test_framework.hpp"
+
+namespace {
+
+using mediaflow::core::BufferHandle;
+using mediaflow::core::Clip;
+using mediaflow::core::ClipId;
+using mediaflow::core::Executor;
+using mediaflow::core::FlowBuilder;
+using mediaflow::core::FlowCompiler;
+using mediaflow::core::FlowError;
+using mediaflow::core::FlowUpdateResult;
+using mediaflow::core::FrameBufferPool;
+using mediaflow::core::FrameRef;
+using mediaflow::core::InlineExecutor;
+using mediaflow::core::Stage;
+using mediaflow::core::StageResult;
+using mediaflow::core::StageStatus;
+using mediaflow::core::Task;
+using mediaflow::core::Timeline;
+using mediaflow::core::Token;
+using mediaflow::core::TrackId;
+using mediaflow::core::byte_buffer_traits;
+
+FrameBufferPool& test_frame_pool() {
+  static FrameBufferPool pool(byte_buffer_traits(sizeof(int)), 16);
+  return pool;
+}
+
+FrameRef make_frame(int value) {
+  BufferHandle handle = test_frame_pool().acquire();
+  *handle.as<int>() = value;
+  return FrameRef(std::move(handle));
+}
+
+Clip make_clip(ClipId id, TrackId track, int start_ms) {
+  Clip clip;
+  clip.id = id;
+  clip.track = track;
+  clip.timeline_start = std::chrono::milliseconds(start_ms);
+  clip.source_in = std::chrono::milliseconds(0);
+  clip.source_out = std::chrono::milliseconds(1000);
+  return clip;
+}
+
+// 链上的占位阶段：无上游时产出携带轨道值的帧，有上游时透传上游结果。
+// 阶段与持有它的解码资源实例同寿命，指针不变即资源复用。
+class ChainStage final : public Stage {
+ public:
+  ChainStage(std::string_view name, Executor& executor, int value)
+      : Stage(name, executor), value_(value) {}
+
+  int calls = 0;
+
+ protected:
+  Task<StageResult> on_execute(const Token& token) override {
+    ++calls;
+    if (inputs().empty()) {
+      co_return StageResult::success(make_frame(value_));
+    }
+    co_return co_await execute_input(0, token);
+  }
+
+ private:
+  int value_;
+};
+
+// 记录拉取顺序的合成阶段。
+class RecordingCompositor final : public Stage {
+ public:
+  RecordingCompositor(std::string_view name, Executor& executor) : Stage(name, executor) {}
+
+  std::vector<int> received_values;
+
+ protected:
+  Task<StageResult> on_execute(const Token& token) override {
+    received_values.clear();
+    for (std::size_t index = 0; index < inputs().size(); ++index) {
+      const StageResult result = co_await execute_input(index, token);
+      if (result.status == StageStatus::ok && result.frame.valid()) {
+        received_values.push_back(*result.frame.as<int>());
+      } else {
+        received_values.push_back(-1);
+      }
+    }
+    co_return StageResult::success(make_frame(1000));
+  }
+};
+
+struct FactoryLog {
+  std::vector<TrackId> created_tracks;
+  std::vector<Stage*> terminals;
+  std::vector<TrackId> compositor_tracks;
+};
+
+// 驱动一个 token，返回合成阶段按输入顺序看到的结果值。
+std::vector<int> execute_once(FlowCompiler& compiler) {
+  Token token;
+  token.timeline_ts = std::chrono::milliseconds(10);
+  const StageResult result = mediaflow::core::sync_wait(compiler.flow().execute(token));
+  EXPECT_EQ(result.status, StageStatus::ok);
+  const auto* compositor = static_cast<const RecordingCompositor*>(compiler.compositor());
+  return compositor != nullptr ? compositor->received_values : std::vector<int>{};
+}
+
+}  // namespace
+
+TEST(FlowCompiler, BuildsOneChainPerTrackFeedingCompositor) {
+  InlineExecutor executor;
+  Timeline timeline;
+  // 乱序添加：轨道 2 先出现，轨道 0 有两个片段（跨越不同时间段）。
+  ASSERT_TRUE(timeline.add_clip(make_clip(1, 2, 0)).ok());
+  ASSERT_TRUE(timeline.add_clip(make_clip(2, 0, 0)).ok());
+  ASSERT_TRUE(timeline.add_clip(make_clip(3, 1, 0)).ok());
+  ASSERT_TRUE(timeline.add_clip(make_clip(4, 0, 1000)).ok());
+
+  FactoryLog log;
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        const int value = static_cast<int>(track);
+        auto& source = builder.add_stage<ChainStage>("track-source", executor, value);
+        auto& output = builder.add_stage<ChainStage>("track-output", executor, value);
+        if (builder.connect(source, output) != FlowError::none) {
+          return nullptr;
+        }
+        log.created_tracks.push_back(track);
+        log.terminals.push_back(&output);
+        return &output;
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        log.compositor_tracks = tracks;
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  FlowUpdateResult compiled = compiler.compile(timeline);
+  ASSERT_TRUE(compiled.ok());
+
+  // 每条轨道只编译一次，即使它包含多个片段；顺序为 TrackId 升序。
+  EXPECT_EQ(compiled.tracks, (std::vector<TrackId>{0, 1, 2}));
+  EXPECT_EQ(compiled.created_tracks, static_cast<std::size_t>(3));
+  EXPECT_EQ(compiled.reused_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(log.created_tracks, (std::vector<TrackId>{0, 1, 2}));
+  EXPECT_EQ(log.compositor_tracks, (std::vector<TrackId>{0, 1, 2}));
+
+  // 每轨两条链阶段的链 + 一个合成阶段。
+  EXPECT_EQ(compiler.flow().stage_count(), static_cast<std::size_t>(7));
+  ASSERT_TRUE(compiler.compositor() != nullptr);
+  EXPECT_EQ(compiler.flow().output(), compiler.compositor());
+  EXPECT_EQ(compiled.compositor, compiler.compositor());
+
+  // 三条轨道各自独立成链，末端按轨道升序汇入合成阶段。
+  ASSERT_EQ(log.terminals.size(), static_cast<std::size_t>(3));
+  EXPECT_NE(log.terminals[0], log.terminals[1]);
+  EXPECT_NE(log.terminals[1], log.terminals[2]);
+  EXPECT_NE(log.terminals[0], log.terminals[2]);
+  const auto& compositor_inputs = compiler.compositor()->inputs();
+  ASSERT_EQ(compositor_inputs.size(), static_cast<std::size_t>(3));
+  EXPECT_EQ(compositor_inputs[0], log.terminals[0]);
+  EXPECT_EQ(compositor_inputs[1], log.terminals[1]);
+  EXPECT_EQ(compositor_inputs[2], log.terminals[2]);
+
+  // 一个 token 依次驱动三条链并在合成阶段汇合。
+  const std::vector<int> values = execute_once(compiler);
+  EXPECT_EQ(values, (std::vector<int>{0, 1, 2}));
+}
+
+TEST(FlowCompiler, EmptyTimelineProducesCompositorOnly) {
+  InlineExecutor executor;
+  Timeline timeline;
+
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        EXPECT_EQ(tracks.size(), static_cast<std::size_t>(0));
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  const FlowUpdateResult compiled = compiler.compile(timeline);
+  ASSERT_TRUE(compiled.ok());
+  EXPECT_EQ(compiled.tracks.size(), static_cast<std::size_t>(0));
+  EXPECT_EQ(compiler.flow().stage_count(), static_cast<std::size_t>(1));
+  EXPECT_EQ(compiler.flow().output(), compiler.compositor());
+  EXPECT_TRUE(compiler.compositor()->inputs().empty());
+
+  Token token;
+  const StageResult result = mediaflow::core::sync_wait(compiler.flow().execute(token));
+  EXPECT_EQ(result.status, StageStatus::ok);
+}
+
+TEST(FlowCompiler, ReportsTrackFactoryFailure) {
+  InlineExecutor executor;
+  Timeline timeline;
+  ASSERT_TRUE(timeline.add_clip(make_clip(1, 4, 0)).ok());
+
+  FlowCompiler compiler(
+      [](FlowBuilder&, TrackId) -> Stage* { return nullptr; },
+      [&](FlowBuilder& builder, const std::vector<TrackId>&) -> Stage* {
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  const FlowUpdateResult compiled = compiler.compile(timeline);
+  EXPECT_FALSE(compiled.ok());
+  EXPECT_EQ(compiled.error, FlowError::unknown_stage);
+  EXPECT_TRUE(compiled.compositor == nullptr);
+  EXPECT_TRUE(compiler.flow().empty());
+}
+
+TEST(FlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
+  InlineExecutor executor;
+  FactoryLog log;
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        const int value = static_cast<int>(track);
+        auto& source = builder.add_stage<ChainStage>("track-source", executor, value);
+        auto& output = builder.add_stage<ChainStage>("track-output", executor, value);
+        if (builder.connect(source, output) != FlowError::none) {
+          return nullptr;
+        }
+        log.created_tracks.push_back(track);
+        log.terminals.push_back(&output);
+        return &output;
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        log.compositor_tracks = tracks;
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  Timeline initial;
+  ASSERT_TRUE(initial.add_clip(make_clip(1, 0, 0)).ok());
+  ASSERT_TRUE(initial.add_clip(make_clip(2, 1, 0)).ok());
+  ASSERT_TRUE(initial.add_clip(make_clip(3, 2, 0)).ok());
+  ASSERT_TRUE(compiler.compile(initial).ok());
+
+  const std::vector<Stage*> original_terminals = log.terminals;
+  const std::size_t original_stage_count = compiler.flow().stage_count();
+
+  // 无关编辑：只移动轨道 0 的片段起点，轨道集合不变。
+  Timeline edited;
+  ASSERT_TRUE(edited.add_clip(make_clip(1, 0, 500)).ok());
+  ASSERT_TRUE(edited.add_clip(make_clip(2, 1, 0)).ok());
+  ASSERT_TRUE(edited.add_clip(make_clip(3, 2, 0)).ok());
+
+  const FlowUpdateResult rebuilt = compiler.compile(edited);
+  ASSERT_TRUE(rebuilt.ok());
+  EXPECT_EQ(rebuilt.created_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(rebuilt.reused_tracks, static_cast<std::size_t>(3));
+  EXPECT_EQ(rebuilt.removed_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(rebuilt.tracks, (std::vector<TrackId>{0, 1, 2}));
+
+  // 工厂未被再次调用，阶段实例与图规模保持不变。
+  EXPECT_EQ(log.created_tracks.size(), static_cast<std::size_t>(3));
+  EXPECT_EQ(compiler.flow().stage_count(), original_stage_count);
+  ASSERT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(3));
+  EXPECT_EQ(compiler.compositor()->inputs()[0], original_terminals[0]);
+  EXPECT_EQ(compiler.compositor()->inputs()[1], original_terminals[1]);
+  EXPECT_EQ(compiler.compositor()->inputs()[2], original_terminals[2]);
+
+  const std::vector<int> values = execute_once(compiler);
+  EXPECT_EQ(values, (std::vector<int>{0, 1, 2}));
+}
+
+TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
+  InlineExecutor executor;
+  FactoryLog log;
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        const int value = static_cast<int>(track);
+        auto& source = builder.add_stage<ChainStage>("track-source", executor, value);
+        auto& output = builder.add_stage<ChainStage>("track-output", executor, value);
+        if (builder.connect(source, output) != FlowError::none) {
+          return nullptr;
+        }
+        log.created_tracks.push_back(track);
+        log.terminals.push_back(&output);
+        return &output;
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        log.compositor_tracks = tracks;
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  Timeline initial;
+  ASSERT_TRUE(initial.add_clip(make_clip(1, 0, 0)).ok());
+  ASSERT_TRUE(initial.add_clip(make_clip(2, 1, 0)).ok());
+  ASSERT_TRUE(initial.add_clip(make_clip(3, 2, 0)).ok());
+  ASSERT_TRUE(compiler.compile(initial).ok());
+  const std::vector<Stage*> original_terminals = log.terminals;
+
+  // 新增轨道 3：只新建这一条链，原有三条链的阶段指针不变。
+  Timeline added;
+  ASSERT_TRUE(added.add_clip(make_clip(1, 0, 0)).ok());
+  ASSERT_TRUE(added.add_clip(make_clip(2, 1, 0)).ok());
+  ASSERT_TRUE(added.add_clip(make_clip(3, 2, 0)).ok());
+  ASSERT_TRUE(added.add_clip(make_clip(4, 3, 0)).ok());
+  const FlowUpdateResult add_result = compiler.compile(added);
+  ASSERT_TRUE(add_result.ok());
+  EXPECT_EQ(add_result.created_tracks, static_cast<std::size_t>(1));
+  EXPECT_EQ(add_result.reused_tracks, static_cast<std::size_t>(3));
+  EXPECT_EQ(add_result.removed_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(log.created_tracks.size(), static_cast<std::size_t>(4));
+  EXPECT_EQ(compiler.flow().stage_count(), static_cast<std::size_t>(9));
+  ASSERT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(4));
+  EXPECT_EQ(compiler.compositor()->inputs()[0], original_terminals[0]);
+  EXPECT_EQ(compiler.compositor()->inputs()[1], original_terminals[1]);
+  EXPECT_EQ(compiler.compositor()->inputs()[2], original_terminals[2]);
+  EXPECT_EQ(compiler.compositor()->inputs()[3], log.terminals[3]);
+  EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2, 3}));
+
+  // 删除轨道 1：只移除该链，其余链与合成阶段复用。
+  Timeline removed;
+  ASSERT_TRUE(removed.add_clip(make_clip(1, 0, 0)).ok());
+  ASSERT_TRUE(removed.add_clip(make_clip(3, 2, 0)).ok());
+  ASSERT_TRUE(removed.add_clip(make_clip(4, 3, 0)).ok());
+  const FlowUpdateResult remove_result = compiler.compile(removed);
+  ASSERT_TRUE(remove_result.ok());
+  EXPECT_EQ(remove_result.created_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(remove_result.reused_tracks, static_cast<std::size_t>(3));
+  EXPECT_EQ(remove_result.removed_tracks, static_cast<std::size_t>(1));
+  EXPECT_EQ(remove_result.tracks, (std::vector<TrackId>{0, 2, 3}));
+  EXPECT_EQ(compiler.flow().stage_count(), static_cast<std::size_t>(7));
+  ASSERT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(3));
+  EXPECT_EQ(compiler.compositor()->inputs()[0], original_terminals[0]);
+  EXPECT_EQ(compiler.compositor()->inputs()[1], original_terminals[2]);
+  EXPECT_EQ(compiler.compositor()->inputs()[2], log.terminals[3]);
+  EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 2, 3}));
+
+  // 重新加回轨道 1：新建该链，并按 TrackId 升序重接输入顺序。
+  Timeline restored;
+  ASSERT_TRUE(restored.add_clip(make_clip(1, 0, 0)).ok());
+  ASSERT_TRUE(restored.add_clip(make_clip(2, 1, 0)).ok());
+  ASSERT_TRUE(restored.add_clip(make_clip(3, 2, 0)).ok());
+  ASSERT_TRUE(restored.add_clip(make_clip(4, 3, 0)).ok());
+  const FlowUpdateResult restore_result = compiler.compile(restored);
+  ASSERT_TRUE(restore_result.ok());
+  EXPECT_EQ(restore_result.created_tracks, static_cast<std::size_t>(1));
+  EXPECT_EQ(restore_result.reused_tracks, static_cast<std::size_t>(3));
+  EXPECT_EQ(restore_result.tracks, (std::vector<TrackId>{0, 1, 2, 3}));
+  EXPECT_EQ(log.created_tracks.size(), static_cast<std::size_t>(5));
+  ASSERT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(4));
+  EXPECT_EQ(compiler.compositor()->inputs()[0], original_terminals[0]);
+  EXPECT_EQ(compiler.compositor()->inputs()[1], log.terminals[4]);  // 重建的轨道 1
+  EXPECT_EQ(compiler.compositor()->inputs()[2], original_terminals[2]);
+  EXPECT_EQ(compiler.compositor()->inputs()[3], log.terminals[3]);
+  EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2, 3}));
+}

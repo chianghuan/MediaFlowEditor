@@ -39,6 +39,13 @@ class Flow {
 
   FlowError validate() const noexcept;
 
+  // 增量更新用：断开该阶段作为上游的全部连接并释放其所有权；若是输出则清空输出。
+  void remove_stage(Stage& stage);
+
+  // 增量更新用：重设下游阶段的上游集合，顺序即后续拉取/汇合顺序。
+  // 重新连接既有阶段实例，不重建阶段。
+  FlowError set_inputs(Stage& downstream, const std::vector<Stage*>& upstreams);
+
  private:
   friend class FlowBuilder;
 

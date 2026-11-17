@@ -1,5 +1,6 @@
 #include "mediaflow/core/runtime/flow.hpp"
 
+#include <algorithm>
 #include <unordered_set>
 #include <utility>
 
@@ -61,6 +62,46 @@ FlowError Flow::validate() const noexcept {
 
 void Flow::add_stage(std::unique_ptr<Stage> stage) {
   stages_.push_back(std::move(stage));
+}
+
+void Flow::remove_stage(Stage& stage) {
+  for (auto& candidate : stages_) {
+    if (candidate.get() == &stage) {
+      continue;
+    }
+    auto& inputs = candidate->inputs_;
+    inputs.erase(std::remove(inputs.begin(), inputs.end(), &stage), inputs.end());
+  }
+  if (output_ == &stage) {
+    output_ = nullptr;
+  }
+  stages_.erase(std::remove_if(stages_.begin(), stages_.end(),
+                               [&stage](const std::unique_ptr<Stage>& candidate) {
+                                 return candidate.get() == &stage;
+                               }),
+                stages_.end());
+}
+
+FlowError Flow::set_inputs(Stage& downstream, const std::vector<Stage*>& upstreams) {
+  if (!owns(downstream)) {
+    return FlowError::unknown_stage;
+  }
+
+  std::unordered_set<const Stage*> seen;
+  for (const Stage* upstream : upstreams) {
+    if (upstream == nullptr || !owns(*upstream)) {
+      return FlowError::unknown_stage;
+    }
+    if (upstream == &downstream || depends_on(*upstream, downstream)) {
+      return FlowError::cycle;
+    }
+    if (!seen.insert(upstream).second) {
+      return FlowError::duplicate_input;
+    }
+  }
+
+  downstream.inputs_ = upstreams;
+  return FlowError::none;
 }
 
 FlowError Flow::connect(Stage& upstream, Stage& downstream) {

@@ -11,6 +11,7 @@ namespace mediaflow::core {
 
 using TokenId = std::uint64_t;
 using TrackId = std::uint32_t;
+using ClipId = std::uint64_t;
 
 enum class OutputKind {
   playback,

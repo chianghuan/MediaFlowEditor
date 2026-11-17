@@ -1,0 +1,73 @@
+#pragma once
+
+// clock-paced token 泵（design D5/D6/D10）。
+//
+// 职责边界：只做「取槽位 -> 向时钟要时间 -> 发放 token -> 移交槽位」。
+// 执行、呈现与写出由下游输出阶段负责；slot 随 token 一并移交，下游以 RAII
+// 归还，因此取消、异常与丢弃路径都不会泄漏槽位。
+//
+// 背压：在途 token 数由 TokenAdmission 的固定容量约束；无空槽时播放态直接丢帧，
+// 绝不阻塞时钟。warmup 预卷先填 capacity-1 个在途 token，避免开播瞬间逐帧等待。
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+#include "mediaflow/core/runtime/clock_source.hpp"
+#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/token_admission.hpp"
+
+namespace mediaflow::core {
+
+struct TokenPumpConfig {
+  OutputKind output_kind = OutputKind::playback;
+  double speed = 1.0;
+  std::uint64_t epoch = 0;
+  std::vector<TrackId> active_tracks;
+  // 迟到判定预算；为 0 时取时钟的 frame_interval（D5：超时一帧间隔）。
+  std::chrono::nanoseconds deadline_budget{0};
+};
+
+class TokenPump {
+ public:
+  // 下游接收 token 及其槽位租约；租约所有权随参数转移，由接收方负责释放。
+  using TokenIssuer = std::function<void(Token token, TokenAdmission::Slot slot)>;
+
+  TokenPump(TokenAdmission& admission, const ClockSource& clock, TokenIssuer issuer);
+
+  TokenPump(const TokenPump&) = delete;
+  TokenPump& operator=(const TokenPump&) = delete;
+
+  // 启动一次播放会话并执行 warmup 预卷：立即发放 capacity-1 个 token，
+  // 不等待其完成。返回实际发放数量；重复调用返回 0。
+  std::size_t start(const TokenPumpConfig& config);
+
+  // 时钟前进一帧：尝试发放下一个 token。未启动、已停止或准入关闭时返回 false。
+  // 无空槽时丢帧：帧序号前进、dropped 增加，但不阻塞调用方。
+  bool pump();
+
+  void stop() noexcept;
+  bool running() const noexcept { return running_; }
+
+  TokenId next_index() const noexcept { return next_index_; }
+  std::size_t issued() const noexcept { return issued_; }
+  std::size_t dropped() const noexcept { return dropped_; }
+
+ private:
+  Token make_token() const;
+  bool issue_one();
+
+  TokenAdmission& admission_;
+  const ClockSource& clock_;
+  TokenIssuer issuer_;
+  TokenPumpConfig config_;
+  TokenId next_index_ = 0;
+  std::size_t issued_ = 0;
+  std::size_t dropped_ = 0;
+  bool started_ = false;
+  bool running_ = false;
+};
+
+}  // namespace mediaflow::core

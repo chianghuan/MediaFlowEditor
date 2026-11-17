@@ -21,8 +21,15 @@ class FlowBuilder {
  public:
   FlowBuilder() = default;
 
+  // 接管既有图，用于增量重建：阶段实例与解码资源随图原样保留。
+  explicit FlowBuilder(Flow flow) noexcept : flow_(std::move(flow)) {}
+
   FlowBuilder(const FlowBuilder&) = delete;
   FlowBuilder& operator=(const FlowBuilder&) = delete;
+
+  // 编辑期访问：用于移除阶段、重设连接与读取已建阶段。
+  Flow& flow() noexcept { return flow_; }
+  const Flow& flow() const noexcept { return flow_; }
 
   template <class StageType, class... Args>
   StageType& add_stage(Args&&... args) {

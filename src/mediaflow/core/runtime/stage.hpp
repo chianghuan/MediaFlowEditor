@@ -9,6 +9,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/executor/executor.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
+#include "mediaflow/core/runtime/layer_sample.hpp"
 #include "mediaflow/core/runtime/token.hpp"
 
 namespace mediaflow::core {
@@ -23,21 +24,35 @@ enum class StageStatus {
 enum class StageError {
   none,
   invalid_flow,
+  too_many_samples,
 };
 
 struct StageResult {
   StageStatus status = StageStatus::missing;
   FrameRef frame;
+  // 轨道结果：每 token 最多 kMaxLayerSamples 个图层样本；单帧阶段忽略此字段。
+  std::vector<LayerSample> samples;
   StageError error = StageError::none;
 
   static StageResult success(FrameRef frame) {
-    return StageResult{StageStatus::ok, std::move(frame), StageError::none};
+    return StageResult{StageStatus::ok, std::move(frame), {}, StageError::none};
+  }
+
+  // 轨道链输出。样本数超出上限属于契约破坏，显式失败而非静默截断。
+  static StageResult success(std::vector<LayerSample> samples) {
+    if (samples.size() > kMaxLayerSamples) {
+      return failed(StageError::too_many_samples);
+    }
+    StageResult result;
+    result.status = StageStatus::ok;
+    result.samples = std::move(samples);
+    return result;
   }
 
   static StageResult missing() { return {}; }
 
   static StageResult failed(StageError error) {
-    return StageResult{StageStatus::failed, {}, error};
+    return StageResult{StageStatus::failed, {}, {}, error};
   }
 };
 

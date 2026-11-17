@@ -17,6 +17,7 @@
 - 不实现视频/音频具体阶段（属 video/audio 各 change）。
 - 不实现 Transport 与时钟源实体（属 playback-sync；本 change 的 pump 只消费「取时间」接口）。
 - 不实现按素材原始 pts 驱动 token 的模式（byPts），只保留时钟源扩展点。
+- 不实现缩略图批处理：缩略图是独立编译的第三张图，不得复用播放图或在播放图上并发 token（属 video-decode-pipeline）。
 
 ## Decisions
 
@@ -52,11 +53,15 @@ Task<FrameRef> execute(const Token& tok);
 
 - 拓扑按轨道持久，节点对象与解码器实例复用，不按帧重建。
 - token 到达时查询「该时刻哪些轨道有素材」，无素材轨道返回 empty 结果。
-- 转场区间内单轨需要两个 clip，此时 track 内再分裂为 A/B 子链 + alpha。
+- 转场区间内单轨需要两个 clip，此时 track 内返回两个图层样本（A/B + alpha），链结构不分裂。
+- 同一轨道可承载不同来源的片段；来源切换由链内的 demux/解码会话处理，不新增链、不重建拓扑。
+- 预热不越过 token：链内可提前打开下一个来源的容器/索引（L0）并 configure 解码器（L1），但**不得在没有 token 的情况下解出帧**（L2），否则违反 D5 的投机预取 Non-Goal。
+- 解码会话是全局稀缺资源：链数为轨道数，但活跃会话数 SHALL 受 `min(平台硬限 − 预留, 内存预算 / 单会话估算)` 约束；预算不足时退化为边界切换（只做 L0 或不做预热），正确性不变。转场需要两路来源同时出帧，预算须为其预留。
+- 转场优先于预热：多条轨道同时处于转场（跨轨叠加）时，每轨的两路会话优先保留；预算不足时先撤销预热会话，再按边界时间放弃预热，不得因预热挤占转场。转场会话不可被预热抢占。
 
-理由：避免每帧建图的开销；动态部分只保留必要的查询。
+理由：避免每帧建图的开销；动态部分只保留必要的查询。按来源分链会让空闲会话数随素材数量增长，突破硬件解码会话上限，因此会话按预算临时持有而非按链常驻。
 
-备选：每帧实例化子图（灵活但对象与解码器创建成本高，尤其硬解实例）——否决。
+备选：每帧实例化子图（灵活但对象与解码器创建成本高，尤其硬解实例）——否决。每来源一条常驻会话的链（预热最直接，但峰值会话数不可控）——否决，仅在会话可懒绑定并池化时才可重新评估。
 
 ### D4: 多轨扇出与有序汇合
 
@@ -68,16 +73,17 @@ Driver --tok-->|--> track B chain --+--> [Compositor] --> [Sink] --> release slo
 
 - fan-out 为每条活动轨道派生共享 epoch/deadline 的子 token。
 - 各轨链作为独立协程在调度器上并行（解码挂起时线程不空转）。
-- Compositor 用 `when_all` 等待全部子结果，但 GPU 合成 pass 必须按图层顺序串行：并行产出、有序消费。
+- 轨道结果是「图层样本列表」而非单帧：每 token 最多 2 个样本（转场 A/B），每个样本携带 `FrameRef` 与 `layer / alpha / 变换`。图层属于 clip，因此同一轨道可产出不同图层的样本。
+- Compositor / EffectStage 用 `when_all` 等待全部轨道结果，但 GPU 合成 pass 必须串行：并行产出、按 `(layer, track, clip_id)` **全序**排序后消费。连接顺序只作 tie-break，不再等同于渲染顺序。
 - 结果携带 `missing | failed | ok` 语义：单轨失败不得整帧丢弃，使用占位/上一帧策略，策略显式定义在节点层。
 
 ### D5: 背压 = token 槽位，不是队列
 
-固定 K 个槽位：driver 只有取到空槽才能产生 token，sink 呈现完成后释放槽位。内存上界 = `K × 活动轨道数 × 单帧尺寸`。
+固定 K 个槽位：driver 只有取到空槽才能产生 token，sink 呈现完成后释放槽位。内存上界 = `K × 活动轨道数 × 单帧尺寸`（在途帧）+ `活跃及预热解码会话数 × 单会话缓冲`。
 
 - 播放态：`K = 2..3`，超时未就绪即丢帧（按 deadline 判定），绝不阻塞播放时钟。
 - 导出态：`K = 流水线深度`，不丢帧，帧按 pts 排序后由 muxer 串行写出。
-- 槽位/窗口深度同时就是预取深度：帧 n 呈现时 `n+1..n+K-1` 在途解码，不引入独立的预取机制；投机预取（无 token 驱动的预解码）为 Non-Goal，真机数据证明需要时再评估 token 优先级机制。
+- 槽位/窗口深度同时就是预取深度：帧 n 呈现时 `n+1..n+K-1` 在途解码，不引入独立的预取机制；投机预取（无 token 驱动的预解码）为 Non-Goal，真机数据证明需要时再评估 token 优先级机制。会话预热（L0/L1）不产出帧、不占槽位，因此不在此限制内。
 - 启动时 pump 进入 warmup 预卷相位：先填充 `K-1` 个在途 token 再开始呈现，避免开播瞬间逐帧等待。
 
 ### D6: 时钟与传输分离，pump 只消费时间接口
@@ -88,6 +94,8 @@ Transport { playhead, speed, epoch, state } -> IClockSource -> emit token(timeli
 
 - driver 只负责「取槽位 → 向 ClockSource 要时间 → 发放 token」，不承担时钟职责。
 - 本期接入固定间隔时钟（`t = n / fps`，纯计算）；`SourcePtsClock`（byPts）为预留实现位，需要 `peekNextPts()` 且与 demux 预读缓冲共享，本期不实现（其 Transport/时钟实体属 playback-sync change）。
+- 帧时刻必须按帧独立计算：`t(n) = floor(n × den × 10^9 / num)`（有理帧率）。不得用截断后的帧间隔累加——30fps 的 33'333'333ns 间隔在 10s 处已短 100ns，会让边界处的片段/帧选择落到上一帧。
+- 时间值用 int64 纳秒，表示范围约 ±292 年，远超任何时间线；实现用商余分解，避免 `n × 10^9` 这类会提前溢出的中间乘积。
 
 备选：driver 内置 fps 计时。切换 byPts 时必须改 driver 内部，耦合过深——否决。
 
@@ -101,6 +109,7 @@ Transport { playhead, speed, epoch, state } -> IClockSource -> emit token(timeli
 
 - token 解析经时间映射纯函数：`timeline t -> 活动 clip -> clip-local t' = warp(t) -> source pts`。
 - 映射实现由 timeline-mapping change 提供，本层只消费其结果；「选哪一帧」属于 Source 节点职责。
+- 源时间由容器层保证：0 起、单调、已展开（含 PTS 模回绕与编码器重启）；本层与 `warp()` 不做回绕补偿，也不接受负值或纪元绝对值。
 
 ### D13: 播放与导出统一靠编译源头与节点实现库，运行时为两张图
 
@@ -147,6 +156,44 @@ Transport { playhead, speed, epoch, state } -> IClockSource -> emit token(timeli
 - 非重入（运行时拒绝并发进入）会引入 A 等 B、B 等 A 的死锁风险，仅在有明确需要时启用。
 - 热路径节点不套 actor：`VideoNode` 这类节点保持无状态、纯组合的协程函数，避免每 token 一次邮箱调度与分配。
 - 跨服务调用链需加超时断言（debug 构建），用于暴露环状等待。
+
+### D18: 可观测性契约（等待归因与水位）
+
+数据面不为诊断引入缓冲：诊断信息只来自现有结构与新增计时点，未挂接采集端时全部退化为空操作。
+
+等待分段（按 token 记录，使用单调时钟）：
+
+```
+issue --+-- admit_wait --+-- upstream_wait --+-- process --+-- present_wait --+
+        |   等空槽      |   等上游/解码     |   本节点   |   等上屏/写出   |
+```
+
+- `admit_wait`：播放槽位或导出窗口的准入等待，直接反映下游消费速度。
+- `upstream_wait`：子 token 等待上游 stage 返回的时长，按 stage 归因。
+- `process`：本节点自身耗时，含 GPU fence 等待，不含等待上游。
+- `present_wait`：汇点呈现或写出阻塞的时长。
+
+样本按 stage 与 epoch 归属；seek 或速率变更后的样本不得跨 epoch 聚合。
+
+水位指标复用现有状态，只增加导出：
+
+| 缓冲 | 指标 | 来源 |
+| --- | --- | --- |
+| token 槽位 | `in_flight / capacity`、准入等待时长 | `TokenAdmission` |
+| 解码会话 | `active / prewarmed / budget`、configure 等待时长 | 链内会话管理 |
+| demux 每流队列 | 包数 / 字节数 / 总预算占用比 | `MultiStreamReader` |
+| 帧池 | `live / retained / fabricated` | `FrameBufferPool` |
+| 音频环形缓冲 | 填充帧数、欠载次数 | 设备输出阶段 |
+| 编码 / 封装 | 待写包数、dts 与 pts 偏差 | EncodeStage / MuxStage |
+
+约束：
+
+1. 默认零开销：未绑定 collector 时不采集、不分配、不格式化；计数与高水位为 O(1) 原子操作，耗时以直方图或采样导出。采集接口不得在音频回调内加锁或分配。
+2. 只观测不改行为：水位与等待时长不得参与丢帧、调度或提交顺序决策；丢帧只发生在 pump（D14 第 1 条）。
+3. 不引入 stage 间队列：现有「在途 K 个 token」即预取深度；需要跨 token 状态的节点仅允许按时间索引的窗口缓存（D14 第 2 条），并上报窗口水位。
+4. 统计不破坏确定性：开启与关闭采集必须产出相同帧序列。
+
+验收：注入固定延迟的慢节点后，指标能定位到具体 stage 与等待类型；采集开启与关闭时帧序列一致。
 
 ## Risks / Trade-offs
 
