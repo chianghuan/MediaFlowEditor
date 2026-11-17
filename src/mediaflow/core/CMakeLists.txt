@@ -1,0 +1,35 @@
+add_library(mediaflow_core STATIC
+  backend/backend_registry.cpp
+  coroutine/frame_allocator.cpp
+  executor/local_serial_queue.cpp
+  executor/serial_executor.cpp
+  executor/thread_pool_executor.cpp
+  executor/timer_executor.cpp
+  runtime/buffer_pool.cpp
+  runtime/flow.cpp
+  runtime/flow_builder.cpp
+  runtime/lifecycle.cpp
+  runtime/stage.cpp
+  runtime/token_admission.cpp
+  timeline/timeline.cpp
+  timeline/frame_table.cpp
+  timeline/frame_cursor.cpp
+  trace/trace.cpp
+  language.cpp
+  version.cpp
+)
+
+if(WIN32)
+  target_sources(mediaflow_core PRIVATE executor/thread_name_windows.cpp)
+elseif(APPLE)
+  target_sources(mediaflow_core PRIVATE executor/thread_name_apple.cpp)
+elseif(UNIX)
+  target_sources(mediaflow_core PRIVATE executor/thread_name_linux.cpp)
+else()
+  target_sources(mediaflow_core PRIVATE executor/thread_name_stub.cpp)
+endif()
+
+add_library(mediaflow::core ALIAS mediaflow_core)
+
+target_include_directories(mediaflow_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
+mediaflow_set_project_options(mediaflow_core)

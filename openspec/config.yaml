@@ -1,0 +1,32 @@
+schema: spec-driven
+
+context: |
+  项目定位：跨平台非线性剪辑（NLE）音视频编辑引擎内核，目标平台 iOS 与 Android。
+  语言标准：C++20；异步流程（解码、渲染、IO 等待）优先使用协程（coroutine）表达。
+  跨平台约束：
+    - 核心代码平台无关，不直接包含平台 SDK 头文件；平台差异只能通过能力查询暴露，禁止散落的 #ifdef。
+    - 硬件解码与平台相关渲染必须隔离在抽象接口之后，由各平台提供后端实现。
+    - 上层业务不依赖具体平台后端，通过工厂/注册机制选择实现。
+  适用范围：后续所有 proposal、design、specs、tasks 均须遵守并显式引用以上约束。
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always include a "Non-goals" section
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

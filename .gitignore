@@ -1,0 +1,22 @@
+# 构建产物
+/build/
+/out/
+compile_commands.json
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.exp
+
+# IDE / 本地配置
+.idea/
+.vs/
+.vscode/
+.trae/
+*.user
