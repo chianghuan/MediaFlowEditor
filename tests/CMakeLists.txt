@@ -6,6 +6,7 @@ add_executable(mediaflow_unit_tests
   support/test_main.cpp
   unit/audio_output_test.cpp
   unit/audio_effect_test.cpp
+  unit/cancellation_flow_test.cpp
   unit/timeline_test.cpp
   unit/frame_table_test.cpp
   unit/frame_cursor_test.cpp
@@ -16,25 +17,63 @@ add_executable(mediaflow_unit_tests
   unit/core_smoke_test.cpp
   unit/coroutine_smoke_test.cpp
   unit/coroutine_task_test.cpp
+  unit/demux_stage_test.cpp
+  unit/packet_prefetch_test.cpp
+  unit/effect_stage_test.cpp
+  unit/epoch_cancel_test.cpp
   unit/error_trace_test.cpp
+  unit/output_sink_test.cpp
   unit/executor_test.cpp
   unit/serial_executor_test.cpp
   unit/frame_allocator_test.cpp
   unit/frame_ref_test.cpp
   unit/flow_test.cpp
   unit/flow_compiler_test.cpp
+  unit/keyframe_index_test.cpp
   unit/lifecycle_test.cpp
+  unit/observability_test.cpp
   unit/platform_queue_executor_test.cpp
   unit/renderer_test.cpp
+  unit/scrub_planner_test.cpp
   unit/timer_executor_test.cpp
   unit/token_admission_test.cpp
   unit/token_pump_test.cpp
+  unit/track_fallback_test.cpp
   unit/track_join_test.cpp
   unit/thread_name_test.cpp
+  unit/upload_stage_test.cpp
   unit/video_decoder_test.cpp
+  unit/video_decode_stage_test.cpp
+  unit/source_prewarm_test.cpp
+  unit/color_convert_stage_test.cpp
+  unit/transform_stage_test.cpp
+  unit/transition_stage_test.cpp
+  unit/compositor_stage_test.cpp
+  unit/video_encode_mux_stage_test.cpp
+  unit/video_effect_stage_test.cpp
 )
 
-target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow_hal_mock)
+target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow::pipeline mediaflow_hal_mock)
 mediaflow_set_project_options(mediaflow_unit_tests)
 
+# 容器与软解码用例只在检测到 FFmpeg 时注册；无 FFmpeg 环境下核心模块测试照常运行。
+if(MEDIAFLOW_FFMPEG_FOUND)
+  target_sources(mediaflow_unit_tests PRIVATE
+    unit/encoded_packet_test.cpp
+    unit/multi_stream_reader_test.cpp
+    unit/mux_test.cpp
+    unit/parameter_sets_test.cpp
+    unit/sample_converter_test.cpp
+    unit/soft_audio_decoder_test.cpp
+    unit/soft_video_decoder_test.cpp
+    unit/time_mapping_test.cpp
+  )
+  # 容器测试直接构造原生包验证所有权；FFmpeg 头按 SYSTEM 引入，避免触发 -Werror。
+  target_include_directories(mediaflow_unit_tests SYSTEM PRIVATE ${MEDIAFLOW_FFMPEG_INCLUDE_DIRS})
+  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::ffmpeg)
+endif()
+
 add_test(NAME mediaflow_unit_tests COMMAND mediaflow_unit_tests)
+# 软解端到端用例把裸 YUV 写到这里；未设置时用例退回系统临时目录。
+set_tests_properties(mediaflow_unit_tests PROPERTIES
+  ENVIRONMENT "MEDIAFLOW_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/test_output")

@@ -1,0 +1,86 @@
+#pragma once
+
+// DemuxStage：容器解复用阶段（design D3 / 时间戳展开与不连续 / B 帧重排 / IO 与解码并行）。
+//
+// 约束：
+// 1. 只消费容器层已展开的 0 起单调纳秒时间，不处理回绕；包按解码顺序输出。
+// 2. 输出限制在配置的 [start, end) 时间范围内；范围尾部允许有界预读，
+//    避免 B 帧的呈现时间早于前一个解码顺序包而被提前丢弃。
+// 3. 不连续事件不得静默吸收：清空预读、段号递增，由解码层据此 flush。
+// 4. 预读不跨越不连续点，防止把新段的包混进旧段的预读队列。
+// 5. 取包是异步的：容器读固定在独立的 IO 执行器上预读，解码线程不被 IO 阻塞。
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+
+#include "mediaflow/core/coroutine/task.hpp"
+#include "mediaflow/core/error.hpp"
+#include "mediaflow/core/executor/executor.hpp"
+#include "mediaflow/pipeline/packet_prefetch.hpp"
+#include "mediaflow/pipeline/packet_source.hpp"
+
+namespace mediaflow::pipeline {
+
+struct DemuxRange {
+  std::chrono::nanoseconds start{0};
+  // 上界（不含）；end <= start 表示不设上界。
+  std::chrono::nanoseconds end{0};
+
+  bool bounded() const noexcept { return end > start; }
+
+  bool contains(std::chrono::nanoseconds pts) const noexcept {
+    return pts >= start && (!bounded() || pts < end);
+  }
+};
+
+class DemuxStage {
+ public:
+  struct Config {
+    hal::StreamKind kind = hal::StreamKind::video;
+    DemuxRange range{};
+    // 阶段内预读包数；0 与 1 等价（至少取到一包才能判断范围）。
+    std::size_t lookahead = 4;
+    // 异步预读缓存深度（跨 IO/解码线程的内存上界）。
+    std::size_t prefetch_capacity = 8;
+  };
+
+  // io_executor：容器读取的执行器（必须是串行 strand）；
+  // consumer_executor：取包协程的恢复执行器（通常是解码阶段所属 strand）。
+  DemuxStage(IEncodedPacketSource& source, core::Executor& io_executor,
+             core::Executor& consumer_executor, Config config);
+
+  DemuxStage(const DemuxStage&) = delete;
+  DemuxStage& operator=(const DemuxStage&) = delete;
+
+  // 下一包（解码顺序，已在范围内）；读完或越过范围返回 container_eof。
+  // 缓存未命中时挂起协程，IO 在 io_executor 上并行推进。
+  core::Task<core::Expected<SourcePacket>> next();
+
+  // 定位：清空预读、重置耗尽状态、调用源 seek，并递增段号。
+  core::Task<core::Status> seek(std::chrono::nanoseconds timeline_ts);
+
+  // 清空预读与范围尾部计数，不移动源、不改变段号。
+  void reset() noexcept;
+
+  bool exhausted() const noexcept { return exhausted_; }
+  std::uint64_t segment() const noexcept { return segment_; }
+  std::size_t pending_lookahead() const noexcept { return lookahead_.size(); }
+
+ private:
+  // 预读至 lookahead 深度，遇到不连续点即停，不跨段预读。
+  core::Task<core::Status> fill();
+
+  PacketPrefetcher prefetch_;
+  Config config_;
+
+  std::deque<SourcePacket> lookahead_;
+  std::uint64_t segment_ = 0;
+  bool exhausted_ = false;
+  bool source_eof_ = false;
+  // 范围尾部连续读到的越界包数：达到预读深度后判定为耗尽。
+  std::size_t out_of_range_tail_ = 0;
+};
+
+}  // namespace mediaflow::pipeline

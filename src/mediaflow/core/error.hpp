@@ -43,6 +43,15 @@ enum class ErrorCode : std::uint16_t {
 
   // 同步：400-499
   sync_failed = 400,
+
+  // 容器（demux / mux）：500-599
+  container_open_failed = 500,
+  container_seek_failed = 501,
+  container_read_failed = 502,
+  container_write_failed = 503,
+  mux_pts_not_monotonic = 504,
+  // 读到文件末尾是正常结束，不是失败；单独成码以区分「读完」与「读错」。
+  container_eof = 505,
 };
 
 constexpr std::string_view error_message(ErrorCode code) noexcept {
@@ -79,6 +88,18 @@ constexpr std::string_view error_message(ErrorCode code) noexcept {
       return "audio failed";
     case ErrorCode::sync_failed:
       return "sync failed";
+    case ErrorCode::container_open_failed:
+      return "container open failed";
+    case ErrorCode::container_seek_failed:
+      return "container seek failed";
+    case ErrorCode::container_read_failed:
+      return "container read failed";
+    case ErrorCode::container_write_failed:
+      return "container write failed";
+    case ErrorCode::mux_pts_not_monotonic:
+      return "mux pts is not monotonically increasing in stream";
+    case ErrorCode::container_eof:
+      return "container reached end of file";
   }
   return "unknown error";
 }

@@ -52,11 +52,20 @@ Token TokenPump::make_token() const {
   const std::chrono::nanoseconds budget =
       config_.deadline_budget.count() > 0 ? config_.deadline_budget : clock_.frame_interval();
   token.deadline = std::chrono::steady_clock::now() + budget;
+  token.cancel = config_.cancel;
   return token;
 }
 
 bool TokenPump::issue_one() {
   Token token = make_token();
+  // seek 与 set_epoch 之间存在竞态：这一拍会拿到已作废的代次。只丢这一帧，
+  // 不终止会话——取消不是终态，下一拍用新代次即可继续出帧。
+  if (token.cancelled()) {
+    ++dropped_;
+    ++next_index_;
+    return false;
+  }
+
   Expected<TokenAdmission::Slot> slot = admission_.try_acquire(token);
   if (!slot) {
     if (slot.error() == ErrorCode::shutting_down) {

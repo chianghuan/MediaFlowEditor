@@ -28,6 +28,8 @@ struct TokenPumpConfig {
   std::vector<TrackId> active_tracks;
   // 迟到判定预算；为 0 时取时钟的 frame_interval（D5：超时一帧间隔）。
   std::chrono::nanoseconds deadline_budget{0};
+  // 会话取消视图；写入每个发放的 token，默认无取消源。
+  CancelView cancel;
 };
 
 class TokenPump {
@@ -47,6 +49,13 @@ class TokenPump {
   // 时钟前进一帧：尝试发放下一个 token。未启动、已停止或准入关闭时返回 false。
   // 无空槽时丢帧：帧序号前进、dropped 增加，但不阻塞调用方。
   bool pump();
+
+  // 更新后续 token 的 epoch；seek 时由控制面在 EpochSource::seek 之后调用。
+  // 已在途 token 的失效由准入侧批量完成，pump 不追溯旧 token。
+  void set_epoch(std::uint64_t epoch) noexcept { config_.epoch = epoch; }
+
+  // 更新后续 token 的取消视图；seek / 会话切换时由控制面调用。
+  void set_cancel(CancelView cancel) noexcept { config_.cancel = cancel; }
 
   void stop() noexcept;
   bool running() const noexcept { return running_; }

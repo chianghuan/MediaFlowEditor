@@ -1,0 +1,55 @@
+#include "mediaflow/pipeline/upload_stage.hpp"
+
+#include <utility>
+
+namespace mediaflow::pipeline {
+
+namespace {
+
+using core::StageError;
+using core::StageResult;
+
+}  // namespace
+
+UploadStage::UploadStage(std::string_view name, core::Executor& executor,
+                         hal::IGpuContext& context, UploadConfig config)
+    : Stage(name, executor), context_(context), config_(config) {}
+
+core::Task<StageResult> UploadStage::on_execute(const core::Token& token) {
+  if (inputs().size() != 1) {
+    co_return StageResult::failed(StageError::invalid_flow);
+  }
+  if (token.cancelled()) {
+    co_return StageResult::cancelled();
+  }
+
+  StageResult upstream = co_await execute_input(0, token);
+  if (upstream.status != core::StageStatus::ok) {
+    co_return upstream;
+  }
+  if (!upstream.frame.valid()) {
+    co_return StageResult::missing();
+  }
+  if (token.cancelled()) {
+    co_return StageResult::cancelled();
+  }
+
+  // 零拷贝：导入描述直接引用解码载荷，不在此处创建或复制字节缓冲。
+  hal::ExternalTexture external;
+  external.native_handle = upstream.frame.payload();
+  external.kind = config_.input_kind;
+  external.format = config_.texture.format;
+  external.width = config_.texture.width;
+  external.height = config_.texture.height;
+  external.color = config_.color;
+
+  core::Expected<hal::ImportedTexture> imported = context_.import_texture(external);
+  if (!imported) {
+    // 平台不支持导入时显式失败；CPU 上传由后端对 cpu_buffer 形态负责。
+    co_return StageResult::failed(StageError::execution_failed);
+  }
+
+  co_return StageResult::success(std::move(imported.value().frame));
+}
+
+}  // namespace mediaflow::pipeline

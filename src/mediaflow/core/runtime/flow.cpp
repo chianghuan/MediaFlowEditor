@@ -32,6 +32,12 @@ bool depends_on(const Stage& start, const Stage& target) {
 
 }  // namespace
 
+void Flow::set_metrics(const Metrics* metrics) noexcept {
+  for (const auto& stage : stages_) {
+    stage->set_metrics(metrics);
+  }
+}
+
 Flow::Flow(Flow&& other) noexcept
     : stages_(std::move(other.stages_)), output_(std::exchange(other.output_, nullptr)) {}
 

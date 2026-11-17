@@ -23,18 +23,19 @@
 
 namespace mediaflow::hal {
 
-// 首版只要求 AAC-LC；后续格式在此扩展。
+// 封装器支持的音频编码。aac 由编码阶段产出；mp3 只做直通（不经本库编码）。
 enum class AudioCodec : std::uint8_t {
   aac = 0,
+  mp3 = 1,
 };
 
-// 音频流参数：由 AAC 编码阶段产出，封装阶段只透传。
-// extradata 为 AudioSpecificConfig，open 返回前由封装器复制。
+// 音频流参数：由编码阶段或读取器产出，封装阶段只透传。
+// extradata 对 AAC 为 AudioSpecificConfig，MP3 为空；open 返回前由封装器复制。
 struct AudioStreamParams {
   AudioCodec codec = AudioCodec::aac;
   std::uint32_t sample_rate = 0;
   std::uint32_t channel_count = 0;
-  std::span<const std::uint8_t> extradata;    // AudioSpecificConfig；可为空
+  std::span<const std::uint8_t> extradata;    // AAC: AudioSpecificConfig；MP3: 空
   std::chrono::nanoseconds frame_duration{0};  // 每帧样本数换算的时长
 };
 
@@ -54,10 +55,11 @@ struct MuxOptions {
 // 容器封装接口（平台无关；容器库后端实现）。
 //
 // 错误约定：
-//   - 未 open 或未写头就提交包 → not_ready
-//   - 同一流 pts 非严格递增 → invalid_argument（容器层实现映射为 mux_pts_not_monotonic）
+//   - 未 open 或未写头就提交包 → 容器写入失败错误，且不产生部分输出
+//   - 同一流 pts 非严格递增 → 乱序错误（mux_pts_not_monotonic）
 //   - 参数非法（宽高/采样率/声道为 0、stream_index 越界）→ invalid_argument
-//   - 底层库失败 → 容器写入失败错误（由具体后端定义）
+//   - 视频包声明为长度前缀但字节不是合法的长度前缀序列 → invalid_argument
+//   - 底层库失败 → 容器写入失败错误
 class IMuxer {
  public:
   IMuxer() = default;

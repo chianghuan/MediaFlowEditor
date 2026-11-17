@@ -39,6 +39,9 @@ class Flow {
 
   FlowError validate() const noexcept;
 
+  // 把采集端挂到全部阶段；nullptr 关闭。重编译后新增的阶段需重新挂接。
+  void set_metrics(const Metrics* metrics) noexcept;
+
   // 增量更新用：断开该阶段作为上游的全部连接并释放其所有权；若是输出则清空输出。
   void remove_stage(Stage& stage);
 

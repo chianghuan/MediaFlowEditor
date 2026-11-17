@@ -1,6 +1,6 @@
 # MediaFlow Flow、FlowBuilder 与 FlowCompiler
 
-本文说明运行时持久图的三层对象：`Flow`、`FlowBuilder`、`FlowCompiler`，以及它们的职责边界、增量重建规则和设计意图。协程与执行器语义请先阅读 [coroutine_executor.md](coroutine_executor.md)；阶段接口见 [stage.md](stage.md)；时间线查询与时间映射见 [timeline.md](timeline.md)。
+本文说明运行时持久图的三层对象：`Flow`、`FlowBuilder`、`FlowCompiler`，以及它们的职责边界、增量重建规则和设计意图。协程与执行器语义请先阅读 [coroutine_executor.md](coroutine_executor.md)；阶段接口见 [stage.md](stage.md)；时间线查询与时间映射见 [timeline.md](timeline.md)；拖动式 seek 的取消与解码策略见 [scrub.md](scrub.md)。
 
 源码：
 
@@ -49,6 +49,97 @@ Timeline.track 2  ->  [链内阶段 ...] -> 链末端 2  --+
 - 轨道按 `TrackId` 升序连接，这个顺序就是合成阶段 `inputs()` 的顺序。
 - 合成阶段是唯一输出汇点；空时间线也保留它，因此输出地址稳定。
 - 链内节点由工厂注入，本层不依赖具体解码、色彩或合成实现。
+
+### 2.1 运行期 DAG（含规划中的阶段）
+
+下图把当前已实现的运行时基础设施与后续 change 落地的具体阶段放在同一张逻辑图上。绿色实线为已实现，黄色虚线为规划中；播放与导出实际是两张独立编译的 `Flow` 实例，图中共用节点只表示复用同一套 Stage 实现，不代表共享实例。
+
+```mermaid
+graph LR
+  TP[TokenPump<br/>已实现]
+
+  subgraph VideoTrack["每条视频轨道：一条持久链（FlowCompiler 生成）"]
+    direction LR
+    DM[DemuxStage<br/>规划] --> VD[VideoDecodeStage<br/>规划]
+    VD --> UP[UploadStage<br/>规划]
+    UP --> CC[ColorConvertStage<br/>规划]
+    CC --> TF[TransformStage<br/>规划]
+    TF -. 可选效果 .-> FX[VideoEffectStage<br/>规划]
+    FX -.-> TR[TransitionStage<br/>规划，位置待定]
+    TF -.-> TR
+    TR --> TO[TrackOutStage<br/>规划]
+  end
+
+  subgraph VideoGraph["视频合成与汇点"]
+    CP[CompositorStage<br/>规划，继承 EffectStage]
+    PS[PreviewSinkStage<br/>规划]
+    VE[VideoEncodeStage<br/>规划]
+    MX[MuxerStage<br/>规划，导出装配层持有]
+  end
+
+  TO --> CP
+  CP -. 播放 Flow .-> PS
+  CP -. 导出 Flow .-> VE
+  VE --> MX
+  TP -. token/槽位 .-> PS
+  TP -. token/槽位 .-> VE
+
+  subgraph AudioGraph["音频：独立音频图实例（同步 render，非协程 Stage/Flow）"]
+    direction LR
+    ADM[AudioDemuxStage<br/>规划] --> ADC[AudioDecodeStage<br/>规划]
+    ADC --> RS[ResampleStage<br/>规划]
+    RS --> TS[TimeStretchStage<br/>规划]
+    TS --> AE[AudioEffectStage<br/>规划]
+    AE --> AM[AudioMixStage<br/>规划]
+    AM -. 播放音频图 .-> AO[AudioOutputStage<br/>规划]
+    AM -. 导出音频图 .-> AES[AudioExportSink<br/>规划]
+    AES --> AEN[AudioEncodeStage<br/>规划]
+    AEN --> MX
+  end
+
+  classDef done fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20;
+  classDef planned fill:#fff8e1,stroke:#b26a00,stroke-dasharray:5 3,color:#5d4037;
+  class TP done;
+  class DM,VD,UP,CC,TF,FX,TR,TO,CP,PS,VE,MX,ADM,ADC,RS,TS,AE,AM,AO,AES,AEN planned;
+```
+
+阅读这张图时注意：
+
+- 箭头从左到右表示**逻辑数据/阶段关系**；实际执行仍然是汇点向上游拉取（`PreviewSinkStage` 拉 `CompositorStage`，合成器再拉各轨道链）。
+- 每条视频链的 `TrackOutStage` 是 `CompositorStage` 的一个输入。`CompositorStage` 通过 `join_tracks()` 等齐全部轨道，再按 [stage.md](stage.md) 中的 `(layer, track, clip_id)` 全序串行消费；它应继承已实现的 `EffectStage`，但具体实现尚未落地。
+- `TransitionStage` 的计划位置在 `TransformStage` 与 `TrackOutStage` 之间，参数通道和 A/B 子链形态仍由视频合成 change 收口；图中虚线只表示计划关系，不是当前编译器的固定拓扑。
+- 播放与导出分别编译：播放视频 Flow 的汇点是 `PreviewSinkStage`，导出视频 Flow 的汇点是 `VideoEncodeStage`；两者不会在同一 `Flow` 里同时作为输出。
+- 音频图不是视频使用的协程 `Stage`/`Flow`：其节点接口为 `void render(AudioSpan out, AudioRange r)`，在音频渲染回调或预渲染线程内同步执行，禁止挂起、加锁与堆分配（见 [audio-pipeline 设计](../openspec/changes/audio-pipeline/design.md) D7）。上图音频子图只表示逻辑阶段关系，`AudioDemuxStage` 等不继承 [stage.md](stage.md) 中的 `Stage`；末端同样按播放/导出二选一。`MuxerStage` 由导出装配层持有，视频链不得独占其生命周期；视频包与音频包提交到同一个 `MuxerStage`。
+- 缩略图是第三张独立图，固定为 `DemuxStage → VideoDecodeStage → ScaleStage → ThumbnailSinkStage`，不接入合成与音频链。
+- 链内节点顺序由 `TrackChainFactory` / `CompositorFactory` 决定；上图表达的是规划组成，不是 `FlowCompiler` 硬编码的节点顺序。
+
+### 2.2 `AudioEffectStage` 的设计考量（规划）
+
+`AudioEffectStage` 是音频轨内的基础效果节点，负责增益、淡入淡出与限幅，位于 `TimeStretchStage` 之后、`AudioMixStage` 之前。它与已实现的视频 `EffectStage` **只有名字相似，没有继承关系**：
+
+| 维度 | 视频 `EffectStage`（已实现） | 音频 `AudioEffectStage`（规划） |
+| --- | --- | --- |
+| 接口形态 | `Task<StageResult> on_render(...)`，协程 | `void render(AudioSpan out, AudioRange r)`，同步 |
+| 调度位置 | 所属 `Executor` / strand | 音频渲染回调，或预渲染线程 |
+| 汇合方式 | `join_tracks()` 等齐全部上游轨道 | 单轨链内顺序执行，不跨轨汇合 |
+| 排序语义 | 按 `(layer, track, clip_id)` 全序消费 | 无渲染列表，样本区间本身有序 |
+| 实时约束 | 可 `co_await` 挂起 | 禁止挂起、加锁、堆分配 |
+| 延迟 | 不上报 | 必须上报 `effect_latency` |
+
+#### 为什么不能复用 `EffectStage`
+
+`EffectStage` 解决的是「多轨并行产出、按图层全序串行消费」。音频侧的多轨汇合发生在 `AudioMixStage`，而 `AudioEffectStage` 是单轨链内的处理节点：输入是连续样本区间，处理顺序由链结构决定，不存在需要排序的 `LayerSample` 列表。若强行为音频复刻 `EffectStage` 的汇合与排序，既没有对应的多轨输入，也会把「可挂起」这一视频契约错误地带进实时路径（D7）。两者共享的只是「固定顺序的处理阶段」这一抽象，而不是基类。
+
+#### 关键契约
+
+- **实时安全**：效果节点在音频回调路径上同步执行，回调内只允许纯计算与预先分配好的状态；不得挂起、不得加锁、不得堆分配。需要 I/O 或分配的工作放在预渲染线程，写入无锁环形缓冲后再由回调消费。
+- **延迟强制上报**：`latency` 是节点能力的一部分，参与 `audio_schedule(T) = T - (device_latency + effect_latency)`（D9）。带 look-ahead 的限幅等算法必须显式声明算法延迟；未上报导致可观测音画偏移视为缺陷。离线导出的预卷与尾部裁剪依赖这一数值。
+- **参数可重放**：增益与淡入淡出包络按 token 下发的参数轨迹求值，节点不得读取全局编辑状态，也不得自行解释 speed。参数突变或 epoch 递增时，包络与限幅器历史必须在声明的 flush 序列内重置，不得跨 epoch 复用插值状态（D14）。
+- **输出长度不变**：增益、淡入淡出、限幅都是等长处理，输出样本数恒等于输入。任何会改变长度的算法都不能塞进本节点，只能通过「声明延迟 + 预卷/裁剪」表达，否则时间线与音轨会错位。
+- **格式边界固定**：输入输出均为 planar float32。节点不处理 interleaved 布局，也不做采样率转换；planar ↔ interleaved 只在设备或离线输出边界完成一跳。
+- **不决定静音**：mute / solo 属于时间线语义，由混音阶段按区间补等长显式静音。效果节点即便在静音区间被跳过，也不得缩短输出或提前结束该轨，它只处理「传进来的样本」。
+- **播放与导出一致**：播放与导出各自持有独立的音频图实例，但共用同一个 `AudioEffectStage` 实现与同一条参数轨迹；节点内禁止按 `output_kind` 分支，相同输入与参数轨迹必须产出相同样本（确定性契约）。
+- **非目标**：不涉及具体效果算法的参数自动化、母带级处理与效果链重排；本节点只覆盖增益、淡入淡出、限幅三类基础处理。
 
 ## 3. `Flow` 接口
 

@@ -6,9 +6,14 @@ add_library(mediaflow_core STATIC
   executor/thread_pool_executor.cpp
   executor/timer_executor.cpp
   runtime/buffer_pool.cpp
+  runtime/effect_stage.cpp
+  runtime/epoch_source.cpp
+  runtime/export_sink_stage.cpp
+  runtime/preview_sink_stage.cpp
   runtime/flow.cpp
   runtime/flow_builder.cpp
   runtime/flow_compiler.cpp
+  runtime/keyframe_index.cpp
   runtime/lifecycle.cpp
   runtime/stage.cpp
   runtime/token_admission.cpp
@@ -18,6 +23,7 @@ add_library(mediaflow_core STATIC
   timeline/frame_table.cpp
   timeline/frame_cursor.cpp
   trace/trace.cpp
+  trace/metrics.cpp
   language.cpp
   version.cpp
 )

@@ -12,7 +12,14 @@
 #include <cstdint>
 #include <span>
 
+#include "mediaflow/ffmpeg/encoded_packet.hpp"
+
 namespace mediaflow::hal {
+
+// side data 类型定义与压缩包数据契约放在一起（ffmpeg/encoded_packet.hpp），
+// 这里保留 HAL 名字的别名，避免 HAL 头反向依赖 libav。
+using ffmpeg::SideDataEntry;
+using ffmpeg::SideDataType;
 
 // 色度坐标的参考原色。
 enum class ColorPrimaries : std::uint8_t {
@@ -82,23 +89,6 @@ struct HdrStaticMetadata {
   float mastering_min_luminance = 0.0F;        // 母版最小亮度，单位 nits
 
   friend bool operator==(const HdrStaticMetadata&, const HdrStaticMetadata&) noexcept = default;
-};
-
-// side data 类型。字节布局由类型自身的规范决定，本层只做透传。
-enum class SideDataType : std::uint8_t {
-  hdr_static_metadata = 0,
-  mastering_display,
-  dolby_vision_rpu,
-  dolby_vision_config,
-};
-
-// 一条 side data：类型 + 原始字节。
-//
-// 生命周期与所属压缩包的数据一致：由持有包数据的一方保证字节有效；
-// 采用薄包装的后端必须把 side data 拷贝进自有存储。
-struct SideDataEntry {
-  SideDataType type = SideDataType::hdr_static_metadata;
-  std::span<const std::uint8_t> data;
 };
 
 }  // namespace mediaflow::hal

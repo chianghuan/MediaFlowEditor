@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -43,6 +44,30 @@ TEST(ErrorCode, MessagesAreStaticAndLayered) {
   EXPECT_EQ(error_message(ErrorCode::not_registered), std::string_view("backend not registered"));
   EXPECT_EQ(error_message(ErrorCode::decode_failed), std::string_view("decode failed"));
   EXPECT_NE(error_message(ErrorCode::decode_failed), error_message(ErrorCode::render_failed));
+}
+
+TEST(ErrorCode, ContainerSegmentIsDistinctAndDocumented) {
+  // 容器段固定落在 500-599，且不与其他段共用取值。
+  EXPECT_EQ(static_cast<std::uint16_t>(ErrorCode::container_open_failed), 500U);
+  EXPECT_EQ(static_cast<std::uint16_t>(ErrorCode::container_seek_failed), 501U);
+  EXPECT_EQ(static_cast<std::uint16_t>(ErrorCode::container_read_failed), 502U);
+  EXPECT_EQ(static_cast<std::uint16_t>(ErrorCode::container_write_failed), 503U);
+  EXPECT_EQ(static_cast<std::uint16_t>(ErrorCode::mux_pts_not_monotonic), 504U);
+  EXPECT_EQ(static_cast<std::uint16_t>(ErrorCode::container_eof), 505U);
+
+  for (const ErrorCode code : {ErrorCode::container_open_failed,
+                               ErrorCode::container_seek_failed,
+                               ErrorCode::container_read_failed,
+                               ErrorCode::container_write_failed,
+                               ErrorCode::mux_pts_not_monotonic,
+                               ErrorCode::container_eof}) {
+    EXPECT_FALSE(error_message(code).empty());
+    EXPECT_NE(error_message(code), std::string_view("unknown error"));
+  }
+  EXPECT_NE(error_message(ErrorCode::container_read_failed),
+            error_message(ErrorCode::container_write_failed));
+  EXPECT_NE(error_message(ErrorCode::container_eof),
+            error_message(ErrorCode::container_read_failed));
 }
 
 TEST(ExpectedResult, HoldsValueOrErrorWithoutThrowing) {

@@ -182,7 +182,8 @@ class IRenderer {
   virtual core::Status configure(const RendererConfig& config) = 0;
 
   // 提交一次合成，异步产出输出纹理。
-  // token 携带 epoch，供后端在代次失效时提前终止。
+  // token 携带 epoch 与 CancelView，后端应在提交/回读边界检查 token.cancelled()，
+  // 代次失效时提前放弃，避免为过期帧提交 GPU 工作。
   virtual core::Task<core::Expected<RenderResult>> render(const RenderRequest& request,
                                                           const core::Token& token) = 0;
 

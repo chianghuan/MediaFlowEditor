@@ -1,0 +1,213 @@
+#include "mediaflow/pipeline/packet_prefetch.hpp"
+
+#include <mutex>
+#include <optional>
+#include <utility>
+
+#include "mediaflow/core/coroutine/callback_awaiter.hpp"
+#include "mediaflow/core/coroutine/detached.hpp"
+
+namespace mediaflow::pipeline {
+
+namespace {
+
+using core::ErrorCode;
+
+}  // namespace
+
+struct PacketPrefetcher::State {
+  std::mutex mutex;
+  std::deque<SourcePacket> cache;
+  std::shared_ptr<core::CallbackAwaiter> waiter;
+  std::uint64_t generation = 0;
+  std::size_t in_flight = 0;
+  bool seeking = false;
+  bool eof = false;
+  bool stopped = false;
+  ErrorCode error = ErrorCode::none;
+
+  IEncodedPacketSource* source = nullptr;
+  core::Executor* io_executor = nullptr;
+  core::Executor* consumer_executor = nullptr;
+  hal::StreamKind kind = hal::StreamKind::video;
+  std::size_t capacity = 8;
+};
+
+PacketPrefetcher::PacketPrefetcher(IEncodedPacketSource& source, core::Executor& io_executor,
+                                   core::Executor& consumer_executor, Config config)
+    : state_(std::make_shared<State>()) {
+  state_->source = &source;
+  state_->io_executor = &io_executor;
+  state_->consumer_executor = &consumer_executor;
+  state_->kind = config.kind;
+  // 容量 0 等价于 1：至少要有一路在途读，否则无法前进。
+  state_->capacity = config.capacity == 0 ? 1 : config.capacity;
+}
+
+PacketPrefetcher::~PacketPrefetcher() {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  state_->stopped = true;
+  ++state_->generation;
+  state_->cache.clear();
+  state_->waiter.reset();
+}
+
+void PacketPrefetcher::arm(const std::shared_ptr<State>& state) {
+  std::size_t start = 0;
+  std::uint64_t generation = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->stopped || state->seeking || state->eof || state->error != ErrorCode::none) {
+      return;
+    }
+    const std::size_t queued = state->cache.size() + state->in_flight;
+    if (queued >= state->capacity) {
+      return;
+    }
+    start = state->capacity - queued;
+    generation = state->generation;
+    state->in_flight += start;
+  }
+
+  // 不能在持锁时投递：InlineExecutor 会同步执行 read_once，造成自锁。
+  for (std::size_t index = 0; index < start; ++index) {
+    core::dispatch_on(*state->io_executor, read_once(state, generation));
+  }
+}
+
+core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
+                                             std::uint64_t generation) {
+  // 只碰容器的地方：必须运行在 IO 执行器上。
+  core::Expected<SourcePacket> result = state->source->next(state->kind);
+
+  std::shared_ptr<core::CallbackAwaiter> waiter;
+  bool refill = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->in_flight > 0) {
+      --state->in_flight;
+    }
+    if (state->stopped || generation != state->generation) {
+      // seek/flush 已作废这一代读：丢弃结果，不污染新代次的缓存。
+      co_return;
+    }
+    if (!result) {
+      if (result.error() == ErrorCode::container_eof) {
+        state->eof = true;
+      } else {
+        state->error = result.error();
+      }
+    } else {
+      state->cache.push_back(std::move(result.value()));
+      refill = true;
+    }
+    waiter = std::move(state->waiter);
+  }
+
+  if (waiter) {
+    waiter->complete();
+  }
+  if (refill) {
+    arm(state);
+  }
+  co_return;
+}
+
+core::Task<core::Expected<SourcePacket>> PacketPrefetcher::next() {
+  for (;;) {
+    std::optional<SourcePacket> ready;
+    std::shared_ptr<core::CallbackAwaiter> waiter;
+    ErrorCode failure = ErrorCode::none;
+    {
+      std::lock_guard<std::mutex> lock(state_->mutex);
+      if (!state_->cache.empty()) {
+        ready.emplace(std::move(state_->cache.front()));
+        state_->cache.pop_front();
+      } else if (state_->eof) {
+        failure = ErrorCode::container_eof;
+      } else if (state_->error != ErrorCode::none) {
+        failure = state_->error;
+      } else {
+        if (!state_->waiter) {
+          state_->waiter = std::make_shared<core::CallbackAwaiter>(state_->consumer_executor);
+        }
+        waiter = state_->waiter;
+      }
+    }
+
+    if (ready) {
+      // 消费掉一包后立刻补位，让下一次取包尽量命中缓存。
+      arm(state_);
+      co_return std::move(*ready);
+    }
+    if (failure != ErrorCode::none) {
+      co_return failure;
+    }
+
+    arm(state_);
+    co_await *waiter;
+  }
+}
+
+core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timeline_ts) {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    ++state_->generation;
+    state_->seeking = true;
+    state_->cache.clear();
+    state_->eof = false;
+    state_->error = ErrorCode::none;
+  }
+
+  co_await core::schedule_on(*state_->io_executor);
+  const core::Status status = state_->source->seek(timeline_ts);
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->seeking = false;
+    // 清除 seek 执行前误入缓存的旧位置包。
+    state_->cache.clear();
+  }
+  co_await core::schedule_on(*state_->consumer_executor);
+
+  if (status.ok()) {
+    arm(state_);
+  }
+  co_return status;
+}
+
+core::Task<core::Status> PacketPrefetcher::flush() {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    ++state_->generation;
+    state_->seeking = true;
+    state_->cache.clear();
+    state_->eof = false;
+    state_->error = ErrorCode::none;
+  }
+
+  co_await core::schedule_on(*state_->io_executor);
+  const core::Status status = state_->source->flush();
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->seeking = false;
+    state_->cache.clear();
+  }
+  co_await core::schedule_on(*state_->consumer_executor);
+
+  if (status.ok()) {
+    arm(state_);
+  }
+  co_return status;
+}
+
+std::size_t PacketPrefetcher::cached() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->cache.size();
+}
+
+std::size_t PacketPrefetcher::in_flight() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return state_->in_flight;
+}
+
+}  // namespace mediaflow::pipeline
