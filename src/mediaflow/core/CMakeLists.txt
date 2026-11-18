@@ -1,6 +1,8 @@
 add_library(mediaflow_core STATIC
   backend/backend_registry.cpp
   coroutine/frame_allocator.cpp
+  ../draft/draft_loader.cpp
+  ../draft/draft_path.cpp
   executor/local_serial_queue.cpp
   executor/serial_executor.cpp
   executor/thread_pool_executor.cpp
@@ -42,4 +44,6 @@ endif()
 add_library(mediaflow::core ALIAS mediaflow_core)
 
 target_include_directories(mediaflow_core PUBLIC ${PROJECT_SOURCE_DIR}/src)
+# vendored 单头按 SYSTEM 包含，避免第三方告警触发 -Werror / /WX。
+target_include_directories(mediaflow_core SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 mediaflow_set_project_options(mediaflow_core)

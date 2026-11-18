@@ -103,8 +103,8 @@ class RecordingEffectStage final : public EffectStage {
   std::size_t render_calls = 0;
 
  protected:
-  Task<StageResult> on_render(const Token&, const std::vector<TrackResult>&,
-                              const OrderedLayers&) override {
+  Task<StageResult> on_render(const Token&, const std::vector<TrackResult>&, const OrderedLayers&,
+                              const mediaflow::core::EffectParams*) override {
     ++render_calls;
     co_return StageResult::success(make_frame(99));
   }

@@ -57,7 +57,7 @@ struct SideDataEntry {
 // 压缩包：容器原生字节的零拷贝视图 + 时间与路由元信息。
 struct EncodedPacket {
   std::span<const std::uint8_t> data;   // 压缩比特流（NAL 单元或完整包）
-  std::chrono::nanoseconds pts{0};      // 呈现时间戳（已换算到纳秒绝对时间轴）
+  std::chrono::nanoseconds pts{0};      // 呈现时间（素材时间轴，0 = 素材最早呈现时刻，可为负）
   std::chrono::nanoseconds dts{0};      // 解码顺序时间；无 B 帧时等于 pts
   std::uint8_t stream_index = 0;        // 容器内流序号；封装器据此做每流有序校验
   StreamKind kind = StreamKind::video;  // 流类别，离开读取器后仍可无歧义路由

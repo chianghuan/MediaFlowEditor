@@ -91,4 +91,8 @@ class Timeline {
   std::vector<Clip> clips_;
 };
 
+// 控制面解析：把某时刻的活动片段展开为逐轨素材请求。
+// 同一轨道在转场重叠时会得到两个请求（按时间线起点升序）；无片段的轨道不出现。
+std::vector<ClipRequest> resolve_clip_requests(const Timeline& timeline, Timestamp timeline_ts);
+
 }  // namespace mediaflow::core

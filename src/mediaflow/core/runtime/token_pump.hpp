@@ -26,7 +26,12 @@ struct TokenPumpConfig {
   double speed = 1.0;
   std::uint64_t epoch = 0;
   std::vector<TrackId> active_tracks;
+  // 控制面素材解析：非空时每拍按时间线解析逐轨 clip，active_tracks 收窄为
+  // 有素材的轨道（clip_plan 置位）；为空时沿用上面的静态 active_tracks。
+  std::function<std::vector<ClipRequest>(std::chrono::nanoseconds)> clip_resolver;
   // 迟到判定预算；为 0 时取时钟的 frame_interval（D5：超时一帧间隔）。
+  // 负数表示不设截止时间（永不迟到）：丢帧/追帧属于音视频同步的职责，
+  // 预览等不需要丢弃的场景用负值关闭该判定。
   std::chrono::nanoseconds deadline_budget{0};
   // 会话取消视图；写入每个发放的 token，默认无取消源。
   CancelView cancel;

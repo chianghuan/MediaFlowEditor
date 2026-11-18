@@ -92,6 +92,31 @@ class RecordingFailureSink final : public core::TrackFailureSink {
   std::vector<core::TrackFailure> failures;
 };
 
+// 只产出帧、不产出样本的轨道末端，模拟「轨道链止于上传」。
+class FrameSourceStage final : public core::Stage {
+ public:
+  FrameSourceStage(core::Executor& executor, hal::IGpuContext& context,
+                   hal::TextureDescriptor descriptor, std::uintptr_t tag)
+      : Stage("frame-source", executor), context_(context), descriptor_(descriptor), tag_(tag) {}
+
+ protected:
+  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
+    core::BufferHandle handle = context_.texture_pool(descriptor_).acquire();
+    if (!handle.valid()) {
+      co_return core::StageResult::failed(core::StageError::execution_failed);
+    }
+    if (auto* texture = handle.as<hal::GpuTexture>(); texture != nullptr) {
+      texture->native_texture = reinterpret_cast<const void*>(tag_);
+    }
+    co_return core::StageResult::success(core::FrameRef(std::move(handle)));
+  }
+
+ private:
+  hal::IGpuContext& context_;
+  hal::TextureDescriptor descriptor_;
+  std::uintptr_t tag_;
+};
+
 constexpr std::uintptr_t kTagTrack1 = 111;
 constexpr std::uintptr_t kTagTrack2 = 222;
 constexpr std::uintptr_t kTagTrack3 = 333;
@@ -314,4 +339,77 @@ TEST(CompositorStage, ReportsRenderFailure) {
   EXPECT_EQ(result.status, core::StageStatus::failed);
   EXPECT_EQ(compositor.renders(), static_cast<std::size_t>(0));
   EXPECT_EQ(probe->render_count(), static_cast<std::size_t>(0));
+}
+
+TEST(CompositorStage, MaterializesFrameOnlyTracksAndAppliesPublishedParams) {
+  core::InlineExecutor executor;
+  std::unique_ptr<hal::IRenderer> renderer = make_renderer();
+  hal::MockRenderer* probe = hal::mock_renderer(*renderer);
+  ASSERT_TRUE(probe != nullptr);
+
+  const hal::TextureDescriptor descriptor = texture_descriptor();
+  core::EffectParamsVersion params;
+  auto first = std::make_shared<core::EffectParams>();
+  first->set(1, 100, core::LayerTransform{2.0, 2.0, 10.0, 20.0});
+  first->set(2, 200, core::LayerTransform{0.5, 0.5, 30.0, 40.0});
+  params.publish(first);
+
+  core::FlowBuilder builder;
+  auto& track1 =
+      builder.add_stage<FrameSourceStage>(executor, renderer->context(), descriptor, kTagTrack1);
+  auto& track2 =
+      builder.add_stage<FrameSourceStage>(executor, renderer->context(), descriptor, kTagTrack2);
+  auto& compositor = builder.add_stage<CompositorStage>(
+      "compositor", executor, std::vector<core::TrackId>{1, 2}, *renderer, compositor_config(),
+      core::TrackFallbackConfig{}, &params);
+  EXPECT_EQ(builder.connect(track1, compositor), core::FlowError::none);
+  EXPECT_EQ(builder.connect(track2, compositor), core::FlowError::none);
+  EXPECT_EQ(builder.set_output(compositor), core::FlowError::none);
+
+  core::FlowBuildResult built = builder.build();
+  ASSERT_TRUE(built.ok());
+
+  core::Token token;
+  token.epoch = 3;
+  token.clip_plan = true;
+  token.active_tracks = {1, 2};
+  core::ClipRequest request1;
+  request1.track = 1;
+  request1.clip_id = 100;
+  request1.layer = 5;
+  core::ClipRequest request2;
+  request2.track = 2;
+  request2.clip_id = 200;
+  request2.layer = 1;
+  token.clips = {request1, request2};
+
+  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  ASSERT_EQ(result.status, core::StageStatus::ok);
+
+  const hal::MockRenderCall* call = probe->last_call();
+  ASSERT_TRUE(call != nullptr);
+  // 只有帧的轨道被物化成图层，顺序由片段计划的 layer 决定（轨 2 在前）。
+  ASSERT_EQ(call->layers.size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(texture_tag(call->layers[0]), kTagTrack2);
+  EXPECT_EQ(texture_tag(call->layers[1]), kTagTrack1);
+  EXPECT_NEAR(call->layers[0].transform[0], 0.5, 1e-6);
+  EXPECT_NEAR(call->layers[0].transform[12], 30.0, 1e-6);
+  EXPECT_NEAR(call->layers[1].transform[0], 2.0, 1e-6);
+  EXPECT_NEAR(call->layers[1].transform[13], 20.0, 1e-6);
+
+  // 换版本后下一拍即生效：不重建图、不触碰阶段实例。
+  auto second = std::make_shared<core::EffectParams>();
+  second->set(1, 100, core::LayerTransform{3.0, 3.0, 50.0, 60.0});
+  second->set(2, 200, core::LayerTransform{0.25, 0.25, 0.0, 0.0});
+  params.publish(second);
+
+  const core::StageResult again = core::sync_wait(built.flow.execute(token));
+  ASSERT_EQ(again.status, core::StageStatus::ok);
+  const hal::MockRenderCall* next = probe->last_call();
+  ASSERT_TRUE(next != nullptr);
+  ASSERT_EQ(next->layers.size(), static_cast<std::size_t>(2));
+  EXPECT_NEAR(next->layers[0].transform[0], 0.25, 1e-6);
+  EXPECT_NEAR(next->layers[1].transform[0], 3.0, 1e-6);
+  EXPECT_NEAR(next->layers[1].transform[12], 50.0, 1e-6);
+  EXPECT_EQ(compositor.renders(), static_cast<std::size_t>(2));
 }

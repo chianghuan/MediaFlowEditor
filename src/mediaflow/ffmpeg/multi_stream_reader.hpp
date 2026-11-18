@@ -109,7 +109,9 @@ class MultiStreamReader {
   // 打开文件并读取流信息；失败返回 container_open_failed。
   core::Expected<ContainerInfo> open(const std::string& path);
 
-  // 全流统一定位到不晚于 timeline_ts 的关键帧；失败返回 container_seek_failed。
+  // 定位到不晚于 timeline_ts 的关键帧；失败返回 container_seek_failed。
+  // timeline_ts 是素材时间轴时刻（0 = 该素材最早呈现时刻），读取器内部叠加
+  // 容器呈现起点（AVFormatContext.start_time）后再定位。
   core::Status seek(std::chrono::nanoseconds timeline_ts);
 
   // 带策略的定位：forward_ok 时可能以「继续前读」代替容器 seek。

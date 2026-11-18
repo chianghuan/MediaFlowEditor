@@ -6,10 +6,11 @@ namespace mediaflow::core {
 
 ExportSinkStage::ExportSinkStage(std::string_view name, Executor& executor,
                                  IFrameCommitter& committer, TokenId first_token_id,
-                                 std::chrono::nanoseconds last_committed_ts,
-                                 bool has_committed)
+                                 std::chrono::nanoseconds last_committed_ts, bool has_committed,
+                                 TransparentFrameFactory transparent_frame)
     : Stage(name, executor),
       committer_(committer),
+      transparent_frame_(std::move(transparent_frame)),
       next_id_(first_token_id),
       last_committed_ts_(last_committed_ts),
       has_committed_(has_committed) {}
@@ -42,11 +43,21 @@ Task<StageResult> ExportSinkStage::on_execute(const Token& token) {
   }
 
   StageResult upstream = co_await execute_input(0, token);
-  if (upstream.status != StageStatus::ok) {
+  if (upstream.status == StageStatus::failed || upstream.status == StageStatus::cancelled ||
+      upstream.status == StageStatus::skipped) {
     co_return upstream;
   }
-  if (!upstream.frame.valid()) {
-    co_return StageResult::missing();
+  // CFR 导出：上游无帧（missing / no_material / end_of_stream）时用透明帧占位，
+  // 输出帧数与时间线时长严格一致；未配置工厂时保持原样返回。
+  FrameRef frame = upstream.frame;
+  if (!frame.valid()) {
+    if (!transparent_frame_) {
+      co_return upstream;
+    }
+    frame = transparent_frame_();
+    if (!frame.valid()) {
+      co_return StageResult::missing();
+    }
   }
 
   // 等上游期间被取消：不进入待提交队列。
@@ -66,7 +77,7 @@ Task<StageResult> ExportSinkStage::on_execute(const Token& token) {
     co_return StageResult::failed(StageError::invalid_flow);
   }
 
-  const auto inserted = pending_.try_emplace(token.id, PendingFrame{token, upstream.frame});
+  const auto inserted = pending_.try_emplace(token.id, PendingFrame{token, frame});
   if (!inserted.second) {
     co_return StageResult::failed(StageError::invalid_flow);
   }

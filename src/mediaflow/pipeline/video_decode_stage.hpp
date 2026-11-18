@@ -6,16 +6,23 @@
 // 1. 解码器实例由构造注入并持久持有，跨 token 复用；configure 只做一次。
 // 2. 压缩包按解码顺序从 DemuxStage 取，解码产物经 FrameReorderBuffer
 //    按呈现顺序（pts）释放；每个 token 至多产出一帧。
-// 3. epoch 变更（seek）与不连续事件都走 decoder.flush() + 重排缓冲清空；
+// 3. epoch 变更（seek）、换片段/素材/方向都走 decoder.flush() + 重排缓冲清空；
 //    失败映射为 StageStatus::failed，不销毁解码器、不中断其它轨道。
-// 4. 流结束仍没有目标帧时返回 missing，与处理失败区分。
+// 4. 解码目标由控制面解析的源时刻（ClipRequest::source_ts）给出；片段已越过
+//    source_out 时返回 no_material，素材物理耗尽时返回 end_of_stream。
+// 5. 倒放复用正放的选择规则（pts <= source_ts 最近一帧），数据获取按 GOP 回退；
+//    变速 < 1 时重排缓冲保留当前帧，重复目标可复用。
 
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <optional>
 #include <string_view>
 
+#include "mediaflow/core/executor/executor.hpp"
 #include "mediaflow/core/runtime/stage.hpp"
 #include "mediaflow/core/runtime/token.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
@@ -57,6 +64,73 @@ class VideoDecodeStage final : public core::Stage {
   bool have_epoch_ = false;
   std::uint64_t epoch_ = 0;
   bool demux_exhausted_ = false;
+  // 当前素材请求：换片段 / 换素材 / 换方向时重置解码会话。
+  std::optional<core::ClipRequest> request_;
+  // 当前段（seek 或换段后）解码顺序首包的呈现时刻；用于判定目标时刻早于本段。
+  std::optional<std::chrono::nanoseconds> segment_start_pts_;
+  // 当前段已经解出的最大呈现时刻；倒放据此判断需要回退到前一 GOP。
+  std::optional<std::chrono::nanoseconds> last_decoded_pts_;
+
+  // 同一时刻只允许一个 token 在解码器内推进：stage 的 epoch/重排缓冲/取包都不
+  // 支持重入，而 strand 在协程挂起时会让出，其它 token 会落在同一段代码上。
+  // 分属其它 strand 的阶段不受此锁影响，仍可与解码并行（流水线重叠）。
+  class ExecutionLock {
+   public:
+    explicit ExecutionLock(core::Executor& executor) : executor_(executor) {}
+
+    class Waiter {
+     public:
+      explicit Waiter(ExecutionLock& lock) : lock_(lock) {}
+      bool await_ready() const noexcept { return lock_.try_acquire(); }
+      void await_suspend(std::coroutine_handle<> handle) { lock_.enqueue(handle); }
+      void await_resume() const noexcept {}
+
+     private:
+      ExecutionLock& lock_;
+    };
+
+    // RAII：持有者协程结束（含取消）时把锁交给队首等待者。
+    class Guard {
+     public:
+      explicit Guard(ExecutionLock& lock) : lock_(lock) {}
+      ~Guard() { lock_.release(); }
+      Guard(const Guard&) = delete;
+      Guard& operator=(const Guard&) = delete;
+
+     private:
+      ExecutionLock& lock_;
+    };
+
+    Waiter acquire() noexcept { return Waiter{*this}; }
+
+   private:
+    bool try_acquire() noexcept {
+      if (held_) {
+        return false;
+      }
+      held_ = true;
+      return true;
+    }
+
+    void enqueue(std::coroutine_handle<> handle) { waiters_.push_back(handle); }
+
+    void release() {
+      if (waiters_.empty()) {
+        held_ = false;
+        return;
+      }
+      // 直接交接：保持 held_，恢复下一位持有者后由它结束释放。
+      std::coroutine_handle<> next = waiters_.front();
+      waiters_.pop_front();
+      executor_.post(next);
+    }
+
+    core::Executor& executor_;
+    bool held_ = false;
+    std::deque<std::coroutine_handle<>> waiters_;
+  };
+
+  ExecutionLock execution_lock_{executor()};
 };
 
 }  // namespace mediaflow::pipeline

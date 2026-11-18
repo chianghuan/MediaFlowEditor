@@ -321,3 +321,117 @@ TEST(VideoDecodeStage, MissingWhenNoFrameAtOrBeforeTarget) {
   const core::StageResult result = core::sync_wait(stage.execute(make_token(1, 0)));
   EXPECT_EQ(result.status, core::StageStatus::missing);
 }
+
+namespace {
+
+core::ClipRequest make_request(std::int64_t source_ts_ms, std::int64_t source_in_ms,
+                               std::int64_t source_out_ms, bool reversed = false) {
+  core::ClipRequest request;
+  request.track = 1;
+  request.clip_id = 1;
+  request.source = 1;
+  request.source_ts = ms(source_ts_ms);
+  request.source_in = ms(source_in_ms);
+  request.source_out = ms(source_out_ms);
+  request.reversed = reversed;
+  return request;
+}
+
+core::Token make_clip_token(std::uint64_t epoch, core::ClipRequest request, core::TokenId id = 1) {
+  core::Token token;
+  token.id = id;
+  token.epoch = epoch;
+  token.timeline_ts = request.source_ts;
+  token.clip_plan = true;
+  token.active_tracks = {request.track};
+  token.clips.push_back(request);
+  return token;
+}
+
+}  // namespace
+
+TEST(VideoDecodeStage, ClipEndReturnsNoMaterialWithoutDecoding) {
+  FakeSource source;
+  source.packets = {make_packet(0), make_packet(33), make_packet(66)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, DemuxRange{}, 4});
+  auto owned = std::make_unique<FakeDecoder>();
+  FakeDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  // 片段终点不含：source_ts == source_out 属于编辑语义无素材，不应触发解码。
+  const core::StageResult ended =
+      core::sync_wait(stage.execute(make_clip_token(1, make_request(66, 0, 66))));
+  EXPECT_EQ(ended.status, core::StageStatus::no_material);
+  EXPECT_EQ(decoder->configure_calls, 0);
+  EXPECT_EQ(source.seek_calls, 0);
+
+  // 片段内正常出帧。
+  const core::StageResult inside =
+      core::sync_wait(stage.execute(make_clip_token(1, make_request(33, 0, 66), 2)));
+  ASSERT_EQ(inside.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(inside), ms(33).count());
+}
+
+TEST(VideoDecodeStage, ReverseClipWalksFramesBackwards) {
+  FakeSource source;
+  source.packets = {make_packet(0), make_packet(33), make_packet(66), make_packet(99)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, DemuxRange{}, 8});
+  auto owned = std::make_unique<FakeDecoder>();
+  FakeDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  // 倒放：源时刻从 source_in(99ms) 降到 source_out(-1ms，不含)。
+  const std::vector<std::int64_t> targets{99, 66, 33, 0};
+  for (std::size_t index = 0; index < targets.size(); ++index) {
+    const core::StageResult result = core::sync_wait(
+        stage.execute(make_clip_token(1, make_request(targets[index], 99, -1, true),
+                                      static_cast<core::TokenId>(index + 1))));
+    ASSERT_EQ(result.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(result), ms(targets[index]).count());
+  }
+  // 倒放跨 GOP 需要回退定位：至少发生一次 rollback seek。
+  EXPECT_TRUE(source.seek_calls >= 2);
+  EXPECT_TRUE(decoder->flush_calls >= 1);
+}
+
+TEST(VideoDecodeStage, ReducedSpeedReusesHeldFrame) {
+  FakeSource source;
+  source.packets = {make_packet(0), make_packet(33)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, DemuxRange{}, 4});
+  auto owned = std::make_unique<FakeDecoder>();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  // speed < 1：同一目标时刻会连续请求两拍，第二拍必须复用当前帧而不是报告缺失。
+  core::Token first = make_token(1, 0, 1);
+  first.speed = 0.5;
+  const core::StageResult first_result = core::sync_wait(stage.execute(first));
+  ASSERT_EQ(first_result.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(first_result), ms(0).count());
+
+  core::Token second = make_token(1, 0, 2);
+  second.speed = 0.5;
+  const core::StageResult second_result = core::sync_wait(stage.execute(second));
+  ASSERT_EQ(second_result.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(second_result), ms(0).count());
+}

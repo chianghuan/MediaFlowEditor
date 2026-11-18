@@ -19,6 +19,11 @@ class DesktopGpuContext final : public hal::IGpuContext {
   core::Expected<hal::ImportedTexture> import_texture(
       const hal::ExternalTexture& external) override;
 
+  // 释放全部纹理池。池内空闲纹理持有上游置入的 FrameRef owner，其所属池
+  // 通常位于 Flow 内的阶段中；必须在 Flow 析构之前调用，否则 owner 归还时
+  // 会访问已销毁的池。调用后仍可继续 import/render（会按需重建池）。
+  void clear_texture_pools() noexcept { pools_.clear(); }
+
  private:
   struct Entry {
     hal::TextureDescriptor descriptor;
@@ -40,6 +45,9 @@ class DesktopCpuRenderer final : public hal::IRenderer {
       const hal::RenderRequest& request, const core::Token& token) override;
   std::chrono::nanoseconds latency() const noexcept override { return latency_; }
   hal::IGpuContext& context() noexcept override { return context_; }
+
+  // 主人侧拆除钩子：必须在引用本渲染器的 Flow 析构之前调用。
+  void release_resources() noexcept { context_.clear_texture_pools(); }
 
  private:
   DesktopGpuContext context_;

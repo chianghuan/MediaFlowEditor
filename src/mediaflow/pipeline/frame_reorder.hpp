@@ -5,9 +5,12 @@
 // 契约：
 //  - 解码器按呈现顺序（pts）产出帧，与本项目使用的 FFmpeg/平台解码器一致；
 //    因此本层不做重排深度猜测，也不引入固定窗口；
-//  - 缓冲按 pts 有序保存产物，并按目标时刻取「不晚于 target 的最近一帧」；
+//  - 缓冲按 pts 有序保存产物，并按目标时刻取「不晚于 target 的最近一帧」，
+//    正放与倒放的选择规则相同（pts <= target < pts + duration）；
 //  - 只有已解出的最大 pts 越过 target（或流结束）才允许释放，避免目标帧尚未到达；
-//  - 释放即从缓冲移除，不保留「最近一帧」；flush/seek 时整体清空。
+//  - 正放释放 target 之前的帧；倒放释放 target 之后的帧（低处帧留给后续更早的目标）；
+//  - hold 时保留选中的当前帧：变速 < 1 或重复目标会多次请求同一帧，不能取走即删；
+//  - flush/seek 时整体清空。
 
 #include <algorithm>
 #include <chrono>
@@ -21,28 +24,43 @@ namespace mediaflow::pipeline {
 
 class FrameReorderBuffer {
  public:
+  // 消费方向：决定释放目标帧哪一侧的缓冲。
+  enum class Direction : std::uint8_t {
+    forward = 0,
+    reverse = 1,
+  };
+
   // 按 pts 有序插入；相同 pts 只保留先到的帧，保证结果确定。
   void push(hal::DecodedFrame frame);
 
   // 标记流结束：此后不再等待更晚的帧，剩余帧可全部按呈现顺序释放。
   void mark_end() noexcept { end_of_stream_ = true; }
 
-  // 取 target 时刻应呈现的帧（pts <= target 中最大者）。
-  // 返回 nullopt 表示安全点尚未到达，或缓冲中没有不晚于 target 的帧。
-  std::optional<hal::DecodedFrame> take_for(std::chrono::nanoseconds target);
+  // 取 target 时刻应呈现的帧（pts <= target + tolerance 中最大者）。
+  // tolerance 只放宽候选帧的选取，不参与安全点判断：时间线时刻与容器 pts 的
+  // 取整方式不同（floor vs 最近）时可能差 1ns，恰好落在帧边界前。
+  // 返回 nullopt 表示安全点尚未到达，或缓冲中没有不晚于 target + tolerance 的帧。
+  // hold=true 时选中帧保留在缓冲中，重复目标仍能取到同一帧。
+  std::optional<hal::DecodedFrame> take_for(std::chrono::nanoseconds target,
+                                            std::chrono::nanoseconds tolerance = {},
+                                            Direction direction = Direction::forward,
+                                            bool hold = false);
 
   // seek / 不连续 / 代次切换：整体清空，不残留跨段状态。
   void clear() noexcept {
     frames_.clear();
+    held_.reset();
     end_of_stream_ = false;
   }
 
-  bool empty() const noexcept { return frames_.empty(); }
+  bool empty() const noexcept { return frames_.empty() && !held_.has_value(); }
   std::size_t size() const noexcept { return frames_.size(); }
   bool end_of_stream() const noexcept { return end_of_stream_; }
 
  private:
   std::vector<hal::DecodedFrame> frames_;  // 按 pts 严格递增
+  // hold 语义下最近一次选中的帧；仍可能被重复请求。
+  std::optional<hal::DecodedFrame> held_;
   bool end_of_stream_ = false;
 };
 

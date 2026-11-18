@@ -280,7 +280,7 @@ TEST(MultiStreamReader, PacketsAreSplitByStreamAndKeepFileOrder) {
     EXPECT_EQ(packet.stream_index, info.video_stream_index.value());
     EXPECT_FALSE(packet.data.empty());
     EXPECT_TRUE(packet.owner != nullptr);
-    EXPECT_TRUE(packet.pts.count() >= 0);
+    // pts 不保证非负：编辑列表裁切与 B 帧预滚都可能让素材时间轴零点之前有包。
     EXPECT_TRUE(packet.bitstream_format ==
                 video.packets.front().bitstream_format);
     if (packet.is_key_frame) {
@@ -301,7 +301,6 @@ TEST(MultiStreamReader, PacketsAreSplitByStreamAndKeepFileOrder) {
     const EncodedPacket& packet = audio.packets[i];
     EXPECT_EQ(packet.kind, StreamKind::audio);
     EXPECT_FALSE(packet.data.empty());
-    EXPECT_TRUE(packet.pts.count() >= 0);
     if (i > 0) {
       EXPECT_TRUE(packet.dts > audio.packets[i - 1].dts);
     }

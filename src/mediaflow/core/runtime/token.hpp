@@ -6,6 +6,7 @@
 // cancel 是会话级取消视图的只读副本，epoch 是本 token 发放时的快照；阶段在
 // 检查点调用 cancelled() 判断硬取消，scrub 阶段可调用 stale() 判断软过期。
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <vector>
@@ -47,6 +48,23 @@ struct ScrubHint {
   }
 };
 
+// 单条轨道在某一时刻的素材请求（控制面按 Timeline 解析后写入 token）。
+//
+// source_ts 已经是源时刻（warp 结果），解码层不再解释 trim / speed；片段边界
+// source_in / source_out 随请求下发，用于区分「编辑语义已无素材」与「暂时缺帧」。
+// source 标识素材：同一轨道的相邻片段可指向不同文件，解码会话据此切换。
+struct ClipRequest {
+  TrackId track = 0;
+  ClipId clip_id = 0;
+  std::uint64_t source = 0;
+  std::chrono::nanoseconds source_ts{0};
+  std::chrono::nanoseconds source_in{0};
+  std::chrono::nanoseconds source_out{0};
+  double speed = 1.0;
+  bool reversed = false;
+  std::uint32_t layer = 0;
+};
+
 struct Token {
   TokenId id = 0;
   std::uint64_t epoch = 0;
@@ -54,7 +72,12 @@ struct Token {
   double speed = 1.0;
   OutputKind output_kind = OutputKind::playback;
   std::chrono::steady_clock::time_point deadline{};
+  // 活动轨道（升序去重）。clip_plan 为 false 时空表示「全部已编译轨道」。
   std::vector<TrackId> active_tracks;
+  // clip_plan 为 true 表示控制面已按时间线解析过本拍：clips 是唯一的素材来源，
+  // active_tracks 只包含 clips 中出现的轨道；两者都为空即「此刻无任何素材」。
+  bool clip_plan = false;
+  std::vector<ClipRequest> clips;
   ScrubHint scrub;
   // 取消判据；默认构造表示无取消源（离线/测试直接驱动时恒为 false）。
   CancelView cancel;
@@ -65,5 +88,18 @@ struct Token {
   // 软过期：不是最新目标，但已解出的帧仍可上屏（scrub）。
   bool stale() const noexcept { return cancel.stale(epoch); }
 };
+
+// 轨道是否需要在本拍执行链。clip_plan 下严格按解析结果；旧语义下空列表表示全部。
+inline bool track_is_active(const Token& token, TrackId track) noexcept {
+  if (token.clip_plan) {
+    return std::find(token.active_tracks.begin(), token.active_tracks.end(), track) !=
+           token.active_tracks.end();
+  }
+  if (token.active_tracks.empty()) {
+    return true;
+  }
+  return std::find(token.active_tracks.begin(), token.active_tracks.end(), track) !=
+         token.active_tracks.end();
+}
 
 }  // namespace mediaflow::core

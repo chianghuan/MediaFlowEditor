@@ -1,5 +1,6 @@
 #include "mediaflow/pipeline/compositor_stage.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -27,15 +28,18 @@ std::array<float, 16> transform_matrix(const core::LayerTransform& transform) no
 
 CompositorStage::CompositorStage(std::string_view name, core::Executor& executor,
                                  std::vector<core::TrackId> tracks, hal::IRenderer& renderer,
-                                 CompositorConfig config, core::TrackFallbackConfig fallback)
-    : EffectStage(name, executor, std::move(tracks), fallback),
+                                 CompositorConfig config, core::TrackFallbackConfig fallback,
+                                 const core::EffectParamsVersion* params)
+    : EffectStage(name, executor, std::move(tracks), fallback, params),
       renderer_(renderer),
       config_(config) {}
 
 core::Task<StageResult> CompositorStage::on_render(
     const core::Token& token, const std::vector<core::TrackResult>& /*tracks*/,
-    const core::OrderedLayers& layers) {
+    const core::OrderedLayers& layers, const core::EffectParams* params) {
   if (layers.empty()) {
+    // 本拍没有任何图层：不渲染、不呈现。预览侧保留上一帧；导出由汇点填透明帧。
+    // 轨道结束与否不再影响渲染决定（整条流的结束由播控按时间线尾判断）。
     co_return StageResult::missing();
   }
 
@@ -51,7 +55,10 @@ core::Task<StageResult> CompositorStage::on_render(
   for (const core::LayerSample* sample : layers) {
     hal::RenderLayer layer;
     layer.texture = sample->frame;
-    layer.transform = transform_matrix(sample->transform);
+    // 本拍参数优先；未覆盖的键回落到样本自带变换（尚未迁移的装配仍走这里）。
+    const core::LayerTransform* transform =
+        params != nullptr ? params->find(sample->track, sample->clip) : nullptr;
+    layer.transform = transform_matrix(transform != nullptr ? *transform : sample->transform);
     layer.opacity = static_cast<float>(sample->alpha);
     layer.blend = config_.blend;
     render_layers.push_back(std::move(layer));

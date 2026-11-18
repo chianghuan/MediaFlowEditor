@@ -107,7 +107,8 @@ class FallbackCompositor final : public EffectStage {
 
  protected:
   Task<StageResult> on_render(const Token&, const std::vector<TrackResult>& tracks,
-                              const OrderedLayers& layers) override {
+                              const OrderedLayers& layers,
+                              const mediaflow::core::EffectParams*) override {
     ++render_calls;
 
     observed.clear();

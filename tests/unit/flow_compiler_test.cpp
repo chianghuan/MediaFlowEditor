@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstddef>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -7,6 +8,8 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
+#include "mediaflow/core/runtime/effect_params.hpp"
+#include "mediaflow/core/runtime/effect_stage.hpp"
 #include "mediaflow/core/runtime/flow_compiler.hpp"
 #include "support/test_framework.hpp"
 
@@ -31,6 +34,12 @@ using mediaflow::core::Timeline;
 using mediaflow::core::Token;
 using mediaflow::core::TrackId;
 using mediaflow::core::byte_buffer_traits;
+using mediaflow::core::EffectParams;
+using mediaflow::core::EffectParamsVersion;
+using mediaflow::core::EffectStage;
+using mediaflow::core::LayerTransform;
+using mediaflow::core::OrderedLayers;
+using mediaflow::core::TrackResult;
 
 FrameBufferPool& test_frame_pool() {
   static FrameBufferPool pool(byte_buffer_traits(sizeof(int)), 16);
@@ -94,6 +103,30 @@ class RecordingCompositor final : public Stage {
       }
     }
     co_return StageResult::success(make_frame(1000));
+  }
+};
+
+// 记录每拍参数与物化结果的 EffectStage：轨道链只产帧，验证物化与版本读取。
+class ParamsRecordingEffect final : public EffectStage {
+ public:
+  ParamsRecordingEffect(std::string_view name, Executor& executor, std::vector<TrackId> tracks,
+                        const EffectParamsVersion* params)
+      : EffectStage(name, executor, std::move(tracks), {}, params) {}
+
+  std::size_t layers_seen = 0;
+  double scale_seen = -1.0;
+
+ protected:
+  Task<StageResult> on_render(const Token&, const std::vector<TrackResult>&,
+                              const OrderedLayers& layers, const EffectParams* params) override {
+    layers_seen = layers.size();
+    scale_seen = -1.0;
+    if (params != nullptr) {
+      if (const LayerTransform* transform = params->find(1, 7); transform != nullptr) {
+        scale_seen = transform->scale_x;
+      }
+    }
+    co_return StageResult::success(make_frame(2000));
   }
 };
 
@@ -354,4 +387,66 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   EXPECT_EQ(compiler.compositor()->inputs()[2], original_terminals[2]);
   EXPECT_EQ(compiler.compositor()->inputs()[3], log.terminals[3]);
   EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2, 3}));
+}
+
+TEST(FlowCompiler, ParamVersionSwapTakesEffectWithoutRebuild) {
+  InlineExecutor executor;
+  Timeline timeline;
+  ASSERT_TRUE(timeline.add_clip(make_clip(7, 1, 0)).ok());
+
+  EffectParamsVersion version;
+  auto first = std::make_shared<EffectParams>();
+  first->set(1, 7, LayerTransform{2.0, 2.0, 10.0, 20.0});
+  version.publish(first);
+
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        return &builder.add_stage<ParamsRecordingEffect>("effect", executor, tracks, &version);
+      });
+
+  const FlowUpdateResult compiled = compiler.compile(timeline);
+  ASSERT_TRUE(compiled.ok());
+  EXPECT_EQ(compiled.created_tracks, static_cast<std::size_t>(1));
+  auto* effect = static_cast<ParamsRecordingEffect*>(compiler.compositor());
+  ASSERT_TRUE(effect != nullptr);
+  const std::size_t stage_count = compiler.flow().stage_count();
+
+  Token token;
+  token.clip_plan = true;
+  token.active_tracks = {1};
+  mediaflow::core::ClipRequest request;
+  request.track = 1;
+  request.clip_id = 7;
+  token.clips = {request};
+
+  ASSERT_EQ(mediaflow::core::sync_wait(compiler.flow().execute(token)).status, StageStatus::ok);
+  // 轨道链只产帧：EffectStage 物化出图层，并读到当前版本。
+  EXPECT_EQ(effect->layers_seen, static_cast<std::size_t>(1));
+  EXPECT_NEAR(effect->scale_seen, 2.0, 1e-9);
+
+  // 在途执行持有的入口快照：换版本后仍是旧值。
+  const EffectParamsVersion::Snapshot in_flight = version.acquire();
+  ASSERT_TRUE(in_flight != nullptr);
+
+  // 只替换参数版本，不调用 compile。
+  auto second = std::make_shared<EffectParams>();
+  second->set(1, 7, LayerTransform{0.5, 0.5, 0.0, 0.0});
+  version.publish(second);
+
+  EXPECT_NEAR(in_flight->find(1, 7)->scale_x, 2.0, 1e-9);
+  ASSERT_EQ(mediaflow::core::sync_wait(compiler.flow().execute(token)).status, StageStatus::ok);
+  EXPECT_NEAR(effect->scale_seen, 0.5, 1e-9);
+  EXPECT_EQ(compiler.flow().stage_count(), stage_count);
+  EXPECT_EQ(compiler.compositor(), static_cast<Stage*>(effect));
+
+  // 结构未变：再次编译也只复用，不新建/移除。
+  const FlowUpdateResult rebuilt = compiler.compile(timeline);
+  ASSERT_TRUE(rebuilt.ok());
+  EXPECT_EQ(rebuilt.created_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(rebuilt.reused_tracks, static_cast<std::size_t>(1));
+  EXPECT_EQ(rebuilt.removed_tracks, static_cast<std::size_t>(0));
+  EXPECT_EQ(compiler.flow().stage_count(), stage_count);
 }

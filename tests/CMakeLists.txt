@@ -18,6 +18,9 @@ add_executable(mediaflow_unit_tests
   unit/coroutine_smoke_test.cpp
   unit/coroutine_task_test.cpp
   unit/demux_stage_test.cpp
+  unit/draft_asset_test.cpp
+  unit/draft_loader_test.cpp
+  unit/draft_path_test.cpp
   unit/packet_prefetch_test.cpp
   unit/effect_stage_test.cpp
   unit/epoch_cancel_test.cpp
@@ -34,6 +37,7 @@ add_executable(mediaflow_unit_tests
   unit/observability_test.cpp
   unit/platform_queue_executor_test.cpp
   unit/renderer_test.cpp
+  unit/effect_params_test.cpp
   unit/scrub_planner_test.cpp
   unit/timer_executor_test.cpp
   unit/token_admission_test.cpp

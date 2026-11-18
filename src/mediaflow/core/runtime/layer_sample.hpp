@@ -16,7 +16,8 @@ namespace mediaflow::core {
 
 inline constexpr std::size_t kMaxLayerSamples = 2;
 
-// 图层几何变换（归一化坐标）：先缩放后平移；默认恒等。
+// 图层几何变换（像素制）：scale 为目标像素 / 源像素，translate 为目标像素；
+// 先缩放后平移，默认恒等。渲染器按 source = (dest + 0.5 - translate) / scale 取样。
 struct LayerTransform {
   double scale_x = 1.0;
   double scale_y = 1.0;

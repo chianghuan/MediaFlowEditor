@@ -161,3 +161,42 @@ TEST(TimelineQuery, RejectsInvalidClips) {
 
   EXPECT_TRUE(timeline.clips().empty());
 }
+
+TEST(TimelineQuery, ClipRequestsCarryPerTrackSourceTimeAndSkipEmptyTracks) {
+  Timeline timeline;
+  ASSERT_TRUE(timeline.add_clip(make_clip(1, 1, seconds(0), seconds(10), seconds(14))).ok());
+  // 轨道 2 在 2s 才开始，轨道 3 只有 5s 之后才有内容。
+  ASSERT_TRUE(timeline.add_clip(make_clip(2, 2, seconds(2), seconds(20), seconds(25))).ok());
+  ASSERT_TRUE(timeline.add_clip(make_clip(3, 3, seconds(5), seconds(30), seconds(33))).ok());
+
+  const auto early = mediaflow::core::resolve_clip_requests(timeline, seconds(1));
+  ASSERT_EQ(early.size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(early[0].track, static_cast<TrackId>(1));
+  EXPECT_EQ(early[0].clip_id, static_cast<ClipId>(1));
+  EXPECT_EQ(early[0].source_ts, seconds(11));
+  EXPECT_EQ(early[0].source_in, seconds(10));
+  EXPECT_EQ(early[0].source_out, seconds(14));
+
+  const auto mid = mediaflow::core::resolve_clip_requests(timeline, seconds(3));
+  ASSERT_EQ(mid.size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(mid[0].track, static_cast<TrackId>(1));
+  EXPECT_EQ(mid[0].source_ts, seconds(13));
+  EXPECT_EQ(mid[1].track, static_cast<TrackId>(2));
+  EXPECT_EQ(mid[1].source_ts, seconds(21));
+
+  // 所有片段都结束后：没有任何轨道有片段，token 不会携带素材请求。
+  const auto ended = mediaflow::core::resolve_clip_requests(timeline, seconds(8));
+  EXPECT_TRUE(ended.empty());
+}
+
+TEST(TimelineQuery, ClipRequestsKeepReverseDirection) {
+  Timeline timeline;
+  ASSERT_TRUE(
+      timeline.add_clip(make_clip(1, 1, seconds(0), seconds(14), seconds(10), 1.0, true)).ok());
+
+  const auto requests = mediaflow::core::resolve_clip_requests(timeline, seconds(1));
+  ASSERT_EQ(requests.size(), static_cast<std::size_t>(1));
+  EXPECT_TRUE(requests[0].reversed);
+  EXPECT_EQ(requests[0].source_ts, seconds(13));
+  EXPECT_EQ(requests[0].source_out, seconds(10));
+}

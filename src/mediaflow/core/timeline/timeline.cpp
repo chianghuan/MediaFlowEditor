@@ -105,4 +105,24 @@ TrackQuery Timeline::query_track(TrackId track, Timestamp timeline_ts) const {
   return result;
 }
 
+std::vector<ClipRequest> resolve_clip_requests(const Timeline& timeline, Timestamp timeline_ts) {
+  std::vector<ClipRequest> requests;
+  for (const TrackQuery& track_query : timeline.query(timeline_ts)) {
+    for (const ActiveClip& active : track_query.clips) {
+      ClipRequest request;
+      request.track = active.clip->track;
+      request.clip_id = active.clip->id;
+      request.source = active.clip->source;
+      request.source_ts = active.source_ts;
+      request.source_in = active.clip->source_in;
+      request.source_out = active.clip->source_out;
+      request.speed = active.clip->speed;
+      request.reversed = active.clip->reversed;
+      request.layer = active.clip->layer;
+      requests.push_back(request);
+    }
+  }
+  return requests;
+}
+
 }  // namespace mediaflow::core

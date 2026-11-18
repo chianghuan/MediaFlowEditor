@@ -10,19 +10,19 @@ namespace mediaflow::core {
 
 namespace {
 
-bool is_active(const Token& token, TrackId track) {
-  if (token.active_tracks.empty()) {
-    return true;
-  }
-  return std::find(token.active_tracks.begin(), token.active_tracks.end(), track) !=
-         token.active_tracks.end();
-}
-
 // 子 token 共享父 token 的 id / epoch / 时间 / 速率 / 模式 / deadline，
-// 只把活动轨道收窄为本轨道，使各链仍按同一帧推进。
+// 只把活动轨道与素材请求收窄为本轨道，使各链仍按同一帧推进。
 Token sub_token_for(const Token& token, TrackId track) {
   Token sub = token;
   sub.active_tracks.assign(1, track);
+  if (token.clip_plan) {
+    sub.clips.clear();
+    for (const ClipRequest& request : token.clips) {
+      if (request.track == track) {
+        sub.clips.push_back(request);
+      }
+    }
+  }
   return sub;
 }
 
@@ -32,8 +32,11 @@ Task<std::vector<TrackResult>> join_tracks(Stage& owner, const std::vector<Track
                                            const Token& token) {
   std::vector<TrackResult> results;
   results.reserve(tracks.size());
+  // 控制面已解析过素材：未列出的轨道是「编辑语义无素材」，不是「暂时缺帧」。
+  const StageResult inactive =
+      token.clip_plan ? StageResult::no_material() : StageResult::missing();
   for (TrackId track : tracks) {
-    results.push_back(TrackResult{track, StageResult::missing()});
+    results.push_back(TrackResult{track, inactive});
   }
 
   const std::vector<Stage*>& inputs = owner.inputs();
@@ -53,7 +56,7 @@ Task<std::vector<TrackResult>> join_tracks(Stage& owner, const std::vector<Track
   tasks.reserve(tracks.size());
   task_slots.reserve(tracks.size());
   for (std::size_t index = 0; index < tracks.size(); ++index) {
-    if (!is_active(token, tracks[index])) {
+    if (!track_is_active(token, tracks[index])) {
       continue;
     }
     sub_tokens.push_back(sub_token_for(token, tracks[index]));

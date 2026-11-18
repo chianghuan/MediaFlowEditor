@@ -17,8 +17,17 @@ namespace mediaflow::core {
 
 enum class StageStatus {
   ok,
+  // 此刻没有帧，但之后可能出现（解码尚未追上目标、素材开头缺口）。
   missing,
+  // 编辑语义上本拍没有素材：该轨道无片段，或片段已播完（source_out 边界）。
+  // 与 missing 区分：missing 后续可能补帧，no_material 不会。
+  no_material,
   failed,
+  // 单条轨道/素材已到流尾：此后该轨道无帧，下游按透明处理；token 照常发放，
+  // 不影响其它仍有帧的轨道。
+  end_of_stream,
+  // 整条流（全部活动轨道）已到流尾：反馈给上层播放控制，由它停止发放 token。
+  end_of_file,
   // 汇点因截止时间跳过呈现或写出；token 正常完成并归还槽位。
   skipped,
   // token 所属代次已作废（seek / 会话停止）；不输出、不占位、不算失败。
@@ -58,6 +67,18 @@ struct StageResult {
   }
 
   static StageResult missing() { return {}; }
+
+  static StageResult no_material() {
+    return StageResult{StageStatus::no_material, {}, {}, StageError::none};
+  }
+
+  static StageResult end_of_stream() {
+    return StageResult{StageStatus::end_of_stream, {}, {}, StageError::none};
+  }
+
+  static StageResult end_of_file() {
+    return StageResult{StageStatus::end_of_file, {}, {}, StageError::none};
+  }
 
   static StageResult skipped() {
     return StageResult{StageStatus::skipped, {}, {}, StageError::none};

@@ -20,11 +20,25 @@ bool layer_before(const LayerSample& lhs, const LayerSample& rhs) {
   return lhs.clip < rhs.clip;
 }
 
+// 本拍片段计划里该轨道的请求；没有计划或轨道无素材时返回 nullptr。
+// 转场重叠时同一轨道会有两个请求，物化只服务「一轨一帧」，取第一个即可。
+const ClipRequest* find_clip(const Token& token, TrackId track) noexcept {
+  for (const ClipRequest& request : token.clips) {
+    if (request.track == track) {
+      return &request;
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 EffectStage::EffectStage(std::string_view name, Executor& executor, std::vector<TrackId> tracks,
-                         TrackFallbackConfig fallback)
-    : Stage(name, executor), tracks_(std::move(tracks)), fallback_(fallback) {}
+                         TrackFallbackConfig fallback, const EffectParamsVersion* params)
+    : Stage(name, executor),
+      tracks_(std::move(tracks)),
+      fallback_(fallback),
+      params_version_(params) {}
 
 std::optional<LayerSample> EffectStage::on_placeholder(const Token&, const TrackResult&) {
   return std::nullopt;
@@ -34,6 +48,10 @@ Task<StageResult> EffectStage::on_execute(const Token& token) {
   if (inputs().size() != tracks_.size()) {
     co_return StageResult::failed(StageError::invalid_flow);
   }
+
+  // 全链唯一的参数读取点：本拍所有图层共用这一份快照，后续不再回读版本源。
+  const EffectParamsVersion::Snapshot params =
+      params_version_ != nullptr ? params_version_->acquire() : EffectParamsVersion::Snapshot{};
 
   const std::vector<TrackResult> tracks = co_await join_tracks(*this, tracks_, token);
   // 等齐轨道期间可能被 seek 作废：直接放弃排序与合成，避免为过期帧消耗算力。
@@ -53,9 +71,27 @@ Task<StageResult> EffectStage::on_execute(const Token& token) {
   // 占位样本单独存放，保证 layers 中的指针在调用 on_render() 前始终有效。
   std::vector<LayerSample> placeholders;
   placeholders.reserve(tracks.size());
+  // 只有帧、没有样本的轨道在此物化；同样需要稳定地址。
+  std::vector<LayerSample> materialized;
+  materialized.reserve(tracks.size());
 
   for (const TrackResult& track : tracks) {
     if (track.ok()) {
+      if (track.samples().empty()) {
+        // 轨道链止于上传时只产出帧：补齐 track/clip/layer，交给渲染侧统一处理。
+        if (track.result.frame.valid()) {
+          LayerSample sample;
+          sample.frame = track.result.frame;
+          sample.track = track.track;
+          if (const ClipRequest* request = find_clip(token, track.track); request != nullptr) {
+            sample.clip = request->clip_id;
+            sample.layer = request->layer;
+          }
+          materialized.push_back(std::move(sample));
+          layers.push_back(&materialized.back());
+        }
+        continue;
+      }
       for (const LayerSample& sample : track.samples()) {
         layers.push_back(&sample);
       }
@@ -88,7 +124,7 @@ Task<StageResult> EffectStage::on_execute(const Token& token) {
                      return layer_before(*lhs, *rhs);
                    });
 
-  co_return co_await on_render(token, tracks, layers);
+  co_return co_await on_render(token, tracks, layers, params.get());
 }
 
 }  // namespace mediaflow::core

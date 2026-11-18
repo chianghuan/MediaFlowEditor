@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string_view>
 
@@ -28,10 +29,15 @@ namespace mediaflow::core {
 
 class ExportSinkStage final : public Stage {
  public:
+  // CFR 导出时，无帧的 token（missing / no_material / end_of_stream）用它合成一张
+  // 透明帧，保证输出帧数与时间线时长严格一致。未设置时无帧 token 原样返回。
+  using TransparentFrameFactory = std::function<FrameRef()>;
+
   ExportSinkStage(std::string_view name, Executor& executor, IFrameCommitter& committer,
                   TokenId first_token_id = 0,
                   std::chrono::nanoseconds last_committed_ts = std::chrono::nanoseconds::zero(),
-                  bool has_committed = false);
+                  bool has_committed = false,
+                  TransparentFrameFactory transparent_frame = {});
 
   std::size_t committed() const noexcept { return committed_; }
   std::size_t pending() const noexcept { return pending_.size(); }
@@ -64,6 +70,7 @@ class ExportSinkStage final : public Stage {
   Status commit_ready();
 
   IFrameCommitter& committer_;
+  TransparentFrameFactory transparent_frame_;
   std::map<TokenId, PendingFrame> pending_;
   TokenId next_id_ = 0;
   std::chrono::nanoseconds last_committed_ts_{0};

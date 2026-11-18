@@ -83,6 +83,9 @@ class MultiStreamReader::Impl {
     streams_.reserve(format_->nb_streams);
     info_.streams.clear();
     fill_streams();
+    // 素材时间轴零点 = 容器呈现起点：编辑列表可裁掉开头（start_time > 0），
+    // B 帧预滚与编码器 priming 也可能让首帧 pts 为负。
+    origin_ = resolve_origin();
 
     std::fill(std::begin(has_kind_), std::end(has_kind_), false);
     for (const auto& state : streams_) {
@@ -213,6 +216,7 @@ class MultiStreamReader::Impl {
     info_ = ContainerInfo{};
     eof_ = false;
     epoch_ = 0;
+    origin_ = std::chrono::nanoseconds{0};
     std::fill(std::begin(has_kind_), std::end(has_kind_), false);
   }
 
@@ -230,7 +234,10 @@ class MultiStreamReader::Impl {
     BitstreamFormat bitstream_format = BitstreamFormat::annexb;
     bool reanchor_pending = false;
     std::int64_t first_raw_dts = 0;
-    std::chrono::nanoseconds origin{0};
+    // 首包 dts 到素材时间轴零点的偏移：仅在容器缺 pts 时用 dts 兜底。
+    std::chrono::nanoseconds dts_to_timeline{0};
+    // 容器给出的流起点（可能为负或大于 0）；format 起点缺失时作为兜底。
+    std::optional<std::chrono::nanoseconds> start_time;
     std::unique_ptr<TimestampUnwrapper> unwrapper;
     ParameterSetStore parameter_sets;
     std::vector<std::uint8_t> extradata;
@@ -256,6 +263,12 @@ class MultiStreamReader::Impl {
       state.index = static_cast<int>(i);
       state.kind = kind;
       state.time_base = Rational{stream->time_base.num, stream->time_base.den};
+      if (stream->start_time != AV_NOPTS_VALUE) {
+        const auto start = to_nanoseconds(stream->start_time, state.time_base);
+        if (start.has_value()) {
+          state.start_time = start->value;
+        }
+      }
 
       StreamInfo info;
       info.stream_index = static_cast<std::uint8_t>(i);
@@ -318,6 +331,25 @@ class MultiStreamReader::Impl {
         info_.audio_stream_index = public_index;
       }
     }
+  }
+
+  // 素材时间轴零点：容器呈现起点。编辑列表裁掉开头时大于 0；B 帧预滚 /
+  // 编码器 priming 时可能为负。以 format 级起点为准，缺失时取各流起点最小值。
+  std::chrono::nanoseconds resolve_origin() const noexcept {
+    if (format_ != nullptr && format_->start_time != AV_NOPTS_VALUE) {
+      return std::chrono::nanoseconds{
+          av_rescale(format_->start_time, 1'000'000'000, AV_TIME_BASE)};
+    }
+    std::optional<std::chrono::nanoseconds> earliest;
+    for (const StreamState& state : streams_) {
+      if (!state.start_time.has_value()) {
+        continue;
+      }
+      if (!earliest.has_value() || *state.start_time < *earliest) {
+        earliest = state.start_time;
+      }
+    }
+    return earliest.value_or(std::chrono::nanoseconds{0});
   }
 
   // 比特流布局以流级 extradata 为准：avcC/hvcC 以版本号 1 开头，
@@ -390,8 +422,10 @@ class MultiStreamReader::Impl {
 
     if (!state->unwrapper->started()) {
       state->first_raw_dts = raw_dts;
-      const auto origin = to_nanoseconds(raw_dts, state->time_base);
-      state->origin = origin.has_value() ? origin->value : std::chrono::nanoseconds{0};
+      const auto first_dts = to_nanoseconds(raw_dts, state->time_base);
+      state->dts_to_timeline = first_dts.has_value()
+                                   ? first_dts->value - origin_
+                                   : std::chrono::nanoseconds{0};
     } else if (state->reanchor_pending) {
       state->reanchor_pending = false;
       const std::int64_t delta = raw_dts - state->first_raw_dts;
@@ -411,13 +445,14 @@ class MultiStreamReader::Impl {
 
     if (native->pts != AV_NOPTS_VALUE) {
       const auto pts = to_nanoseconds(native->pts, state->time_base);
-      packet.pts = pts.has_value() ? pts->value - state->origin : packet.dts;
+      // 素材时间 = 容器时间 - 呈现起点；音频流用同一零点，保持音画相对关系。
+      packet.pts = pts.has_value() ? pts->value - origin_
+                                   : packet.dts + state->dts_to_timeline;
     } else {
-      packet.pts = packet.dts;
+      packet.pts = packet.dts + state->dts_to_timeline;
     }
-    if (packet.pts < std::chrono::nanoseconds{0}) {
-      packet.pts = std::chrono::nanoseconds{0};
-    }
+    // 负 pts 合法：B 帧的解码顺序可早于呈现起点，编辑列表也允许素材在时间轴
+    // 零点之前保留预滚样本；截断为 0 会改变帧的真实位置。
 
     // 无 extradata 的流：首个关键帧内提取参数集，并标记偏移供解码器使用。
     if (state->kind == StreamKind::video && state->has_video_codec &&
@@ -449,7 +484,9 @@ class MultiStreamReader::Impl {
     if (format_ == nullptr) {
       return core::ErrorCode::container_seek_failed;
     }
-    const std::int64_t target = av_rescale_q(timeline_ts.count(),
+    // timeline_ts 是素材时间轴时刻（0 = 素材呈现起点），容器定位要叠加起点偏移。
+    const std::chrono::nanoseconds container_ts = timeline_ts + origin_;
+    const std::int64_t target = av_rescale_q(container_ts.count(),
                                              AVRational{1, 1'000'000'000},
                                              AV_TIME_BASE_Q);
     const int result = av_seek_frame(format_, -1, target, AVSEEK_FLAG_BACKWARD);
@@ -457,6 +494,10 @@ class MultiStreamReader::Impl {
       log_error("av_seek_frame", result);
       return core::ErrorCode::container_seek_failed;
     }
+    std::fprintf(stderr, "[dbg] reposition target=%lld origin=%lld pos=%lld\n",
+                 static_cast<long long>(target),
+                 static_cast<long long>(origin_.count() / 1000),
+                 static_cast<long long>(format_->pb ? avio_tell(format_->pb) : -1));
     clear_queues();
     eof_ = false;
     ++epoch_;
@@ -499,6 +540,8 @@ class MultiStreamReader::Impl {
   bool eof_ = false;
   ReaderStats stats_;
   std::uint64_t epoch_ = 0;
+  // 素材时间轴零点在容器时间轴上的位置（ns）；对外包时间戳统一减去该值。
+  std::chrono::nanoseconds origin_{0};
 };
 
 MultiStreamReader::MultiStreamReader(ReaderOptions options)
