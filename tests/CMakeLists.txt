@@ -72,6 +72,7 @@ endif()
 # 容器与软解码用例只在检测到 FFmpeg 时注册；无 FFmpeg 环境下核心模块测试照常运行。
 if(MEDIAFLOW_FFMPEG_FOUND)
   target_sources(mediaflow_unit_tests PRIVATE
+    unit/audio_encoder_test.cpp
     unit/encoded_packet_test.cpp
     unit/multi_stream_reader_test.cpp
     unit/mux_test.cpp

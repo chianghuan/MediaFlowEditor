@@ -3,7 +3,7 @@
 动机见 [proposal.md](./proposal.md)。相关前置能力已由其他 change 定型：
 
 - `ffmpeg-container`：`MultiStreamReader`（共享读取、按流分流）、`MuxStage`（多流封装、按流有序、可选交错）、`EncodedPacket{kind}`、`AudioStreamParams`、`SampleConverter`（平面↔交错）。
-- `audio-pipeline`：音频独立图、离线输出（预卷与尾部裁剪）、静音区间语义、延迟聚合。
+- `audio-flow`：音频独立图、离线输出（预卷与尾部裁剪）、静音区间语义、延迟聚合。
 - `video-compose-export`：导出窗口（sink-paced、按 pts 严格递增）、导出图装配约束。
 - `platform-abstraction`：封装接口的按流有序提交与交错选项；音频设备输出 `IAudioOutput`；**不定义音频编码 HAL**。
 
@@ -23,7 +23,7 @@
 - 不实现多码率/多音轨输出（只输出一条混音后的主音轨）。
 - 不实现响度归一化、限幅等母带级处理（属效果链）。
 - 不实现平台音频硬编；不新增 HAL 接口。
-- 不实现播放侧音频输出（属 audio-pipeline + platform-abstraction）。
+- 不实现播放侧音频输出（属 audio-flow + platform-abstraction）。
 
 ## Decisions
 
@@ -65,9 +65,9 @@ class AudioEncodeStage {
 
 ### D3: AudioExportSink——离线拉取，不依赖设备时钟
 
-- `AudioExportSink` 按导出窗口的样本区间向音频图请求数据（复用 audio-pipeline 的离线输出阶段），把结果送 `AudioEncodeStage`。
+- `AudioExportSink` 按导出窗口的样本区间向音频图请求数据（复用 audio-flow 的离线输出阶段），把结果送 `AudioEncodeStage`。
 - 无设备时钟、无欠载填静音（欠载只存在于播放路径）；若音频图尚未产出，Sink 以协程挂起等待，不填静音掩盖问题。
-- 预卷与尾部裁剪沿用 audio-pipeline 的离线输出：效果延迟通过提前渲染 `effect_latency` 补偿，输出长度与时间线严格一致。
+- 预卷与尾部裁剪沿用 audio-flow 的离线输出：效果延迟通过提前渲染 `effect_latency` 补偿，输出长度与时间线严格一致。
 - 尾部不足一个 AAC 帧时，用静音补齐到整帧再编码；输出的容器时长按时间线时长写入，补齐样本不可听、不改变总时长语义。
 - 音频 Sink 与视频 Sink 互不驱动：两者由同一个导出窗口按时间推进，不允许「音频等视频解码完成」这类串行化。
 
@@ -79,7 +79,7 @@ class AudioEncodeStage {
 音频链: 共享 Reader -> 离线音频图 -> AudioExportSink -> AudioEncodeStage -> ┘
 ```
 
-- 音频与视频共享同一个 `MultiStreamReader`（audio-pipeline 已定义），导出期同样成立；不允许为导出另开文件句柄。
+- 音频与视频共享同一个 `MultiStreamReader`（audio-flow 已定义），导出期同样成立；不允许为导出另开文件句柄。
 - 音频包与视频包提交到同一个 `MuxStage`；`MuxStage` 按流校验严格递增，跨流不要求全局有序。
 - **默认 `interleave=true`**：两个生产者各自推进，muxer 按 dts 缓冲交错，适合 MP4/MOV 的可寻址输出。
 - **`interleave=false`** 时提交顺序由装配层显式编排（先视频全部、后音频全部，或反之），装配层必须保证每流递增；该模式只用于分片/流式或离线批量写出，不作为默认。
@@ -88,7 +88,7 @@ class AudioEncodeStage {
 
 ### D5: 静音导出语义
 
-- 静音由 audio-pipeline 以「等长显式静音」表达；编码阶段不检测静音、不做「全静音跳过编码」的优化。
+- 静音由 audio-flow 以「等长显式静音」表达；编码阶段不检测静音、不做「全静音跳过编码」的优化。
 - 全部轨道静音时，仍然逐帧编码静音样本，产出一条有效 AAC 音频流；不得省略音频流、不得缩短总时长。
 - 静音区间的样本数必须与时间线区间一致，编码后的包数量因此与有声场景一致（同一时长）。
 - 理由：省略音频流会让播放器/下游工具看到「无音轨」的产物，与用户选择「静音」而非「删除音轨」的编辑意图不符；也避免导出链路出现按内容分支的非确定性行为。
@@ -119,6 +119,6 @@ class AudioEncodeStage {
 2. 落 `AudioEncodeStage` 与单测（pts 由样本数推导、flush 收尾、reset 无残留）。
 3. 落 `AudioExportSink` 与单测（无设备时钟、样本区间推进、尾部补齐）。
 4. 装配导出图（视频链 + 音频链 + 同一 MuxStage），跑端到端导出用例（含全静音用例）。
-5. 与 ffmpeg-container / audio-pipeline / video-compose-export 的接口对齐检查。
+5. 与 ffmpeg-container / audio-flow / video-compose-export 的接口对齐检查。
 
 回滚：移除音频支路装配即可退回「仅视频导出」；`ffmpeg/audio_encoder` 与两个阶段实现可独立删除，不影响既有视频链。

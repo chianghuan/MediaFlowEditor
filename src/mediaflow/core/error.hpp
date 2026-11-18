@@ -40,6 +40,8 @@ enum class ErrorCode : std::uint16_t {
 
   // 音频：300-399
   audio_failed = 300,
+  audio_encode_failed = 301,
+  audio_encode_config_unsupported = 302,
 
   // 同步：400-499
   sync_failed = 400,
@@ -86,6 +88,10 @@ constexpr std::string_view error_message(ErrorCode code) noexcept {
       return "render failed";
     case ErrorCode::audio_failed:
       return "audio failed";
+    case ErrorCode::audio_encode_failed:
+      return "audio encode failed";
+    case ErrorCode::audio_encode_config_unsupported:
+      return "audio encode configuration unsupported";
     case ErrorCode::sync_failed:
       return "sync failed";
     case ErrorCode::container_open_failed:

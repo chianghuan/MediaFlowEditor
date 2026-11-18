@@ -14,7 +14,7 @@
 **Non-Goals:**
 
 - 不实现 byPts 时钟源（`SourcePtsClock`），仅预留接口位。
-- 不实现音频阶段本身（属 audio-pipeline）。
+- 不实现音频阶段本身（属 audio-flow）。
 - 不实现导出期同步（导出无设备时钟，时间由时间线映射直接计算）。
 
 ## Decisions
@@ -49,12 +49,12 @@ anchor: 视频帧呈现时刻 M 对应时间线 P
 | 连续失败 | 回退为音频自由运行的降级模式，视频追帧 |
 
 - `AVSyncController` 仅在播放图启用；导出图的时间均由时间线映射直接计算，天然对齐。
-- 对齐基准是呈现时刻：`audio_schedule(T) = T - (device_latency + effect_latency)`、`video_present(T) = T - (decode_latency + composite_latency + present_latency)`；延迟聚合由 audio-pipeline 提供。
+- 对齐基准是呈现时刻：`audio_schedule(T) = T - (device_latency + effect_latency)`、`video_present(T) = T - (decode_latency + composite_latency + present_latency)`；延迟聚合由 audio-flow 提供。
 
 ### D10: epoch 取消与双图原子刷新
 
 - `Transport.epoch` 是唯一权威状态，seek/参数突变时自增。
-- **`Transport.speed` 变更属于参数突变**：与 seek 同路径自增 epoch，不得只改目标时间而不刷新两图；音频图在同一次刷新中重置时间伸缩与重采样状态。变速（0.25x～4x）由 audio-pipeline 的 `TimeStretchStage` 承担，MUST NOT 用 D8 的 ±0.3% 重采样微调实现——后者只修正时钟漂移。
+- **`Transport.speed` 变更属于参数突变**：与 seek 同路径自增 epoch，不得只改目标时间而不刷新两图；音频图在同一次刷新中重置时间伸缩与重采样状态。变速（0.25x～4x）由 audio-flow 的 `TimeStretchStage` 承担，MUST NOT 用 D8 的 ±0.3% 重采样微调实现——后者只修正时钟漂移。
 - 视频侧：在途 token 在下一个 `co_await` 点检查 epoch 并退出；取消路径必须归还槽位（RAII guard 由流核心保证）。
 - 音频侧：render 回调只读原子 epoch，发现变更后填充静音并请求上游重置，不在回调内做重活。
 - 两图都必须在同一 epoch 下重建，禁止单边 flush——seek 后不得出现一边已到新位置而另一边仍在旧位置的状态。

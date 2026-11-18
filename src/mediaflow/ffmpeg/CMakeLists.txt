@@ -19,6 +19,7 @@ set(MEDIAFLOW_FFMPEG_FOUND ON CACHE INTERNAL "FFmpeg 容器层是否可用")
 set(MEDIAFLOW_FFMPEG_INCLUDE_DIRS "${FFMPEG_INCLUDE_DIRS}" CACHE INTERNAL "FFmpeg 头文件目录")
 
 add_library(mediaflow_ffmpeg STATIC
+  audio_encoder.cpp
   encoded_packet.cpp
   multi_stream_reader.cpp
   muxer.cpp
@@ -37,4 +38,7 @@ target_link_libraries(mediaflow_ffmpeg
   PUBLIC mediaflow_core
   PRIVATE FFMPEG::FFMPEG)
 target_compile_definitions(mediaflow_ffmpeg PUBLIC MEDIAFLOW_HAS_FFMPEG=1)
+if(MEDIAFLOW_BUILD_TESTS)
+  target_compile_definitions(mediaflow_ffmpeg PUBLIC MEDIAFLOW_AUDIO_ENCODER_TESTING=1)
+endif()
 mediaflow_set_project_options(mediaflow_ffmpeg)

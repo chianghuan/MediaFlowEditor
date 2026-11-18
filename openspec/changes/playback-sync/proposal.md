@@ -14,7 +14,7 @@
 ### New Capabilities
 
 - `playback-clock`: 本 change 承载其中「传输状态」「固定帧率时钟源」「时钟源可替换」三块需求（「seek 取消语义」「截止时间」已由 runtime-stream-core 承载）。
-- `audio-graph-sync`: 本 change 承载其中「播放期音画同步」「双图原子刷新」两块需求（其余四块已由 audio-pipeline 承载）。
+- `audio-graph-sync`: 本 change 承载其中「播放期音画同步」「双图原子刷新」两块需求（其余四块已由 audio-flow 承载）。
 
 ### Modified Capabilities
 
@@ -23,6 +23,6 @@
 ## Impact
 
 - 新增 Transport、固定帧率时钟源、AVSyncController、降级模式实现。
-- 依赖 runtime-stream-core（pump 消费时钟接口、epoch 取消）、audio-pipeline（延迟聚合、重采样微调手段）。
+- 依赖 runtime-stream-core（pump 消费时钟接口、epoch 取消）、audio-flow（延迟聚合、重采样微调手段）。
 - seek 语义横跨两图：epoch 自增由 Transport 权威发起，视频在途 token 取消与音频回调静音遵循同一 epoch。
 - byPts 模式（按素材原始 pts 驱动）不在范围内，仅保证时钟源接口能容纳它。
