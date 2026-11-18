@@ -7,7 +7,7 @@
 - `platform/` 目前只有 CMake 占位，没有任何后端；仓库没有任何可执行入口。
 - `video-decode-pipeline`（Demux/Decode/Upload）、`video-compose-export`（ColorConvert/Compositor）、`playback-sync`（Transport/CFR）尚未实现，预览装配必须允许分阶段接入。
 
-硬约束：核心/抽象/阶段层不出现平台 SDK 头文件与散落 `#ifdef`；平台实现只能存在于 `platform` 后端内，并由构建选项隔离。
+硬约束：核心/抽象/阶段层不得新增预览平台 SDK 依赖与散落 `#ifdef`；预览的 Win32/GDI 实现只能存在于 `platform/desktop_preview`，并由构建选项隔离。`core/executor/thread_name_*` 是既有线程命名平台实现，作为扫描例外保留，不属于本变更新增的预览后端。
 
 ## Goals / Non-Goals
 
@@ -35,7 +35,7 @@ src/mediaflow/platform/desktop_preview/ # 静态库：窗口、CPU 渲染后端�
 
 - 依赖方向单向：`apps/preview` → `platform/desktop_preview` → `core`/`hal`/`pipeline`/`ffmpeg`。
 - `desktop_preview` 的公开头只暴露 `hal`/`core` 类型（如返回 `std::unique_ptr<hal::IRenderer>` 的工厂与窗口配置），不向上层泄漏 Win32 类型。
-- Win32 头文件只出现在该子目录的 `.cpp` 内；仓库其余位置不出现 `windows.h`、`windowsx.h` 等。
+- 预览新增的 Win32 头文件只出现在该子目录的 `.cpp` 内；扫描时仅豁免既有 `core/executor/thread_name_*` 线程命名平台实现，其余位置不得新增 `windows.h`、`windowsx.h` 等依赖。
 
 替代方案：WinForm/.NET 子进程 + 共享内存传帧。被否：引入第二套运行时、跨进程/跨语言拷贝与构建集成成本都高于 Win32 + GDI 位图，而本期只需要「把一张 BGRA 图贴到窗口」。
 
@@ -57,7 +57,7 @@ src/mediaflow/platform/desktop_preview/ # 静态库：窗口、CPU 渲染后端�
 - **执行器**：与 mock 后端一致，`InlineExecutor` + `SerialExecutor`；`render` 在调用线程同步完成，不额外开线程，也不加锁（由渲染阶段单线程访问）。
 - **configure**：接受 `bgra8` / `rgba8`，其余返回 `unsupported_format`；输出池按配置的池键建立。
 - **render**：按图层数组顺序从下到上合成，支持 `source_over` / `add` / `multiply`、`opacity`，以及从列主序 4x4 矩阵提取的 2D 缩放与平移（最近邻采样）；输出统一为 `bgra8`（GDI 32bpp 直接可用，避免呈现时再转一次）。
-- **import_texture**：只接受 `cpu_buffer`，包装指针生成帧视图、不拷贝——这是软解 YUV 帧零拷贝进入渲染层的通道；`native_texture` / `platform_buffer` 返回 `unsupported_format`，由调用方显式降级。
+- **import_texture**：只接受 `cpu_buffer`，包装指针生成帧视图、不拷贝——这是软解 YUV 帧零拷贝进入渲染层的通道；同时持有 `ExternalTexture::owner`，保证上游局部帧释放后源载荷仍存活。`native_texture` / `platform_buffer` 返回 `unsupported_format`，由调用方显式降级。
 
 不新增 HAL 接口。若 `video-compose-export` 的 `ColorConvertStage` 通过 `IRenderer::render` 提交 YUV→RGBA 转换，则本后端在 M3 扩展 `render` 对输入平面的支持，接口保持不变。
 
@@ -100,6 +100,10 @@ M1 让窗口、纹理池、呈现与退出路径立即可验证；M2/M3 只替�
 - 命令行：`mediaflow_windows_preview <素材路径>`；可选 `--fps <n>` 覆盖驱动帧率、`--size <WxH>` 覆盖输出尺寸。
 - 打开失败、无视频流、解码首帧失败：向 stderr 打一条中文错误并返回非零码，不弹对话框、不进入消息循环。
 - 本期不做 seek / 暂停 UI；关闭窗口即退出。
+
+### D9 零拷贝导入的源帧所有权
+
+M2 实机验证发现：`UploadStage` 的局部上游 `FrameRef` 在下游消费导入纹理前释放；当解码池保留列表已满时，源 YUV 缓冲会被立即销毁，形成悬空指针。为避免复制整帧或引入预览专用保活阶段，`ExternalTexture` 增加可选 `core::FrameRef owner`，`UploadStage` 传入上游帧，导入后端随纹理元数据持有该所有者。所有者允许随池化元数据保留至复用或后端销毁，但不得早于导入帧释放；这是加法式生命周期修复，不改变纹理格式、池键或渲染行为。
 
 ## Risks / Trade-offs
 

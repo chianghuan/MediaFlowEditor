@@ -9,3 +9,7 @@ add_library(mediaflow_platform INTERFACE)
 add_library(mediaflow::platform ALIAS mediaflow_platform)
 
 target_link_libraries(mediaflow_platform INTERFACE mediaflow::hal)
+
+if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
+  add_subdirectory(desktop_preview)
+endif()

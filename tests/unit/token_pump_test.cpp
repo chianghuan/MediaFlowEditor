@@ -184,6 +184,29 @@ TEST(FixedIntervalClock, RationalFrameTimesDoNotDrift) {
   EXPECT_EQ(ntsc.timestamp(30000), seconds(1001));
 }
 
+TEST(FixedIntervalClock, AdjacentTokenTimesUseExactRationalCadence) {
+  using namespace std::chrono;
+
+  constexpr struct Rate {
+    std::uint32_t numerator;
+    std::uint32_t denominator;
+  } rates[] = {{1, 1}, {24, 1}, {24000, 1001}, {30000, 1001}, {60000, 1001}, {1000, 1}};
+
+  for (const Rate rate : rates) {
+    FixedIntervalClock clock(rate.numerator, rate.denominator);
+    for (std::uint64_t index = 0; index < 256; ++index) {
+      const auto expected = [](std::uint64_t frame, Rate value) {
+        return nanoseconds(static_cast<nanoseconds::rep>(
+            frame * value.denominator * 1'000'000'000ULL / value.numerator));
+      };
+      const nanoseconds current = expected(index, rate);
+      const nanoseconds next = expected(index + 1, rate);
+      EXPECT_EQ(clock.timestamp(index), current);
+      EXPECT_EQ(clock.timestamp(index + 1) - clock.timestamp(index), next - current);
+    }
+  }
+}
+
 TEST(FixedIntervalClock, BoundarySelectsNewFrame) {
   using namespace std::chrono;
 

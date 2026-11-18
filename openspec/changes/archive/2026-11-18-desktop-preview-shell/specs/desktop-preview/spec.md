@@ -54,7 +54,8 @@
 #### Scenario: 平台依赖不扩散
 
 - **WHEN** 检查核心层、抽象层与阶段层源码
-- **THEN** 其中不出现桌面平台 SDK 头文件，也不出现以平台为条件的散落编译分支
+- **THEN** 本变更不在其中新增桌面平台 SDK 头文件，也不新增以平台为条件的散落编译分支
+- **AND** 预览的 Win32/GDI 头文件只出现在 `platform/desktop_preview`；平台扫描仅豁免既有 `core/executor/thread_name_*` 线程命名实现
 
 ### Requirement: 开发期限定
 

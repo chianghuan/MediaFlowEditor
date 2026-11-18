@@ -10,19 +10,24 @@ namespace mediaflow::hal {
 
 namespace {
 
-// mock 纹理池的 traits：真实载荷就是 GpuTexture 元数据结构体（D17）。
+struct MockTexture {
+  GpuTexture texture;
+  core::FrameRef owner;
+};
+
+// mock 纹理池的 traits：首成员就是 GpuTexture 元数据结构体（D17）。
 // payload_size 置 0：几何与格式从结构体读取，不按字节长度计算。
 core::BufferTraits texture_traits(const TextureDescriptor& descriptor) {
   core::BufferTraits traits;
   traits.create = [descriptor]() -> void* {
-    auto* texture = new GpuTexture{};
-    texture->width = descriptor.width;
-    texture->height = descriptor.height;
-    texture->format = descriptor.format;
-    texture->kind = descriptor.kind;
-    return texture;
+    auto* storage = new MockTexture{};
+    storage->texture.width = descriptor.width;
+    storage->texture.height = descriptor.height;
+    storage->texture.format = descriptor.format;
+    storage->texture.kind = descriptor.kind;
+    return storage;
   };
-  traits.destroy = [](void* payload) { delete static_cast<GpuTexture*>(payload); };
+  traits.destroy = [](void* payload) { delete static_cast<MockTexture*>(payload); };
   traits.payload_size = 0;
   return traits;
 }
@@ -87,11 +92,12 @@ core::Expected<ImportedTexture> MockGpuContext::import_texture(const ExternalTex
   if (!handle.valid()) {
     return core::ErrorCode::render_failed;
   }
-  if (auto* texture = handle.as<GpuTexture>(); texture != nullptr) {
-    texture->native_texture = external.native_handle;
-    texture->completion_fence = 0;  // mock：立即完成
+  if (auto* storage = handle.as<MockTexture>(); storage != nullptr) {
+    storage->texture.native_texture = external.native_handle;
+    storage->texture.completion_fence = 0;  // mock：立即完成
     // 导入保持源表面的色彩描述，下游据此判定是否走 HDR 转换。
-    texture->color = external.color;
+    storage->texture.color = external.color;
+    storage->owner = external.owner;
   }
 
   ImportedTexture imported;

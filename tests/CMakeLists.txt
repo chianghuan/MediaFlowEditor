@@ -40,6 +40,7 @@ add_executable(mediaflow_unit_tests
   unit/token_pump_test.cpp
   unit/track_fallback_test.cpp
   unit/track_join_test.cpp
+  unit/transport_test.cpp
   unit/thread_name_test.cpp
   unit/upload_stage_test.cpp
   unit/video_decoder_test.cpp
@@ -55,6 +56,14 @@ add_executable(mediaflow_unit_tests
 
 target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow::pipeline mediaflow_hal_mock)
 mediaflow_set_project_options(mediaflow_unit_tests)
+
+if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
+  target_sources(mediaflow_unit_tests PRIVATE
+    unit/desktop_renderer_test.cpp
+    unit/desktop_window_test.cpp
+  )
+  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_desktop_preview)
+endif()
 
 # 容器与软解码用例只在检测到 FFmpeg 时注册；无 FFmpeg 环境下核心模块测试照常运行。
 if(MEDIAFLOW_FFMPEG_FOUND)

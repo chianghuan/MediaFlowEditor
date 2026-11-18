@@ -42,6 +42,7 @@ core::Task<StageResult> UploadStage::on_execute(const core::Token& token) {
   external.width = config_.texture.width;
   external.height = config_.texture.height;
   external.color = config_.color;
+  external.owner = upstream.frame;
 
   core::Expected<hal::ImportedTexture> imported = context_.import_texture(external);
   if (!imported) {

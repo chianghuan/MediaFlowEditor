@@ -83,6 +83,7 @@ struct ExternalTexture {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   ColorInfo color;                         // 源表面的色彩描述（HDR 导入必须填写）
+  core::FrameRef owner;                    // 非空时由后端随导入帧持有，保证零拷贝源载荷存活
 };
 
 // 导入产物：帧视图与 fence 打包，二者同生命周期。

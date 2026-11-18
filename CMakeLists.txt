@@ -11,11 +11,20 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(MEDIAFLOW_BUILD_TESTS "构建单元测试" ON)
 option(MEDIAFLOW_WARNINGS_AS_ERRORS "把编译警告视为错误" ON)
+option(MEDIAFLOW_BUILD_DESKTOP_PREVIEW "构建桌面预览程序（仅开发用，仅 Windows）" OFF)
 
 include(ProjectOptions)
 include(StaticAnalysis)
 
 add_subdirectory(src/mediaflow)
+
+if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW)
+  if(WIN32)
+    add_subdirectory(apps/preview)
+  else()
+    message(STATUS "桌面预览仅支持 Windows，跳过 mediaflow_windows_preview。")
+  endif()
+endif()
 
 if(MEDIAFLOW_BUILD_TESTS)
   enable_testing()

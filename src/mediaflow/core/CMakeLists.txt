@@ -19,6 +19,7 @@ add_library(mediaflow_core STATIC
   runtime/token_admission.cpp
   runtime/token_pump.cpp
   runtime/track_join.cpp
+  runtime/transport.cpp
   timeline/timeline.cpp
   timeline/frame_table.cpp
   timeline/frame_cursor.cpp

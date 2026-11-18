@@ -24,4 +24,4 @@
 
 - 新增 `src/mediaflow/platform/desktop_preview/`（Win32 窗口、CPU 渲染后端、DIB 呈现、预览专用过渡阶段）与 `apps/preview/`（可执行入口）；`platform/CMakeLists.txt`、根 `CMakeLists.txt` 各增加一段受选项保护的子目录注册。
 - 依赖 `video-decode-pipeline`（Demux/Decode/Upload）、`video-compose-export`（ColorConvert/Compositor）、`playback-sync`（Transport/CFR 时钟）；在这些完成前，预览外壳以测试图卡先行验证窗口与呈现路径。
-- 不修改 core / hal / pipeline 的任何接口与行为；移动端后端、GPU 渲染、导出、编辑交互均不受影响。
+- 除为零拷贝导入补充源帧所有权外，不修改 core / hal / pipeline 的既有接口与行为；该修复仅在 `ExternalTexture` 增加可选 `FrameRef` 所有者，并由 `UploadStage` 传递。移动端后端、GPU 渲染、导出、编辑交互均不受影响。

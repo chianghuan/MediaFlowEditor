@@ -99,6 +99,41 @@ TEST(UploadStage, ImportsTextureWithoutCopyingFrame) {
   EXPECT_TRUE(&context.texture_pool(rgba8_descriptor()) == &textures);
 }
 
+TEST(UploadStage, ImportedTextureKeepsSourceAliveAfterFlowDestroyed) {
+  core::InlineExecutor executor;
+  std::unique_ptr<hal::IRenderer> renderer =
+      hal::mediaflow_hal_create_mock_renderer(std::chrono::milliseconds(1));
+  hal::IGpuContext& context = renderer->context();
+  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4), 0);
+  core::StageResult result;
+  const void* source_payload = nullptr;
+
+  {
+    core::FrameRef source_frame{bytes.acquire()};
+    ASSERT_TRUE(source_frame.valid());
+    source_payload = source_frame.payload();
+    core::FlowBuilder builder;
+    auto& source = builder.add_stage<FrameSourceStage>(executor, std::move(source_frame));
+    auto& upload = builder.add_stage<UploadStage>(
+        "upload", executor, context, make_config(hal::TextureKind::platform_buffer));
+    ASSERT_EQ(builder.connect(source, upload), core::FlowError::none);
+    ASSERT_EQ(builder.set_output(upload), core::FlowError::none);
+    core::FlowBuildResult built = builder.build();
+    ASSERT_TRUE(built.ok());
+
+    core::Token token;
+    token.epoch = 1;
+    result = core::sync_wait(built.flow.execute(token));
+  }
+
+  ASSERT_EQ(result.status, core::StageStatus::ok);
+  ASSERT_TRUE(result.frame.valid());
+  const auto* texture = result.frame.as<hal::GpuTexture>();
+  ASSERT_TRUE(texture != nullptr);
+  EXPECT_TRUE(texture->native_texture == source_payload);
+  EXPECT_EQ(bytes.live_count(), std::size_t{1});
+}
+
 TEST(UploadStage, ReportsFailureWhenImportPathUnsupported) {
   core::InlineExecutor executor;
   std::unique_ptr<hal::IRenderer> renderer =
