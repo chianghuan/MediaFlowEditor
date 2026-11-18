@@ -72,9 +72,15 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
   constexpr std::chrono::nanoseconds kSelectionTolerance = std::chrono::microseconds(1);
   const FrameReorderBuffer::Direction direction =
       reversed ? FrameReorderBuffer::Direction::reverse : FrameReorderBuffer::Direction::forward;
-  // 变速 < 1 或倒放时会出现重复/回访目标，必须保留当前帧；常速正放取走即删，
-  // 避免已消费的旧帧被再次选中。
-  const bool hold = reversed || token.speed < 1.0;
+  // 重复/回访目标必须保留当前帧：倒放、变速 < 1，以及源帧率低于输出帧率时
+  // 同一源帧都会被多次请求。取走即删会让重复目标找不到不晚于目标的帧，进而
+  // 一路解码到素材末尾（单 token 提交上千个包，同步恢复链会耗尽调用栈）。
+  const bool hold = true;
+
+  // 安全点已到、缓冲里却没有不晚于目标的帧时，仍允许再探测的包数上限：
+  // 乱序产出（B 帧）可能让目标帧晚于更大的 pts 到来。探测不到即复用当前帧，
+  // 避免重复目标退化成「解码到素材末尾」。
+  constexpr std::size_t kReorderProbeLimit = 16;
 
   // 代次切换（seek）、换片段/素材/方向都必须重置会话：flush 是唯一的状态重置入口，
   // 并让 demux 重新定位建段。
@@ -117,6 +123,7 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
   }
 
   std::size_t packets = 0;
+  std::size_t probes = 0;
   bool rolled_back = false;
   std::optional<std::chrono::nanoseconds> first_packet_pts;
   std::optional<std::chrono::nanoseconds> last_packet_pts;
@@ -139,7 +146,8 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
     }
 
     if (std::optional<hal::DecodedFrame> frame =
-            reorder_.take_for(source_ts, kSelectionTolerance, direction, hold)) {
+            reorder_.take_for(source_ts, kSelectionTolerance, direction, hold,
+                              demux_exhausted_ || probes >= kReorderProbeLimit)) {
       if (trace) {
         std::cerr << "[dbg] " << name() << " tok=" << token.id << " epoch=" << token.epoch
                   << " target=" << source_ts.count() / 1000 << "us pts="
@@ -167,6 +175,7 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
       segment_start_pts_.reset();
       last_decoded_pts_.reset();
       packets = 0;
+      probes = 0;
       const core::Status sought = co_await core::await_on(executor(), demux_.seek(source_ts));
       if (!sought.ok()) {
         co_return StageResult::failed(StageError::execution_failed);
@@ -273,6 +282,8 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
         co_return StageResult::cancelled();
       }
     }
+    // 本拍又前进了一个包：探测预算用于确认目标帧确实不会再来。
+    ++probes;
   }
 }
 

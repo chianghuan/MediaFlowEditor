@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "canvas": {"width": 640, "height": 360},
+  "assets": [
+    {"id": "a", "path": "../media/not-found.mp4"}
+  ],
+  "tracks": [
+    {
+      "id": "v1",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "video",
+          "asset": "a",
+          "layer": 0,
+          "timeline": {"start": 0, "end": 3000},
+          "source": {"in": 0, "out": 3000}
+        }
+      ]
+    }
+  ]
+}

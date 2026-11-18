@@ -109,6 +109,10 @@ std::vector<ClipRequest> resolve_clip_requests(const Timeline& timeline, Timesta
   std::vector<ClipRequest> requests;
   for (const TrackQuery& track_query : timeline.query(timeline_ts)) {
     for (const ActiveClip& active : track_query.clips) {
+      // 离线片段不产生素材请求：本拍该轨道按「无素材」参与汇合，由输出策略兜底。
+      if (active.clip->offline) {
+        continue;
+      }
       ClipRequest request;
       request.track = active.clip->track;
       request.clip_id = active.clip->id;

@@ -27,6 +27,7 @@ struct FlowUpdateResult {
   std::size_t created_tracks = 0;  // 新建链的轨道数
   std::size_t removed_tracks = 0;  // 移除链的轨道数
   Stage* compositor = nullptr;     // 合成阶段；首次构建失败时为 nullptr
+  Stage* sink = nullptr;           // 汇点阶段；未提供汇点工厂时为 nullptr
 
   bool ok() const noexcept { return error == FlowError::none; }
 };
@@ -41,7 +42,12 @@ class FlowCompiler {
   // 返回 nullptr 表示合成阶段构建失败。
   using CompositorFactory = std::function<Stage*(FlowBuilder& builder, const std::vector<TrackId>& tracks)>;
 
-  FlowCompiler(TrackChainFactory track_factory, CompositorFactory compositor_factory);
+  // 构建合成阶段的下游汇点（如预览呈现）；可为空。
+  // 汇点只创建一次，编译时保证 合成 -> 汇点 的连接存在，并作为整图输出。
+  using SinkFactory = std::function<Stage*(FlowBuilder& builder, Stage& compositor)>;
+
+  FlowCompiler(TrackChainFactory track_factory, CompositorFactory compositor_factory,
+               SinkFactory sink_factory = {});
 
   // 首次构建或按时间线结构增量重建。图实例保存在编译器内，跨调用复用。
   // 失败时仍保留编译器中已有的阶段，但不保证图可用；修正输入后可再次调用。
@@ -50,6 +56,7 @@ class FlowCompiler {
   Flow& flow() noexcept { return flow_; }
   const Flow& flow() const noexcept { return flow_; }
   Stage* compositor() const noexcept { return compositor_; }
+  Stage* sink() const noexcept { return sink_; }
 
  private:
   // 一条轨道链的复用单元：末端阶段 + 本链创建的全部阶段（用于整体移除）。
@@ -61,8 +68,13 @@ class FlowCompiler {
 
   TrackChainFactory track_factory_;
   CompositorFactory compositor_factory_;
+  SinkFactory sink_factory_;
   Flow flow_;
   Stage* compositor_ = nullptr;
+  Stage* sink_ = nullptr;
+  // 合成阶段构建时的轨道集合；轨道集合变化时需要重建合成/汇点，
+  // 因为 EffectStage 的等待与图层排序都绑定构造时的轨道列表。
+  std::vector<TrackId> compositor_tracks_;
   std::vector<TrackChain> chains_;
 };
 

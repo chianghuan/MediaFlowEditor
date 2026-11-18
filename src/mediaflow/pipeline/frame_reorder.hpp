@@ -41,10 +41,12 @@ class FrameReorderBuffer {
   // 取整方式不同（floor vs 最近）时可能差 1ns，恰好落在帧边界前。
   // 返回 nullopt 表示安全点尚未到达，或缓冲中没有不晚于 target + tolerance 的帧。
   // hold=true 时选中帧保留在缓冲中，重复目标仍能取到同一帧。
+  // allow_held 仅在「安全点已到、缓冲里全是不晚于目标之后」时允许退回保留帧：
+  // 调用方用有限的探测预算确认目标帧确实不会再来后置位（低源帧率/坏流）。
   std::optional<hal::DecodedFrame> take_for(std::chrono::nanoseconds target,
                                             std::chrono::nanoseconds tolerance = {},
                                             Direction direction = Direction::forward,
-                                            bool hold = false);
+                                            bool hold = false, bool allow_held = false);
 
   // seek / 不连续 / 代次切换：整体清空，不残留跨段状态。
   void clear() noexcept {

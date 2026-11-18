@@ -232,6 +232,34 @@ TEST(FlowCompiler, EmptyTimelineProducesCompositorOnly) {
   EXPECT_EQ(result.status, StageStatus::ok);
 }
 
+TEST(FlowCompiler, IgnoresTracksWhoseClipsAreAllOffline) {
+  InlineExecutor executor;
+  Timeline timeline;
+  Clip offline = make_clip(1, 4, 0);
+  offline.offline = true;
+  ASSERT_TRUE(timeline.add_clip(offline).ok());
+  ASSERT_TRUE(timeline.add_clip(make_clip(2, 2, 0)).ok());
+
+  FactoryLog log;
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        log.created_tracks.push_back(track);
+        return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        log.compositor_tracks = tracks;
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  const FlowUpdateResult compiled = compiler.compile(timeline);
+  ASSERT_TRUE(compiled.ok());
+  // 离线轨道不建链，也不进入合成输入；在线轨道保持原样。
+  EXPECT_EQ(compiled.tracks, (std::vector<TrackId>{2}));
+  EXPECT_EQ(log.created_tracks, (std::vector<TrackId>{2}));
+  EXPECT_EQ(log.compositor_tracks, (std::vector<TrackId>{2}));
+  EXPECT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(1));
+}
+
 TEST(FlowCompiler, ReportsTrackFactoryFailure) {
   InlineExecutor executor;
   Timeline timeline;
@@ -387,6 +415,73 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   EXPECT_EQ(compiler.compositor()->inputs()[2], original_terminals[2]);
   EXPECT_EQ(compiler.compositor()->inputs()[3], log.terminals[3]);
   EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2, 3}));
+}
+
+TEST(FlowCompiler, SinkBecomesFlowOutput) {
+  InlineExecutor executor;
+  Timeline timeline;
+  ASSERT_TRUE(timeline.add_clip(make_clip(1, 0, 0)).ok());
+
+  std::size_t sink_created = 0;
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId) -> Stage* {
+        return &builder.add_stage<ChainStage>("track", executor, 1);
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>&) -> Stage* {
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      },
+      [&](FlowBuilder& builder, Stage&) -> Stage* {
+        ++sink_created;
+        return &builder.add_stage<RecordingCompositor>("sink", executor);
+      });
+
+  const FlowUpdateResult compiled = compiler.compile(timeline);
+  ASSERT_TRUE(compiled.ok());
+  ASSERT_TRUE(compiler.sink() != nullptr);
+  EXPECT_EQ(compiled.sink, compiler.sink());
+  EXPECT_EQ(compiler.flow().output(), compiler.sink());
+  ASSERT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(1));
+  ASSERT_EQ(compiler.sink()->inputs().size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(compiler.sink()->inputs()[0], compiler.compositor());
+  EXPECT_EQ(compiler.flow().stage_count(), static_cast<std::size_t>(3));
+
+  // 结构不变：汇点不重建，输出保持汇点。
+  ASSERT_TRUE(compiler.compile(timeline).ok());
+  EXPECT_EQ(sink_created, static_cast<std::size_t>(1));
+  EXPECT_EQ(compiler.flow().output(), compiler.sink());
+}
+
+TEST(FlowCompiler, RecreatesCompositorWhenTrackSetChanges) {
+  InlineExecutor executor;
+  std::vector<std::vector<TrackId>> compositor_tracks;
+  FlowCompiler compiler(
+      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+        return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
+      },
+      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+        compositor_tracks.push_back(tracks);
+        return &builder.add_stage<RecordingCompositor>("compositor", executor);
+      });
+
+  Timeline initial;
+  ASSERT_TRUE(initial.add_clip(make_clip(1, 0, 0)).ok());
+  ASSERT_TRUE(initial.add_clip(make_clip(2, 1, 0)).ok());
+  ASSERT_TRUE(compiler.compile(initial).ok());
+
+  Timeline added;
+  added = initial;
+  ASSERT_TRUE(added.add_clip(make_clip(3, 2, 0)).ok());
+  const FlowUpdateResult rebuilt = compiler.compile(added);
+  ASSERT_TRUE(rebuilt.ok());
+
+  // 轨道集合变化：合成阶段按新轨道列表重建，轨道链仍然复用。
+  ASSERT_EQ(compositor_tracks.size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(compositor_tracks[0], (std::vector<TrackId>{0, 1}));
+  EXPECT_EQ(compositor_tracks[1], (std::vector<TrackId>{0, 1, 2}));
+  EXPECT_EQ(rebuilt.created_tracks, static_cast<std::size_t>(1));
+  EXPECT_EQ(rebuilt.reused_tracks, static_cast<std::size_t>(2));
+  ASSERT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(3));
+  EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2}));
 }
 
 TEST(FlowCompiler, ParamVersionSwapTakesEffectWithoutRebuild) {

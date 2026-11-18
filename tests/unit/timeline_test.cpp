@@ -189,6 +189,24 @@ TEST(TimelineQuery, ClipRequestsCarryPerTrackSourceTimeAndSkipEmptyTracks) {
   EXPECT_TRUE(ended.empty());
 }
 
+TEST(TimelineQuery, OfflineClipsKeepDurationButProduceNoRequests) {
+  Timeline timeline;
+  Clip offline = make_clip(1, 1, seconds(0), seconds(10), seconds(14));
+  offline.offline = true;
+  ASSERT_TRUE(timeline.add_clip(offline).ok());
+  ASSERT_TRUE(timeline.add_clip(make_clip(2, 2, seconds(2), seconds(20), seconds(24))).ok());
+
+  // 离线片段仍占据时间线区间，总时长不受影响。
+  EXPECT_EQ(timeline.duration(), seconds(6));
+
+  // 离线片段不产生素材请求，其它轨道照常解析。
+  const auto offline_window = mediaflow::core::resolve_clip_requests(timeline, seconds(1));
+  EXPECT_TRUE(offline_window.empty());
+  const auto overlap = mediaflow::core::resolve_clip_requests(timeline, seconds(3));
+  ASSERT_EQ(overlap.size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(overlap[0].track, static_cast<TrackId>(2));
+}
+
 TEST(TimelineQuery, ClipRequestsKeepReverseDirection) {
   Timeline timeline;
   ASSERT_TRUE(

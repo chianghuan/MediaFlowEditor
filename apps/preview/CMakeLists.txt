@@ -6,7 +6,7 @@ add_executable(mediaflow_windows_preview main.cpp)
 set_target_properties(mediaflow_windows_preview PROPERTIES
   OUTPUT_NAME mediaflow_windows_preview)
 target_link_libraries(mediaflow_windows_preview PRIVATE
-  mediaflow_desktop_preview mediaflow::ffmpeg)
+  mediaflow_desktop_preview mediaflow::editor mediaflow::ffmpeg)
 if(MINGW)
   target_link_options(mediaflow_windows_preview PRIVATE -municode)
 endif()

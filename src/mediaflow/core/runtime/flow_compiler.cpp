@@ -9,10 +9,14 @@ namespace {
 
 // 时间线上存在片段的轨道，按 TrackId 升序去重。
 // 不按某一时刻查询：片段可以先后出现在不同时间段，但轨道链必须一条且持久。
+// 离线片段的素材不可用，不参与建链；整轨都离线的轨道不会出现在结果中。
 std::vector<TrackId> timeline_tracks(const Timeline& timeline) {
   std::vector<TrackId> tracks;
   tracks.reserve(timeline.clips().size());
   for (const Clip& clip : timeline.clips()) {
+    if (clip.offline) {
+      continue;
+    }
     tracks.push_back(clip.track);
   }
   std::sort(tracks.begin(), tracks.end());
@@ -26,8 +30,11 @@ bool contains_track(const std::vector<TrackId>& tracks, TrackId track) {
 
 }  // namespace
 
-FlowCompiler::FlowCompiler(TrackChainFactory track_factory, CompositorFactory compositor_factory)
-    : track_factory_(std::move(track_factory)), compositor_factory_(std::move(compositor_factory)) {}
+FlowCompiler::FlowCompiler(TrackChainFactory track_factory, CompositorFactory compositor_factory,
+                           SinkFactory sink_factory)
+    : track_factory_(std::move(track_factory)),
+      compositor_factory_(std::move(compositor_factory)),
+      sink_factory_(std::move(sink_factory)) {}
 
 FlowUpdateResult FlowCompiler::compile(const Timeline& timeline) {
   const std::vector<TrackId> tracks = timeline_tracks(timeline);
@@ -98,11 +105,34 @@ FlowUpdateResult FlowCompiler::compile(const Timeline& timeline) {
     ++result.created_tracks;
   }
 
-  // 3. 合成阶段首次创建，之后复用；空时间线也保留单一汇点。
+  // 3. 轨道集合变化时重建合成与汇点：EffectStage 的等待/排序绑定构造时的轨道
+  //    列表，复用旧实例会丢新增轨道。轨道集合不变时两者都原样复用。
+  if (compositor_ != nullptr && tracks != compositor_tracks_) {
+    if (sink_ != nullptr) {
+      builder.flow().remove_stage(*sink_);
+      sink_ = nullptr;
+    }
+    builder.flow().remove_stage(*compositor_);
+    compositor_ = nullptr;
+  }
+
   if (compositor_ == nullptr && result.error == FlowError::none) {
     compositor_ = compositor_factory_(builder, tracks);
+    compositor_tracks_ = tracks;
     if (compositor_ == nullptr) {
       result.error = FlowError::unknown_stage;
+    }
+  }
+
+  // 汇点只建一次；合成重建后需要重新创建并重连。
+  if (sink_ == nullptr && sink_factory_ && compositor_ != nullptr &&
+      result.error == FlowError::none) {
+    sink_ = sink_factory_(builder, *compositor_);
+    if (sink_ == nullptr) {
+      result.error = FlowError::unknown_stage;
+    } else if (const FlowError error = builder.connect(*compositor_, *sink_);
+               error != FlowError::none) {
+      result.error = error;
     }
   }
 
@@ -116,9 +146,9 @@ FlowUpdateResult FlowCompiler::compile(const Timeline& timeline) {
     if (const FlowError error = builder.flow().set_inputs(*compositor_, terminals);
         error != FlowError::none) {
       result.error = error;
-    } else if (const FlowError output_error = builder.set_output(*compositor_);
-               output_error != FlowError::none) {
-      result.error = output_error;
+    } else if (Stage* output = sink_ != nullptr ? sink_ : compositor_;
+               builder.set_output(*output) != FlowError::none) {
+      result.error = FlowError::unknown_stage;
     }
   }
 
@@ -129,6 +159,7 @@ FlowUpdateResult FlowCompiler::compile(const Timeline& timeline) {
   }
   chains_ = std::move(next_chains);
   result.compositor = compositor_;
+  result.sink = sink_;
   return result;
 }
 

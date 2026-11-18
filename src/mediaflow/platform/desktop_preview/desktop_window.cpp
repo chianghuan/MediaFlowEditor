@@ -75,6 +75,18 @@ struct DesktopWindow::Impl {
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
+      case WM_KEYDOWN: {
+        KeyCallback callback;
+        {
+          std::lock_guard<std::mutex> lock(self->mutex);
+          callback = self->on_key;
+        }
+        // 回调在锁外执行：宿主可能同步等待播放器命令。
+        if (callback) {
+          callback(static_cast<std::uint32_t>(wparam));
+        }
+        return 0;
+      }
       case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC device = BeginPaint(hwnd, &paint);
@@ -114,6 +126,7 @@ struct DesktopWindow::Impl {
   mutable std::mutex mutex;
   HWND hwnd = nullptr;
   bool open = false;
+  KeyCallback on_key;
   std::vector<std::uint8_t> front;
   std::vector<std::uint8_t> back;
   std::uint32_t front_width = 0;
@@ -171,7 +184,14 @@ core::Status DesktopWindow::create() {
   }
   ShowWindow(hwnd, SW_SHOW);
   UpdateWindow(hwnd);
+  SetForegroundWindow(hwnd);
+  SetFocus(hwnd);
   return {};
+}
+
+void DesktopWindow::set_key_callback(KeyCallback callback) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->on_key = std::move(callback);
 }
 
 int DesktopWindow::run_message_loop() {
@@ -230,7 +250,21 @@ core::Status DesktopPresenter::present(const core::Token& /*token*/,
       texture->height > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
     return core::ErrorCode::invalid_argument;
   }
+  return submit_pixels(static_cast<const std::uint8_t*>(texture->native_texture),
+                       texture->width, texture->height,
+                       texture->format == hal::PixelFormat::rgba8);
+}
 
+core::Status DesktopPresenter::present_bgra(const std::uint8_t* pixels, std::uint32_t width,
+                                            std::uint32_t height) {
+  if (pixels == nullptr || width == 0 || height == 0) {
+    return core::ErrorCode::invalid_argument;
+  }
+  return submit_pixels(pixels, width, height, false);
+}
+
+core::Status DesktopPresenter::submit_pixels(const std::uint8_t* source, std::uint32_t width,
+                                             std::uint32_t height, bool swap_red_blue) {
   HWND hwnd = nullptr;
   {
     std::lock_guard<std::mutex> lock(window_.impl_->mutex);
@@ -239,10 +273,9 @@ core::Status DesktopPresenter::present(const core::Token& /*token*/,
       return core::ErrorCode::shutting_down;
     }
 
-    const std::size_t bytes = static_cast<std::size_t>(texture->width) * texture->height * 4;
+    const std::size_t bytes = static_cast<std::size_t>(width) * height * 4;
     impl.back.resize(bytes);
-    const auto* source = static_cast<const std::uint8_t*>(texture->native_texture);
-    if (texture->format == hal::PixelFormat::bgra8) {
+    if (!swap_red_blue) {
       std::memcpy(impl.back.data(), source, bytes);
     } else {
       for (std::size_t index = 0; index < bytes; index += 4) {
@@ -252,8 +285,8 @@ core::Status DesktopPresenter::present(const core::Token& /*token*/,
         impl.back[index + 3] = source[index + 3];
       }
     }
-    impl.back_width = texture->width;
-    impl.back_height = texture->height;
+    impl.back_width = width;
+    impl.back_height = height;
 
     impl.front.swap(impl.back);
     std::swap(impl.front_width, impl.back_width);

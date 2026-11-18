@@ -51,6 +51,11 @@ class TokenPump {
   // 不等待其完成。返回实际发放数量；重复调用返回 0。
   std::size_t start(const TokenPumpConfig& config);
 
+  // 以指定起始帧号重定基准并重新起泵：暂停恢复、seek 与循环用。
+  // 时间戳按起始帧号换算，因此新会话沿用同一 cadence；统计量累计不重置。
+  // 与 start 不同，本入口允许在已启动或已停止的泵上再次调用。
+  std::size_t restart(const TokenPumpConfig& config, TokenId start_index);
+
   // 时钟前进一帧：尝试发放下一个 token。未启动、已停止或准入关闭时返回 false。
   // 无空槽时丢帧：帧序号前进、dropped 增加，但不阻塞调用方。
   bool pump();
@@ -70,6 +75,8 @@ class TokenPump {
   std::size_t dropped() const noexcept { return dropped_; }
 
  private:
+  // 起泵并执行 warmup 预卷；调用方负责设置 config_ 与 next_index_。
+  std::size_t begin_session();
   Token make_token() const;
   bool issue_one();
 

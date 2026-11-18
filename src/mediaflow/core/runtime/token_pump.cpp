@@ -16,8 +16,26 @@ std::size_t TokenPump::start(const TokenPumpConfig& config) {
   }
 
   started_ = true;
-  running_ = true;
   config_ = config;
+  next_index_ = 0;
+  return begin_session();
+}
+
+std::size_t TokenPump::restart(const TokenPumpConfig& config, TokenId start_index) {
+  if (!issuer_) {
+    return 0;
+  }
+
+  // 重新起泵不复用已作废的会话状态：帧号由控制面按播放头换算后显式给出，
+  // 统计量（issued/dropped）保留为累计值。
+  started_ = true;
+  config_ = config;
+  next_index_ = start_index;
+  return begin_session();
+}
+
+std::size_t TokenPump::begin_session() {
+  running_ = true;
 
   // warmup 预卷：先填 capacity-1 个在途 token，再开始呈现（design D5）。
   const std::size_t capacity = admission_.capacity();

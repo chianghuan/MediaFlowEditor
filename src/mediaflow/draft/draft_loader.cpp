@@ -209,16 +209,17 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
     return;
   }
 
-  // 素材引用必须在成功打开的素材表中。
+  // 素材引用必须在成功打开的素材表中；打不开不丢片段，标记离线保留时间线窗口。
   const auto asset_id = read_string(clip_object, "asset");
   if (!asset_id) {
     result.warnings.push_back(label + ": missing asset; skipped");
     return;
   }
   const auto asset_it = assets.find(*asset_id);
-  if (asset_it == assets.end()) {
-    result.warnings.push_back(label + ": asset '" + *asset_id + "' is unavailable; skipped");
-    return;
+  const bool offline = asset_it == assets.end();
+  if (offline) {
+    result.warnings.push_back(label + ": asset '" + *asset_id +
+                              "' is unavailable; clip kept offline");
   }
 
   // 时间线窗口：[start, end)。
@@ -325,13 +326,14 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
   Clip clip;
   clip.id = next_clip_id;
   clip.track = track;
-  clip.source = asset_it->second;
+  clip.source = offline ? SourceId{0} : asset_it->second;
   clip.layer = layer;
   clip.timeline_start = ms_to_ns(*start);
   clip.source_in = source_in;
   clip.source_out = source_out;
   clip.speed = speed;
   clip.reversed = reversed;
+  clip.offline = offline;
 
   const core::Status added = result.timeline.add_clip(clip);
   if (!added.ok()) {
@@ -540,6 +542,8 @@ Expected<LoadResult> load_draft(std::string_view text, const PathResolver& paths
 
   LoadResult result;
   check_version(root, result);
+  result.canvas_width = static_cast<std::uint32_t>(*width);
+  result.canvas_height = static_cast<std::uint32_t>(*height);
 
   Canvas canvas;
   canvas.width = *width;

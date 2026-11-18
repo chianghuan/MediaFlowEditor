@@ -168,6 +168,79 @@ TEST(TokenPump, StopHaltsFurtherTokens) {
   EXPECT_EQ(issued, static_cast<std::size_t>(1));
 }
 
+TEST(TokenPump, RestartRebasesFrameIndexAndKeepsCadence) {
+  using namespace std::chrono;
+
+  TokenAdmission admission(3);
+  FixedIntervalClock clock(25);  // 40ms/帧
+
+  std::vector<Token> tokens;
+  std::vector<TokenAdmission::Slot> slots;
+  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+    tokens.push_back(std::move(token));
+    slots.push_back(std::move(slot));
+  });
+
+  TokenPumpConfig config;
+  config.epoch = 1;
+  EXPECT_EQ(pump.start(config), static_cast<std::size_t>(2));
+  pump.stop();
+  ASSERT_EQ(tokens.size(), static_cast<std::size_t>(2));
+
+  // 停泵后释放旧会话在途槽位，新会话才能重新预卷。
+  slots.clear();
+  EXPECT_EQ(admission.in_flight(), static_cast<std::size_t>(0));
+
+  // 以帧号 10 重定基准：帧号与时间戳都从该处续起，统计量保持累计。
+  config.epoch = 2;
+  EXPECT_EQ(pump.restart(config, TokenId{10}), static_cast<std::size_t>(2));
+  EXPECT_TRUE(pump.running());
+  EXPECT_EQ(pump.next_index(), TokenId{12});
+  EXPECT_TRUE(pump.pump());
+  EXPECT_EQ(pump.next_index(), TokenId{13});
+  EXPECT_EQ(pump.issued(), static_cast<std::size_t>(5));
+
+  ASSERT_EQ(tokens.size(), static_cast<std::size_t>(5));
+  EXPECT_EQ(tokens[2].id, TokenId{10});
+  EXPECT_EQ(tokens[2].timeline_ts, milliseconds(400));
+  EXPECT_EQ(tokens[3].id, TokenId{11});
+  EXPECT_EQ(tokens[3].timeline_ts, milliseconds(440));
+  EXPECT_EQ(tokens[4].id, TokenId{12});
+  EXPECT_EQ(tokens[4].timeline_ts, milliseconds(480));
+  EXPECT_EQ(tokens[4].epoch, std::uint64_t{2});
+
+  // 帧号严格递增无重复；会话内时间戳按同一帧间隔连续。
+  for (std::size_t index = 1; index < tokens.size(); ++index) {
+    EXPECT_TRUE(tokens[index].id > tokens[index - 1].id);
+  }
+  EXPECT_EQ(tokens[1].timeline_ts - tokens[0].timeline_ts, clock.frame_interval());
+  EXPECT_EQ(tokens[3].timeline_ts - tokens[2].timeline_ts, clock.frame_interval());
+  EXPECT_EQ(tokens[4].timeline_ts - tokens[3].timeline_ts, clock.frame_interval());
+}
+
+TEST(TokenPump, RestartFromSameIndexStartsNewSession) {
+  TokenAdmission admission(1);
+  FixedIntervalClock clock(25);
+  std::vector<Token> tokens;
+  std::vector<TokenAdmission::Slot> slots;
+  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+    tokens.push_back(std::move(token));
+    slots.push_back(std::move(slot));
+  });
+
+  EXPECT_EQ(pump.start(TokenPumpConfig{}), static_cast<std::size_t>(0));
+  EXPECT_TRUE(pump.pump());
+  slots.clear();
+
+  // 停止后以帧号 0 重开（循环语义）：帧号与时间戳回到起点。
+  pump.stop();
+  EXPECT_EQ(pump.restart(TokenPumpConfig{}, TokenId{0}), static_cast<std::size_t>(0));
+  EXPECT_TRUE(pump.pump());
+  ASSERT_EQ(tokens.size(), static_cast<std::size_t>(2));
+  EXPECT_EQ(tokens[1].id, TokenId{0});
+  EXPECT_EQ(tokens[1].timeline_ts, std::chrono::nanoseconds::zero());
+}
+
 TEST(FixedIntervalClock, RationalFrameTimesDoNotDrift) {
   using namespace std::chrono;
 

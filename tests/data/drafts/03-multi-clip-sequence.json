@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "canvas": {"width": 640, "height": 360},
+  "assets": [
+    {"id": "a", "path": "../media/clip-a.mp4"},
+    {"id": "c", "path": "../media/clip-c.mp4"}
+  ],
+  "tracks": [
+    {
+      "id": "v1",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "video",
+          "asset": "a",
+          "layer": 0,
+          "timeline": {"start": 0, "end": 2000},
+          "source": {"in": 0, "out": 2000}
+        },
+        {
+          "type": "video",
+          "asset": "a",
+          "layer": 0,
+          "timeline": {"start": 2000, "end": 5000},
+          "source": {"in": 5000, "out": 8000}
+        },
+        {
+          "type": "video",
+          "asset": "c",
+          "layer": 0,
+          "timeline": {"start": 5000, "end": 8000},
+          "source": {"in": 0, "out": 3000}
+        }
+      ]
+    }
+  ]
+}

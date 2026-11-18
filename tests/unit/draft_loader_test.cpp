@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -370,7 +371,7 @@ TEST(DraftLoader, IgnoresUnknownAttachmentAndKeepsClip) {
   EXPECT_EQ(loaded.value().effect_params.size(), static_cast<std::size_t>(0));
 }
 
-TEST(DraftLoader, SkipsClipWhenAssetCannotBeOpened) {
+TEST(DraftLoader, KeepsClipOfflineWhenAssetCannotBeOpened) {
   Fixture fixture;
   constexpr std::string_view draft = R"json({
     "version": 1,
@@ -387,10 +388,17 @@ TEST(DraftLoader, SkipsClipWhenAssetCannotBeOpened) {
 
   const auto loaded = mediaflow::draft::load_draft(draft, fixture.paths, fixture.opener);
   ASSERT_TRUE(loaded.has_value());
-  EXPECT_EQ(loaded.value().timeline.clips().size(), static_cast<std::size_t>(0));
+  // 片段保留在时间线上，时长不因素材缺失而归零。
+  ASSERT_EQ(loaded.value().timeline.clips().size(), static_cast<std::size_t>(1));
+  EXPECT_TRUE(loaded.value().timeline.clips().front().offline);
+  EXPECT_EQ(loaded.value().timeline.duration().count(), static_cast<std::int64_t>(1'000'000'000));
   EXPECT_EQ(loaded.value().assets.size(), static_cast<std::size_t>(0));
   EXPECT_TRUE(has_warning(loaded.value(), "cannot open"));
-  EXPECT_TRUE(has_warning(loaded.value(), "is unavailable"));
+  EXPECT_TRUE(has_warning(loaded.value(), "kept offline"));
+  EXPECT_EQ(mediaflow::core::resolve_clip_requests(loaded.value().timeline,
+                                                  std::chrono::milliseconds{500})
+                .size(),
+            static_cast<std::size_t>(0));
 }
 
 TEST(DraftLoader, SkipsClipTypeMismatchAndRejectsInvalidPaths) {

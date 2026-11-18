@@ -1,0 +1,470 @@
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+
+#include "mediaflow/core/error.hpp"
+#include "mediaflow/editor/editor.hpp"
+#include "mediaflow/editor/player.hpp"
+#include "mediaflow/editor/surface.hpp"
+#include "mediaflow/hal/mock/mock_renderer.hpp"
+#include "support/test_framework.hpp"
+
+namespace {
+
+using mediaflow::core::ErrorCode;
+using mediaflow::core::Expected;
+using mediaflow::core::SourceId;
+using mediaflow::core::Status;
+using mediaflow::core::TransportSnapshot;
+using mediaflow::core::TransportState;
+using mediaflow::draft::AssetOpener;
+using mediaflow::editor::EditorConfig;
+using mediaflow::editor::MediaFlowEditor;
+using mediaflow::editor::MediaFlowPlayer;
+using mediaflow::editor::SurfaceInfo;
+using mediaflow::editor::VideoSurface;
+
+class FakeOpener final : public AssetOpener {
+ public:
+  Expected<SourceId> open(std::string_view, std::string_view path) override {
+    if (path.find("missing") != std::string_view::npos) {
+      return ErrorCode::container_open_failed;
+    }
+    return SourceId{7};
+  }
+};
+
+// mock 上下文按设计拒绝 CPU 缓冲导入；编辑器链路需要 CPU 上传能力，
+// 这里只在测试内提供透传导入，其余行为仍委托给 mock。
+class CpuTestContext final : public mediaflow::hal::IGpuContext {
+ public:
+  explicit CpuTestContext(mediaflow::hal::IGpuContext& inner) : inner_(inner) {}
+
+  mediaflow::core::SerialExecutor& executor() noexcept override { return inner_.executor(); }
+
+  mediaflow::core::FrameBufferPool& texture_pool(
+      const mediaflow::hal::TextureDescriptor& descriptor) override {
+    return inner_.texture_pool(descriptor);
+  }
+
+  Expected<mediaflow::hal::ImportedTexture> import_texture(
+      const mediaflow::hal::ExternalTexture& external) override {
+    if (external.kind != mediaflow::hal::TextureKind::cpu_buffer) {
+      return inner_.import_texture(external);
+    }
+    if (external.native_handle == nullptr || !external.owner.valid()) {
+      return ErrorCode::invalid_argument;
+    }
+    mediaflow::hal::ImportedTexture imported;
+    imported.frame = external.owner;
+    return imported;
+  }
+
+ private:
+  mediaflow::hal::IGpuContext& inner_;
+};
+
+class CpuTestRenderer final : public mediaflow::hal::IRenderer {
+ public:
+  mediaflow::hal::RendererCapabilities query_capabilities() const noexcept override {
+    return mock_.query_capabilities();
+  }
+
+  Status configure(const mediaflow::hal::RendererConfig& config) override {
+    if (const Status status = mock_.configure(config); !status.ok()) {
+      return status;
+    }
+    config_ = config;
+    configured_ = true;
+    return {};
+  }
+
+  // 只产出空的输出纹理：本用例验证运输状态机，不关心像素。
+  // 不保留图层帧，避免测试渲染器比图层缓冲池活得更久。
+  mediaflow::core::Task<Expected<mediaflow::hal::RenderResult>> render(
+      const mediaflow::hal::RenderRequest&, const mediaflow::core::Token& token) override {
+    if (token.cancelled()) {
+      co_return ErrorCode::cancelled;
+    }
+    if (!configured_) {
+      co_return ErrorCode::not_ready;
+    }
+    mediaflow::core::BufferHandle handle = context_.texture_pool(config_.output).acquire();
+    if (!handle.valid()) {
+      co_return ErrorCode::render_failed;
+    }
+    if (auto* texture = handle.as<mediaflow::hal::GpuTexture>(); texture != nullptr) {
+      texture->color = config_.output_color;
+      texture->completion_fence = 0;
+    }
+    mediaflow::hal::RenderResult result;
+    result.frame = mediaflow::core::FrameRef(std::move(handle));
+    co_return result;
+  }
+
+  std::chrono::nanoseconds latency() const noexcept override { return std::chrono::milliseconds(1); }
+
+  mediaflow::hal::IGpuContext& context() noexcept override { return context_; }
+
+ private:
+  mediaflow::hal::MockRenderer mock_;
+  CpuTestContext context_{mock_.context()};
+  mediaflow::hal::RendererConfig config_;
+  bool configured_ = false;
+};
+
+class FakeSurface final : public VideoSurface {
+ public:
+  Status present(const mediaflow::core::Token&, const mediaflow::core::FrameRef&) override {
+    ++presented_;
+    return {};
+  }
+
+  SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
+  mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
+  void on_flow_destroy() noexcept override { ++destroyed_; }
+
+  std::size_t presented() const noexcept { return presented_; }
+  std::size_t destroyed() const noexcept { return destroyed_; }
+
+ private:
+  CpuTestRenderer renderer_;
+  std::size_t presented_ = 0;
+  std::size_t destroyed_ = 0;
+};
+
+struct Fixture {
+  explicit Fixture(std::string root) : config{std::move(root), &opener, 30} {}
+
+  FakeOpener opener;
+  EditorConfig config;
+
+  Expected<std::unique_ptr<MediaFlowEditor>> make() {
+    return MediaFlowEditor::create(config);
+  }
+};
+
+constexpr std::string_view kDraft = R"json({
+  "version": 1,
+  "canvas": {"width": 1280, "height": 720},
+  "assets": [{"id": "a1", "path": "media/a.mp4"}],
+  "tracks": [
+    {"id": "t1", "kind": "video", "clips": [
+      {"type": "video", "asset": "a1", "layer": 0,
+       "timeline": {"start": 0, "end": 3000},
+       "source": {"in": 0, "out": 3000},
+       "attachments": [
+         {"type": "transform",
+          "scale": {"x": 1.0, "y": 1.0},
+          "translate": {"x": 0.5, "y": 0.5}}
+       ]}
+    ]}
+  ]
+})json";
+
+constexpr std::string_view kEmptyDraft = R"json({
+  "canvas": {"width": 640, "height": 360},
+  "tracks": []
+})json";
+
+constexpr std::string_view kEmptyDraftWide = R"json({
+  "canvas": {"width": 800, "height": 450},
+  "tracks": []
+})json";
+
+bool has_warning(const MediaFlowEditor& editor, std::string_view needle) {
+  for (const std::string& warning : editor.warnings()) {
+    if (warning.find(needle) != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const char* media_path() {
+  const char* path = std::getenv("MEDIAFLOW_TEST_MEDIA");
+  return path == nullptr || *path == '\0' ? nullptr : path;
+}
+
+bool wait_until(MediaFlowPlayer& player,
+                bool (*predicate)(const TransportSnapshot&),
+                std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate(player.snapshot())) {
+      return true;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return false;
+}
+
+bool playing_advanced(const TransportSnapshot& snapshot) {
+  return snapshot.state == TransportState::playing && snapshot.playhead.count() > 0;
+}
+
+bool paused_at_end(const TransportSnapshot& snapshot) {
+  return snapshot.state == TransportState::paused &&
+         snapshot.playhead.count() == 1'000'000'000;
+}
+
+bool wrapped_to_start(const TransportSnapshot& snapshot) {
+  return snapshot.state == TransportState::playing &&
+         snapshot.playhead.count() < 500'000'000;
+}
+
+std::string clip_json(std::string_view asset, int duration_ms) {
+  return std::string(R"json({"type":"video","asset":")json") + std::string(asset) +
+         R"json(","timeline":{"start":0,"end":)json" + std::to_string(duration_ms) +
+         R"json(},"source":{"in":0,"out":)json" + std::to_string(duration_ms) + R"json(}})json";
+}
+
+std::string media_draft(const std::string& file, int duration_ms) {
+  return std::string(R"json({"canvas":{"width":320,"height":180},"assets":[{"id":"a","path":")json") +
+         file + R"json("}],"tracks":[{"id":"t1","kind":"video","clips":[)json" +
+         clip_json("a", duration_ms) + R"json(]}]})json";
+}
+
+std::string two_track_draft(const std::string& file, int duration_ms) {
+  return std::string(R"json({"canvas":{"width":320,"height":180},"assets":[{"id":"a","path":")json") +
+         file + R"json("}],"tracks":[)json" +
+         R"json({"id":"t1","kind":"video","clips":[)json" + clip_json("a", duration_ms) +
+         R"json(]},{"id":"t2","kind":"video","clips":[)json" + clip_json("a", duration_ms) +
+         R"json(]}]})json";
+}
+
+}  // namespace
+
+TEST(Editor, LoadsDraftAndExposesCanvas) {
+  Fixture fixture{"/project"};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+
+  EXPECT_FALSE(editor.loaded());
+  EXPECT_EQ(editor.duration().count(), static_cast<std::int64_t>(0));
+
+  ASSERT_TRUE(editor.load(kDraft).ok());
+  EXPECT_TRUE(editor.loaded());
+  EXPECT_EQ(editor.canvas_width(), std::uint32_t{1280});
+  EXPECT_EQ(editor.canvas_height(), std::uint32_t{720});
+  EXPECT_EQ(editor.duration().count(), static_cast<std::int64_t>(3'000'000'000));
+  ASSERT_EQ(editor.track_order().size(), static_cast<std::size_t>(1));
+  EXPECT_TRUE(editor.warnings().empty());
+
+  // 变换按画布换算：translate 0.5 -> 640 像素。
+  const auto params = editor.effect_params().acquire();
+  ASSERT_TRUE(params != nullptr);
+  ASSERT_EQ(params->size(), static_cast<std::size_t>(1));
+  const mediaflow::core::LayerTransform* transform =
+      params->find(editor.track_order().front(), mediaflow::core::ClipId{1});
+  ASSERT_TRUE(transform != nullptr);
+  EXPECT_NEAR(transform->translate_x, 640.0, 1e-6);
+  EXPECT_NEAR(transform->translate_y, 360.0, 1e-6);
+}
+
+TEST(Editor, LoadFailureKeepsPreviousContent) {
+  Fixture fixture{"/project"};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(kDraft).ok());
+
+  const Status failed = editor.load("{ not json");
+  EXPECT_FALSE(failed.ok());
+  EXPECT_EQ(failed.error(), ErrorCode::invalid_argument);
+  EXPECT_EQ(editor.canvas_width(), std::uint32_t{1280});
+  EXPECT_EQ(editor.canvas_height(), std::uint32_t{720});
+  EXPECT_EQ(editor.duration().count(), static_cast<std::int64_t>(3'000'000'000));
+  ASSERT_EQ(editor.track_order().size(), static_cast<std::size_t>(1));
+}
+
+TEST(Editor, MissingAssetKeepsClipOffline) {
+  Fixture fixture{"/project"};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+
+  constexpr std::string_view draft = R"json({
+    "canvas": {"width": 640, "height": 360},
+    "assets": [{"id": "a1", "path": "missing.mp4"}],
+    "tracks": [
+      {"id": "t1", "kind": "video", "clips": [
+        {"type": "video", "asset": "a1",
+         "timeline": {"start": 0, "end": 1000},
+         "source": {"in": 0, "out": 1000}}
+      ]}
+    ]
+  })json";
+  ASSERT_TRUE(editor.load(draft).ok());
+  EXPECT_TRUE(has_warning(editor, "unavailable"));
+  // 素材缺失不影响时间线时长：草稿仍可播放，该段按无素材输出。
+  EXPECT_EQ(editor.duration().count(), static_cast<std::int64_t>(1'000'000'000));
+  EXPECT_EQ(editor.canvas_width(), std::uint32_t{640});
+}
+
+TEST(EditorPlayer, AttachRequiresLoadedDraft) {
+  Fixture fixture{""};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  FakeSurface surface;
+
+  const Status attached = editor.attach_surface(surface);
+  EXPECT_FALSE(attached.ok());
+  EXPECT_EQ(attached.error(), ErrorCode::not_ready);
+  EXPECT_FALSE(editor.surface_attached());
+}
+
+TEST(EditorPlayer, SinglePlayerLifecycle) {
+  // 输出面必须比播放器（进而比编辑器）存活更久。
+  FakeSurface surface;
+  Fixture fixture{""};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(kEmptyDraft).ok());
+
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  EXPECT_TRUE(editor.surface_attached());
+  MediaFlowPlayer& player = editor.player();
+
+  const Status second = editor.attach_surface(surface);
+  EXPECT_FALSE(second.ok());
+  EXPECT_EQ(second.error(), ErrorCode::invalid_argument);
+
+  // 音频占位：调用成功且不改变播放状态。
+  const TransportSnapshot before = player.snapshot();
+  EXPECT_TRUE(player.set_volume(0.5F).ok());
+  EXPECT_TRUE(player.set_mute(true).ok());
+  const TransportSnapshot after = player.snapshot();
+  EXPECT_EQ(after.playhead.count(), before.playhead.count());
+  EXPECT_TRUE(after.state == before.state);
+
+  ASSERT_TRUE(editor.detach_surface().ok());
+  EXPECT_FALSE(editor.surface_attached());
+
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  const TransportSnapshot snapshot = editor.player().snapshot();
+  EXPECT_EQ(snapshot.playhead.count(), static_cast<std::int64_t>(0));
+  EXPECT_TRUE(snapshot.state == TransportState::stopped);
+
+  // 编辑器是草稿更新的主体：附着状态下 load 增量更新内容，面板保持可用。
+  ASSERT_TRUE(editor.load(kEmptyDraftWide).ok());
+  EXPECT_EQ(editor.canvas_width(), std::uint32_t{800});
+  EXPECT_EQ(editor.canvas_height(), std::uint32_t{450});
+  EXPECT_TRUE(editor.surface_attached());
+  EXPECT_EQ(editor.player().snapshot().playhead.count(), static_cast<std::int64_t>(0));
+}
+
+TEST(EditorPlayer, TransportStateMachine) {
+  const char* media = media_path();
+  if (media == nullptr) {
+    std::fprintf(stderr, "    skipped: MEDIAFLOW_TEST_MEDIA not set\n");
+    return;
+  }
+
+  const std::filesystem::path path(media);
+  const std::u8string root_utf8 = path.parent_path().u8string();
+  const std::u8string file_utf8 = path.filename().u8string();
+  // 输出面必须比播放器（进而比编辑器）存活更久。
+  FakeSurface surface;
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  MediaFlowPlayer& player = editor.player();
+
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &playing_advanced));
+
+  ASSERT_TRUE(player.pause().ok());
+  const TransportSnapshot paused = player.snapshot();
+  EXPECT_TRUE(paused.state == TransportState::paused);
+  EXPECT_TRUE(paused.playhead.count() > 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(player.snapshot().playhead.count(), paused.playhead.count());
+
+  // 暂停态定位：播放头移动并刷新一帧（呈现计数增长）。
+  const std::size_t before_seek = surface.presented();
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(500)).ok());
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(500'000'000));
+  EXPECT_TRUE(player.snapshot().state == TransportState::paused);
+  EXPECT_TRUE(surface.presented() > before_seek);
+
+  // 停止：归零且不再播放。
+  ASSERT_TRUE(player.stop().ok());
+  const TransportSnapshot stopped = player.snapshot();
+  EXPECT_TRUE(stopped.state == TransportState::stopped);
+  EXPECT_EQ(stopped.playhead.count(), static_cast<std::int64_t>(0));
+
+  // 自然结束：停在尾部并暂停。
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(900)).ok());
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &paused_at_end));
+
+  // 尾部再次播放：从零重新开始。
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &wrapped_to_start));
+  ASSERT_TRUE(player.pause().ok());
+
+  // 定位越界收敛到 [0, 时长]。
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(-100)).ok());
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(0));
+  ASSERT_TRUE(player.seek(std::chrono::seconds(5)).ok());
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(1'000'000'000));
+
+  // 循环：到尾部归零并保持播放。
+  ASSERT_TRUE(player.set_loop(true).ok());
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(900)).ok());
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &wrapped_to_start));
+  EXPECT_TRUE(player.pause().ok());
+
+  EXPECT_TRUE(editor.detach_surface().ok());
+  EXPECT_EQ(surface.destroyed(), std::size_t{1});
+}
+
+TEST(EditorPlayer, TwoTracksShareSource) {
+  const char* media = media_path();
+  if (media == nullptr) {
+    std::fprintf(stderr, "    skipped: MEDIAFLOW_TEST_MEDIA not set\n");
+    return;
+  }
+
+  const std::filesystem::path path(media);
+  const std::u8string root_utf8 = path.parent_path().u8string();
+  const std::u8string file_utf8 = path.filename().u8string();
+  FakeSurface surface;
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(
+      editor.load(two_track_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+  ASSERT_EQ(editor.track_order().size(), static_cast<std::size_t>(2));
+
+  // 两条链各持独立读取源与解码器：同素材并行推进应持续出帧。
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  MediaFlowPlayer& player = editor.player();
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &playing_advanced));
+  ASSERT_TRUE(wait_until(player, [](const TransportSnapshot& snapshot) {
+    return snapshot.state == TransportState::playing && snapshot.playhead.count() > 300'000'000;
+  }));
+  EXPECT_TRUE(surface.presented() > 0);
+
+  ASSERT_TRUE(player.stop().ok());
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(0));
+  EXPECT_TRUE(editor.detach_surface().ok());
+}

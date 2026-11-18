@@ -38,6 +38,9 @@ struct Clip {
   Timestamp source_out{0};
   double speed = 1.0;  // 播放速率，必须 > 0
   bool reversed = false;
+  // 素材在本机不可用（草稿加载期打开失败）。片段保留在时间线上以维持总时长与
+  // 后续片段位置，但不产生素材请求、不参与轨道链装配，按「编辑语义无素材」处理。
+  bool offline = false;
 };
 
 // 有符号源速率：正向为 +speed，倒放为 -speed。

@@ -8,6 +8,8 @@
 //
 // 宽容策略（design D6）：JSON 语法错误、缺少 canvas 或 tracks 返回错误且不产生
 // 部分产物；单个素材/轨道/片段的语义异常被跳过或归一化，并随产物返回 warning。
+// 素材打开失败不丢片段：片段以 offline 标记保留在时间线上，维持总时长与后续
+// 片段位置，但不产生素材请求。
 
 #include <cstdint>
 #include <string>
@@ -34,7 +36,11 @@ enum class TrackKind { video, audio };
 // 一次加载的翻译产物，不是草稿文档模型。
 struct LoadResult {
   Timeline timeline;
-  // 成功打开的素材：草稿 asset id -> SourceId。打开失败的素材不在表中。
+  // 草稿画布尺寸（像素）：播放合成固定按此尺寸出图。
+  std::uint32_t canvas_width = 0;
+  std::uint32_t canvas_height = 0;
+  // 成功打开的素材：草稿 asset id -> SourceId。打开失败的素材不在表中，
+  // 其片段以 Clip::offline 标记保留。
   std::unordered_map<std::string, SourceId> assets;
   // 轨道 id 原值 -> 运行时 TrackId（32 位散列；冲突时按 id 字典序确定性探测）。
   std::unordered_map<std::string, TrackId> track_ids;

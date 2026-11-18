@@ -24,7 +24,7 @@ void FrameReorderBuffer::push(hal::DecodedFrame frame) {
 
 std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
     std::chrono::nanoseconds target, std::chrono::nanoseconds tolerance, Direction direction,
-    bool hold) {
+    bool hold, bool allow_held) {
   // 安全点：流结束，或已解出的最大 pts 已达 target（解码器按呈现顺序输出），
   // 或保留帧本身已越过 target。容差只影响候选帧的选取，不降低安全点。
   const bool safe = end_of_stream_ ||
@@ -41,7 +41,8 @@ std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
       });
   if (after == frames_.begin()) {
     // 缓冲里没有不晚于目标的帧；hold 模式下可复用已经选中的当前帧。
-    if (hold && held_.has_value() && held_->pts <= target + tolerance) {
+    // allow_held 未置位时继续让调用方探测：乱序产出可能让目标帧晚到。
+    if (hold && allow_held && held_.has_value() && held_->pts <= target + tolerance) {
       return *held_;
     }
     return std::nullopt;
@@ -50,23 +51,17 @@ std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
   const auto selected = after - 1;
   hal::DecodedFrame frame = *selected;
   if (direction == Direction::forward) {
-    // 正放：目标之前的帧不再需要；hold 时把选中帧留在缓冲里继续复用。
-    if (hold) {
-      frames_.erase(frames_.begin(), selected);
-      held_ = frame;
-    } else {
-      frames_.erase(frames_.begin(), selected + 1);
-      held_.reset();
-    }
+    // 正放：目标之前的帧不再需要；hold 时当前帧移入 held_ 单独保留，
+    // 不再留在 frames_ 里——否则晚到的目标帧会被这颗旧帧掩盖。
+    frames_.erase(frames_.begin(), selected + 1);
   } else {
     // 倒放：目标之后的帧不再需要；低处帧留给后续更早的目标。
-    if (hold) {
-      frames_.erase(selected + 1, frames_.end());
-      held_ = frame;
-    } else {
-      frames_.erase(selected, frames_.end());
-      held_.reset();
-    }
+    frames_.erase(selected, frames_.end());
+  }
+  if (hold) {
+    held_ = frame;
+  } else {
+    held_.reset();
   }
   return frame;
 }

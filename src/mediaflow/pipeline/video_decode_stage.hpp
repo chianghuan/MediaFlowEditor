@@ -11,7 +11,7 @@
 // 4. 解码目标由控制面解析的源时刻（ClipRequest::source_ts）给出；片段已越过
 //    source_out 时返回 no_material，素材物理耗尽时返回 end_of_stream。
 // 5. 倒放复用正放的选择规则（pts <= source_ts 最近一帧），数据获取按 GOP 回退；
-//    变速 < 1 时重排缓冲保留当前帧，重复目标可复用。
+//    重排缓冲始终保留当前帧：倒放、变速 < 1 与源帧率低于输出帧率都会重复请求同一帧。
 
 #include <chrono>
 #include <coroutine>

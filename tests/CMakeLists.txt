@@ -84,6 +84,14 @@ if(MEDIAFLOW_FFMPEG_FOUND)
   # 容器测试直接构造原生包验证所有权；FFmpeg 头按 SYSTEM 引入，避免触发 -Werror。
   target_include_directories(mediaflow_unit_tests SYSTEM PRIVATE ${MEDIAFLOW_FFMPEG_INCLUDE_DIRS})
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::ffmpeg)
+
+  # 编辑器层依赖 ffmpeg 读取/解码，其用例随 ffmpeg 一起注册。
+  target_sources(mediaflow_unit_tests PRIVATE
+    unit/editor_test.cpp
+    unit/present_geometry_test.cpp
+    unit/video_surface_test.cpp
+  )
+  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::editor)
 endif()
 
 add_test(NAME mediaflow_unit_tests COMMAND mediaflow_unit_tests)
