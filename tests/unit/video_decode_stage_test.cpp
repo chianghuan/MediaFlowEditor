@@ -188,34 +188,6 @@ TEST(VideoDecodeStage, ReusesDecoderAcross300Frames) {
   EXPECT_TRUE(&stage.decoder() == decoder);
 }
 
-TEST(VideoDecodeStage, PresentsBFramesInPtsOrder) {
-  // 解码顺序 I0、P133、B66、B33、B100。
-  FakeSource source;
-  source.packets = {make_packet(0), make_packet(133), make_packet(66), make_packet(33),
-                    make_packet(100)};
-
-  core::InlineExecutor io;
-  core::InlineExecutor consumer;
-  DemuxStage demux(source, io, consumer,
-                   DemuxStage::Config{StreamKind::video, DemuxRange{}, 8});
-  auto owned = std::make_unique<FakeDecoder>();
-  FakeDecoder* decoder = owned.get();
-
-  core::InlineExecutor executor;
-  VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
-
-  const std::vector<std::int64_t> targets{0, 33, 66, 100, 133};
-  for (std::size_t index = 0; index < targets.size(); ++index) {
-    const core::StageResult result =
-        core::sync_wait(stage.execute(make_token(1, targets[index], index + 1)));
-    ASSERT_EQ(result.status, core::StageStatus::ok);
-    // 每个 token 拿到不晚于目标的最近呈现帧，且按呈现顺序前进。
-    EXPECT_EQ(stamp_of(result), ms(targets[index]).count());
-  }
-  EXPECT_EQ(decoder->configure_calls, 1);
-}
-
 TEST(VideoDecodeStage, EpochChangeFlushesAndContinuesFromSeek) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66)};

@@ -39,31 +39,57 @@ std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
       [](std::chrono::nanoseconds value, const hal::DecodedFrame& frame) {
         return value < frame.pts;
       });
-  if (after == frames_.begin()) {
-    // 缓冲里没有不晚于目标的帧；hold 模式下可复用已经选中的当前帧。
-    // allow_held 未置位时继续让调用方探测：乱序产出可能让目标帧晚到。
-    if (hold && allow_held && held_.has_value() && held_->pts <= target + tolerance) {
-      return *held_;
+
+  // frames_ 中 pts <= target + tolerance 的最大者。
+  bool found = false;
+  hal::DecodedFrame best;
+  if (after != frames_.begin()) {
+    best = *(after - 1);
+    found = true;
+  }
+
+  // held_ 也参与竞争：取两者中更接近 target 的（pts 更大）。
+  // 当 frames_ 有候选时 held_ 总是可以竞争（它更准就赢）；
+  // 当 frames_ 没有候选时 held_ 的可用性取决于 allow_held（探测门槛）。
+  if (hold && held_.has_value() && held_->pts <= target + tolerance) {
+    if (found) {
+      if (held_->pts > best.pts) {
+        best = *held_;
+      }
+    } else if (allow_held) {
+      best = *held_;
+      found = true;
     }
+  }
+
+  if (!found) {
     return std::nullopt;
   }
 
-  const auto selected = after - 1;
-  hal::DecodedFrame frame = *selected;
+  // 按最终选中帧的 pts 清理 frames_，不管它来自 frames_ 还是 held_。
   if (direction == Direction::forward) {
-    // 正放：目标之前的帧不再需要；hold 时当前帧移入 held_ 单独保留，
-    // 不再留在 frames_ 里——否则晚到的目标帧会被这颗旧帧掩盖。
-    frames_.erase(frames_.begin(), selected + 1);
+    // 正放：清掉 pts <= best.pts 的帧（选中帧之前，未来不会再用到）。
+    auto erase_end = std::upper_bound(
+        frames_.begin(), frames_.end(), best.pts,
+        [](std::chrono::nanoseconds value, const hal::DecodedFrame& frame) {
+          return value < frame.pts;
+        });
+    frames_.erase(frames_.begin(), erase_end);
   } else {
-    // 倒放：目标之后的帧不再需要；低处帧留给后续更早的目标。
-    frames_.erase(selected, frames_.end());
+    // 倒放：清掉 pts >= best.pts 的帧（选中帧之后，未来不会再用到）。
+    auto erase_begin = std::lower_bound(
+        frames_.begin(), frames_.end(), best.pts,
+        [](const hal::DecodedFrame& frame, std::chrono::nanoseconds value) {
+          return frame.pts < value;
+        });
+    frames_.erase(erase_begin, frames_.end());
   }
   if (hold) {
-    held_ = frame;
+    held_ = best;
   } else {
     held_.reset();
   }
-  return frame;
+  return best;
 }
 
 }  // namespace mediaflow::pipeline

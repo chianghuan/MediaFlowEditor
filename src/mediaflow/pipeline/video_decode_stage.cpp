@@ -80,7 +80,9 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
   // 安全点已到、缓冲里却没有不晚于目标的帧时，仍允许再探测的包数上限：
   // 乱序产出（B 帧）可能让目标帧晚于更大的 pts 到来。探测不到即复用当前帧，
   // 避免重复目标退化成「解码到素材末尾」。
-  constexpr std::size_t kReorderProbeLimit = 16;
+  // 倒放下解码器一直往高 pts 推进，safe 到了但帧还在越过 target，
+  // 多一个探测窗口更稳地确认 target 真的没帧了。
+  const std::size_t kReorderProbeLimit = reversed ? 3 : 2;
 
   // 代次切换（seek）、换片段/素材/方向都必须重置会话：flush 是唯一的状态重置入口，
   // 并让 demux 重新定位建段。
@@ -254,6 +256,15 @@ core::Task<StageResult> VideoDecodeStage::on_execute(const core::Token& token) {
     if (!segment_start_pts_.has_value()) {
       // 本段解码顺序的首包时间：B 帧让 pts 可前可后，但都不会早于关键帧的呈现时刻。
       segment_start_pts_ = packet.value().packet.pts;
+    }
+
+    // 倒放优化：已解出的最高 pts 越过 target 且当前包的 pts 也越过 target 时，
+    // 该包解出的帧不会被当前 token 消费，跳过以节省解码器算力。
+    // 仅在 last_decoded_pts_ 已越过 target 后启用，同 GOP 倒放期间不会误跳参考帧。
+    if (reversed && last_decoded_pts_.has_value() &&
+        *last_decoded_pts_ > source_ts + kSelectionTolerance &&
+        packet.value().packet.pts > source_ts + kSelectionTolerance) {
+      continue;
     }
 
     if (!decoder_->submit_packet(packet.value().packet).ok()) {

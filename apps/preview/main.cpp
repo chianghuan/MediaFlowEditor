@@ -11,6 +11,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -63,6 +64,7 @@ struct Options {
   std::uint32_t fps = 30;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
+  std::uint64_t max_frames = 0;
   bool test_pattern = false;
   std::wstring input;
 };
@@ -114,6 +116,15 @@ std::optional<Options> parse_options(int argc, wchar_t** argv) {
       }
       options.width = size->first;
       options.height = size->second;
+      continue;
+    }
+    if (argument == L"--frames" && index + 1 < argc) {
+      try {
+        const unsigned long long frames = std::stoull(argv[++index]);
+        options.max_frames = frames;
+      } catch (...) {
+        return std::nullopt;
+      }
       continue;
     }
     if (!argument.empty() && argument.front() != L'-' && options.input.empty()) {
@@ -224,8 +235,11 @@ int run_test_pattern(const Options& options) {
   mediaflow::core::Transport transport(control_executor);
   std::atomic<bool> stop = false;
   std::atomic<bool> flow_failed = false;
+  std::atomic<std::uint64_t> presented = 0;
   std::mutex stop_mutex;
   std::condition_variable stop_signal;
+
+  const auto play_started = std::chrono::steady_clock::now();
 
   std::thread driver([&] {
     mediaflow::core::TokenPump pump(
@@ -234,6 +248,9 @@ int run_test_pattern(const Options& options) {
           const mediaflow::core::StageResult result =
               mediaflow::core::sync_wait(flow.execute(token));
           slot.release();
+          if (result.status == mediaflow::core::StageStatus::ok) {
+            ++presented;
+          }
           if (result.status == mediaflow::core::StageStatus::failed && window.is_open()) {
             flow_failed = true;
             stop = true;
@@ -263,6 +280,12 @@ int run_test_pattern(const Options& options) {
       lock.unlock();
       pump.pump();
       mediaflow::core::sync_wait(transport.advance(clock.frame_interval()));
+      if (options.max_frames > 0 && presented.load() >= options.max_frames) {
+        stop = true;
+        stop_signal.notify_all();
+        window.close();
+        break;
+      }
     }
     pump.stop();
     mediaflow::core::sync_wait(transport.stop(admission));
@@ -273,8 +296,17 @@ int run_test_pattern(const Options& options) {
   stop = true;
   stop_signal.notify_all();
   driver.join();
+  const auto play_ended = std::chrono::steady_clock::now();
   const bool drained = admission.wait_for_drain(std::chrono::seconds(1));
   renderer.release_resources();
+  const double seconds =
+      std::chrono::duration_cast<std::chrono::duration<double>>(play_ended - play_started)
+          .count();
+  const double achieved_fps = seconds > 0 ? static_cast<double>(presented.load()) / seconds : 0.0;
+  std::cout << "预览统计：呈现 " << presented.load() << " 帧，耗时 " << std::fixed
+            << std::setprecision(1) << seconds * 1000.0 << " ms，平均 " << std::fixed
+            << std::setprecision(2) << achieved_fps << " fps，画布 " << width << "x" << height
+            << "。\n";
   if (flow_failed || !drained) {
     std::cerr << "预览驱动停止时发生错误或槽位泄漏。\n";
     return 1;
