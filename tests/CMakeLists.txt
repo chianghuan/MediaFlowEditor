@@ -107,4 +107,5 @@ endif()
 add_test(NAME mediaflow_unit_tests COMMAND mediaflow_unit_tests)
 # 软解端到端用例把裸 YUV 写到这里；未设置时用例退回系统临时目录。
 set_tests_properties(mediaflow_unit_tests PROPERTIES
-  ENVIRONMENT "MEDIAFLOW_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/test_output")
+  ENVIRONMENT "MEDIAFLOW_TEST_OUTPUT_DIR=${CMAKE_BINARY_DIR}/test_output"
+  WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")

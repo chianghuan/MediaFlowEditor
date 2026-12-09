@@ -1,0 +1,93 @@
+# MediaFlowEditor
+
+一个用 C++20 写的跨平台音视频非线性编辑（NLE）引擎。通过 JSON 草稿描述时间线、轨道、裁剪、变速、倒放、合成与混音，既可以嵌入桌面/移动端做实时预览，也用于离线渲染导出。
+
+## 项目目标
+
+1. **视频 NLE 引擎**：提供跨平台的多轨音视频解码、处理、合成、实时预览与离线导出能力。
+2. **面向 AI Agent 的 CLI 剪辑接口**：最终对外提供无 GUI 依赖的命令行接口（CLI），让 AI Agent 能通过读写 JSON 草稿与调用命令完成素材探测、剪辑编排、校验和视频导出（CLI 协议与命令集后续持续设计）。
+
+## 跨平台设计
+
+目标覆盖 **Windows（开发预览与 CLI）**、**macOS**、**iOS**、**Android** 与 **Linux（服务端/CLI）**：
+
+- **核心层无平台依赖**：`core/`、`hal/`、`draft/`、`pipeline/`、`editor/` 只依赖标准 C++20，不引入 Win32 / Metal / Cocoa / JNI / FFmpeg 头文件。
+- **平台代码独立目录**：
+  - [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 线程适配（Windows / Apple(macOS & iOS) / Linux / Stub）。
+  - [`src/mediaflow/platform/common/`](src/mediaflow/platform/common/)：跨平台公共渲染与测试源（CPU 渲染器、测试图卡）。
+  - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面与 WASAPI 音频后端。
+  - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/) 与 [`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)：原生平台后端接入位（Apple 端 VideoToolbox/Metal/CoreAudio 供 macOS & iOS 复用，Android 端 MediaCodec/GLES-Vulkan/AAudio）。
+  - [`apps/windows_preview/`](apps/windows_preview/)：Windows 开发预览程序。
+- **硬件抽象与 FFmpeg 隔离**：[`hal/`](src/mediaflow/hal/) 抽象解码器、渲染器、GPU 上下文与音频输出接口；FFmpeg 容器与软编解码全部封装在 [`src/mediaflow/ffmpeg/`](src/mediaflow/ffmpeg/) 内部。
+- **渲染后端演进说明**：目前图像处理与合成渲染暂运行在 CPU 侧（[`platform/common/`](src/mediaflow/platform/common/)），转场、特效等渲染相关能力尚未纳入当前阶段；后续计划引入 **Filament** 承担跨平台 GPU / GL 渲染处理，并同步调整渲染相关 Stage 的执行器绑定以保证 GPU 上下文的线程亲和性。
+
+## 架构特点
+
+### 1. 协程与执行器模型
+- 基于 C++20 无栈协程（`Task<T>` 对称转移）串联解复用、解码、转换、合成、呈现等异步阶段。
+- 调度层由 `ThreadPoolExecutor`、`SerialExecutor`（串行 Strand）和 `TimerExecutor` 组成：每条轨道绑定独立 Strand 保证状态无锁串行推进；视频与音频使用相互独立的线程池，避免视频重算力任务阻塞音频。
+
+### 2. 驱动模式与背压
+- 采用**空槽背压驱动 + 消费端时钟节律**的流水线模式：
+  - 生产端由固定容量的 `TokenAdmission` 槽位控制并发在途帧数，消费释放空槽后立即补发下一帧，形成多帧流水线重叠；无空槽时按场景执行播放丢帧或导出阻塞背压。
+  - 播放呈现端（`PreviewSinkStage`）按 `TokenId` 保序，由 `TimerExecutor` 对齐主时钟节律上屏；离线导出端直接按序送入编码复用，复用同一套前段流水线。
+
+### 3. 音视频架构与 AV Sync
+- 音视频按各自独立的 `VideoFlow` / `AudioFlow` 组织，每条轨道持有独立的容器读取器，互不争抢游标。
+- 播放期通过统一 `IMediaClock` 抽象驱动同步：有真实音频设备输出时，以声卡硬件消费采样数（扣除设备输出延迟）作为主时钟；无音频设备、无音轨或音频回调中断时自动回落到单调墙钟，保证音画同步且不冻屏。
+
+### 4. 代次取消与全流程可 Cancel
+- 控制面通过单调递增的代次（`EpochSource` / `CancelView`）实现零分配、无锁的跨线程取消，并区分两层语义：
+  - `stale`（软过期）：用于 Scrub 拖动预览，允许已解出帧上屏；
+  - `cancelled`（硬取消）：用于 Seek / Stop / 重建，沿整条流水线（预取 IO、解码、后处理、合成、呈现汇点）快速中断在途工作并归还槽位。
+
+### 5. 声明式草稿（JSON Draft）
+- 编辑工程以 JSON 草稿描述画布尺寸、素材列表、多条音视频轨道、片段裁剪、变速、倒放、音量/淡入淡出和变换参数。
+- 草稿加载器负责路径解析与时间线构建；结构变化触发增量图重建，变换等渲染参数通过版本号（`EffectParamsVersion`）热更新，不重建整张图。
+
+## 目录结构
+
+```text
+MediaFlowEditor/
+├── apps/windows_preview/       # Windows 开发预览壳
+├── src/mediaflow/
+│   ├── core/                   # 协程、执行器（含 platform/）、Flow 引擎、时钟、传输、时间线
+│   ├── hal/                    # 硬件抽象接口与 Mock 后端
+│   ├── ffmpeg/                 # FFmpeg 容器读写、软编解码与重采样封装
+│   ├── draft/                  # JSON 草稿解析与时间线加载
+│   ├── pipeline/               # Demux、预取、解码、重排、色转、上传、合成、编码复用 Stage
+│   ├── editor/                 # MediaFlowEditor、MediaFlowPlayer、VideoFlow、AudioFlow
+│   └── platform/               # 平台实现：common / windows / ios / android
+├── tests/                      # 单元测试与测试草稿/素材
+└── docs/                       # 设计文档与问题追踪（docs/known_issues.md）
+```
+
+## 构建与测试
+
+### 依赖
+- 支持 **C++20** 的编译器（GCC 13+ / Clang 16+ / MSVC 19.36+）
+- **CMake >= 3.25**、**Ninja**
+- **FFmpeg** 开发库（可选；启用后支持真实媒体读写与编解码）
+
+### 构建与运行单元测试
+
+```bash
+cmake -S . -B build -G Ninja
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+### 构建与运行 Windows 预览程序（目前仅 Windows）
+
+```bash
+cmake -S . -B build/preview -G Ninja -DMEDIAFLOW_BUILD_DESKTOP_PREVIEW=ON
+cmake --build build/preview
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/11-preview-clip-c-av.json
+```
+
+快捷键：`Space` 播放/暂停、`Left/Right` 快退/快进、`R` 回到开头、`M` 静音切换、`Esc` 退出。
+
+## 相关文档
+
+- 设计文档：[`docs/flow.md`](docs/flow.md)、[`docs/audio_video_flow.md`](docs/audio_video_flow.md)、[`docs/coroutine_executor.md`](docs/coroutine_executor.md)、[`docs/stage.md`](docs/stage.md)、[`docs/timeline.md`](docs/timeline.md)
+- 问题盘点与演进记录：[`docs/known_issues.md`](docs/known_issues.md)

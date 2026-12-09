@@ -47,6 +47,23 @@ void FrameReorderBuffer::push(hal::DecodedFrame frame) {
   enforce_budget();
 }
 
+void FrameReorderBuffer::prune_forward(std::chrono::nanoseconds target) noexcept {
+  auto after = std::upper_bound(
+      frames_.begin(), frames_.end(), target,
+      [](std::chrono::nanoseconds value, const hal::DecodedFrame& frame) {
+        return value < frame.pts;
+      });
+  if (std::distance(frames_.begin(), after) <= 1) {
+    return;
+  }
+  auto erase_end = after - 1;
+  for (auto it = frames_.begin(); it != erase_end; ++it) {
+    const std::size_t bytes = it->frame.size();
+    cached_bytes_ = cached_bytes_ >= bytes ? (cached_bytes_ - bytes) : 0;
+  }
+  frames_.erase(frames_.begin(), erase_end);
+}
+
 std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
     std::chrono::nanoseconds target, std::chrono::nanoseconds tolerance, Direction direction,
     bool hold, bool allow_held) {

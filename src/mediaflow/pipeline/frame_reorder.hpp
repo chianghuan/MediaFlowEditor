@@ -50,6 +50,10 @@ class FrameReorderBuffer {
   // 超出预算时优先淘汰头部（pts 最小）的旧帧，并记录被淘汰帧的最大 pts。
   void push(hal::DecodedFrame frame);
 
+  // 正放追帧早丢：只保留 pts <= target 中最大的那 1 帧（及 > target 的帧），
+  // 立即释放更早的废帧归还帧池，使正放长 GOP Seek 内存恒定为 1~2 帧。
+  void prune_forward(std::chrono::nanoseconds target) noexcept;
+
   // 标记流结束：此后不再等待更晚的帧，剩余帧可全部按呈现顺序释放。
   void mark_end() noexcept { end_of_stream_ = true; }
 

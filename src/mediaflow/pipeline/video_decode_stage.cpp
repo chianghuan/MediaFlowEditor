@@ -273,6 +273,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
             last_decoded_pts_ = decoded_pts;
           }
           reorder_.push(std::move(decoded.value()));
+          if (!reversed) {
+            reorder_.prune_forward(source_ts + kSelectionTolerance);
+          }
           if (token.cancelled()) {
             co_return VideoResult::cancelled();
           }
@@ -326,6 +329,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         last_decoded_pts_ = decoded_pts;
       }
       reorder_.push(std::move(decoded.value()));
+      if (!reversed) {
+        reorder_.prune_forward(source_ts + kSelectionTolerance);
+      }
       if (token.cancelled()) {
         co_return VideoResult::cancelled();
       }

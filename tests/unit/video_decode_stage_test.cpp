@@ -943,3 +943,76 @@ TEST(VideoDecodeStage, DrainsBufferedTailFramesOnContainerEof) {
   }
   EXPECT_EQ(decoder->eos_calls, 2);
 }
+
+TEST(VideoDecodeStage, ForwardLongGopSeekPrunesDeadFramesToConstantPoolFootprint) {
+  // 正放 Seek 到 120 帧超长 GOP 尾部（1190ms）：即使预算设得很大（max_frames=1000），
+  // 正放追帧期间也必须实时释放 <= target 的旧废帧，解码器帧池峰值仅占 1~2 帧而非 120 帧。
+  class PoolPeakDecoder final : public hal::IVideoDecoder {
+   public:
+    hal::DecoderCapabilities query_capabilities() const noexcept override { return {}; }
+    core::Status configure(const hal::DecoderConfig& /*config*/) override { return {}; }
+
+    core::Status submit_packet(const EncodedPacket& packet) override {
+      pending_.push_back(packet);
+      return {};
+    }
+
+    core::Task<core::Expected<hal::DecodedFrame>> retrieve(
+        const core::VideoToken& /*token*/) override {
+      if (pending_.empty()) {
+        co_return ErrorCode::not_ready;
+      }
+      const EncodedPacket packet = pending_.front();
+      pending_.pop_front();
+      core::BufferHandle handle = pool_.acquire();
+      *handle.as<std::int64_t>() = packet.pts.count();
+      if (pool_.live_count() > peak_in_use) {
+        peak_in_use = pool_.live_count();
+      }
+      hal::DecodedFrame decoded;
+      decoded.frame = core::FrameRef(std::move(handle));
+      decoded.pts = packet.pts;
+      co_return decoded;
+    }
+
+    core::Status flush() override {
+      pending_.clear();
+      return {};
+    }
+
+    std::chrono::nanoseconds latency() const noexcept override { return ms(1); }
+    std::size_t fabricated_count() const noexcept { return pool_.fabricated_count(); }
+
+    std::size_t peak_in_use = 0;
+
+   private:
+    std::deque<EncodedPacket> pending_;
+    core::FrameBufferPool pool_{core::byte_buffer_traits(sizeof(std::int64_t))};
+  };
+
+  FakeSource source;
+  source.seek_to_start = true;
+  for (int i = 0; i < 120; ++i) {
+    source.packets.push_back(make_packet(i * 10));
+  }
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 4});
+  auto owned = std::make_unique<PoolPeakDecoder>();
+  PoolPeakDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  config.reorder_budget.max_frames = 1000;
+  config.reorder_budget.max_bytes = 0;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  const core::VideoResult res = core::sync_wait(stage.execute(make_token(1, 1185, 1)));
+  ASSERT_EQ(res.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(res), ms(1180).count());
+  // 追赶 119 帧过程中帧池并发占用与真实分配数均恒定 <= 2，绝不囤积整段 GOP。
+  EXPECT_TRUE(decoder->peak_in_use <= std::size_t{2});
+  EXPECT_TRUE(decoder->fabricated_count() <= std::size_t{2});
+}
