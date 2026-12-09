@@ -82,10 +82,35 @@ ctest --test-dir build --output-on-failure
 ```bash
 cmake -S . -B build/preview -G Ninja -DMEDIAFLOW_BUILD_DESKTOP_PREVIEW=ON
 cmake --build build/preview
-./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/11-preview-clip-c-av.json
 ```
 
+预览程序支持传入 **草稿 `.json`** 或 **单个音视频素材文件**，并可通过 `--fps` / `--size` 指定输出帧率与窗口尺寸：
+
+```bash
+# 基本用法
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe <素材路径|草稿.json> [--fps <n>] [--size <宽x高>]
+
+# 双轨画中画预览
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/02-two-layer-pip.json
+
+# 720p 多轨变速/倒放 + 独立 BGM 音频轨（含淡入淡出）
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/09-preview-reverse-edit-720p.json
+
+# 720p 内嵌音频 MP4 随视频轨同步变速/倒放 + 静音画中画
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/10-preview-video-embedded-audio-720p.json
+
+# 单声道音频素材（clip-c.mp4）1x / 1.5x / 0.75x 倒放 / 1.5x 倒放全场景测试
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/11-preview-clip-c-av.json --fps 30 --size 960x540
+```
+
+全部示例草稿位于 [`tests/data/drafts/`](tests/data/drafts/)（含 `98-missing-asset.json` / `99-invalid-json.json` 等异常校验用例）。
+
 快捷键：`Space` 播放/暂停、`Left/Right` 快退/快进、`R` 回到开头、`M` 静音切换、`Esc` 退出。
+
+## 开发模式与共建
+
+- **开发模式**：本项目采用 **SDD（Spec-Driven Development，规格驱动开发）** 与 **TDD（Test-Driven Development，测试驱动开发）** 结合的方式推进——先在 [`openspec/`](openspec/) 与 [`docs/`](docs/) 明确设计契约与边界，再以单元测试（[`tests/unit/`](tests/unit/)）验证实现并保持持续回归。
+- **欢迎共建**：项目正处于持续演进阶段（WIP），欢迎提交 Issue / PR，一起参与核心引擎完善、Filament 跨平台渲染接入、移动端原生后端以及面向 AI Agent 的 CLI 设计与共建。
 
 ## 相关文档
 
