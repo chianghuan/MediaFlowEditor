@@ -127,22 +127,28 @@ class CpuTestRenderer final : public mediaflow::hal::IRenderer {
 
 class FakeSurface final : public VideoSurface {
  public:
-  Status present(const mediaflow::core::VideoToken&, const mediaflow::core::FrameRef&) override {
-    ++presented_;
+  Status present(const mediaflow::core::VideoToken& token,
+                 const mediaflow::core::FrameRef&) override {
+    last_presented_ts_ns_.store(token.timeline_ts.count(), std::memory_order_release);
+    presented_.fetch_add(1, std::memory_order_acq_rel);
     return {};
   }
 
   SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-  void on_flow_destroy() noexcept override { ++destroyed_; }
+  void on_flow_destroy() noexcept override { destroyed_.fetch_add(1, std::memory_order_acq_rel); }
 
-  std::size_t presented() const noexcept { return presented_; }
-  std::size_t destroyed() const noexcept { return destroyed_; }
+  std::size_t presented() const noexcept { return presented_.load(std::memory_order_acquire); }
+  std::size_t destroyed() const noexcept { return destroyed_.load(std::memory_order_acquire); }
+  std::chrono::nanoseconds last_presented_ts() const noexcept {
+    return std::chrono::nanoseconds{last_presented_ts_ns_.load(std::memory_order_acquire)};
+  }
 
  private:
   CpuTestRenderer renderer_;
-  std::size_t presented_ = 0;
-  std::size_t destroyed_ = 0;
+  std::atomic<std::size_t> presented_{0};
+  std::atomic<std::size_t> destroyed_{0};
+  std::atomic<std::int64_t> last_presented_ts_ns_{-1};
 };
 
 struct Fixture {
@@ -875,4 +881,50 @@ TEST(EditorPlayer, SeekAndRebuildFailWithTimeoutWhenDrainBlocked) {
   EXPECT_EQ(editor.canvas_width(), std::uint32_t{800});
   EXPECT_TRUE(editor.detach_surface().ok());
   EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
+}
+
+TEST(EditorPlayer, StopAndStoppedSeekRefreshDisplayedFrame) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  FakeSurface surface;
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  MediaFlowPlayer& player = editor.player();
+
+  // 先播放推进一段，确保当前画面不在开头。
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, [](const TransportSnapshot& snapshot) {
+    return snapshot.state == TransportState::playing && snapshot.playhead.count() >= 150'000'000;
+  }));
+  EXPECT_TRUE(surface.last_presented_ts().count() > 0);
+
+  // stop 应同时把播放头与画面刷新回开头（0ns）。
+  const std::size_t before_stop = surface.presented();
+  ASSERT_TRUE(player.stop().ok());
+  EXPECT_TRUE(player.snapshot().state == TransportState::stopped);
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(0));
+  EXPECT_TRUE(surface.presented() > before_stop);
+  EXPECT_EQ(surface.last_presented_ts().count(), static_cast<std::int64_t>(0));
+
+  // stopped 状态下 seek 也应立即刷新目标帧，而不是只动时间码不更新画面。
+  const std::size_t before_seek = surface.presented();
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(400)).ok());
+  EXPECT_TRUE(player.snapshot().state == TransportState::stopped);
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(400'000'000));
+  EXPECT_TRUE(surface.presented() > before_seek);
+  EXPECT_EQ(surface.last_presented_ts().count(), static_cast<std::int64_t>(400'000'000));
+
+  // 再次 stop 后重新 play，仍能从头正常推进。
+  ASSERT_TRUE(player.stop().ok());
+  EXPECT_EQ(surface.last_presented_ts().count(), static_cast<std::int64_t>(0));
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &playing_advanced));
+  ASSERT_TRUE(editor.detach_surface().ok());
 }

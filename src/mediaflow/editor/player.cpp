@@ -885,7 +885,8 @@ class MediaFlowPlayer::Impl {
       start_session(frame_index(target), fresh, restart_now);
       return {};
     }
-    if (state.state == core::TransportState::paused) {
+    if (state.state == core::TransportState::paused ||
+        state.state == core::TransportState::stopped) {
       return refresh_frame(state, target);
     }
     return {};
@@ -906,7 +907,13 @@ class MediaFlowPlayer::Impl {
     core::sync_wait(transport_.seek(std::chrono::nanoseconds::zero(), admission_));
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
-    return sync_epoch(state.epoch, state.playhead);
+    if (const Status synced = sync_epoch(state.epoch, state.playhead); !synced.ok()) {
+      return synced;
+    }
+    if (content_.duration > std::chrono::nanoseconds::zero()) {
+      return refresh_frame(state, std::chrono::nanoseconds::zero());
+    }
+    return {};
   }
 
   Status do_rebuild(PlayerContent content) {
