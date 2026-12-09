@@ -4,10 +4,15 @@
 
 源码：
 
-- [stage.hpp](../src/mediaflow/core/runtime/stage.hpp) / [stage.cpp](../src/mediaflow/core/runtime/stage.cpp)
-- [frame_ref.hpp](../src/mediaflow/core/runtime/frame_ref.hpp)
-- [layer_sample.hpp](../src/mediaflow/core/runtime/layer_sample.hpp)
+- [stage.hpp](../src/mediaflow/core/runtime/stage.hpp)（`BasicStage<TokenT, Result>` 模板实现）
+- [stage_result.hpp](../src/mediaflow/core/runtime/stage_result.hpp)（`StageStatus` / `StageError`）
+- [request.hpp](../src/mediaflow/core/runtime/request.hpp)（`TokenContext` / `ClipRequest` / `ScrubHint`）
+- [video_stage.hpp](../src/mediaflow/core/runtime/video_stage.hpp) / [video_token.hpp](../src/mediaflow/core/runtime/video_token.hpp) / [video_result.hpp](../src/mediaflow/core/runtime/video_result.hpp)
+- [audio_stage.hpp](../src/mediaflow/core/runtime/audio_stage.hpp) / [audio_request.hpp](../src/mediaflow/core/runtime/audio_request.hpp)
+- [frame_ref.hpp](../src/mediaflow/core/runtime/frame_ref.hpp) / [layer_sample.hpp](../src/mediaflow/core/runtime/layer_sample.hpp)
 - [track_join.hpp](../src/mediaflow/core/runtime/track_join.hpp) / [track_join.cpp](../src/mediaflow/core/runtime/track_join.cpp)
+
+> 注：`Stage` 已泛化为模板基类 `BasicStage<TokenT, Result>`，视频链路别名为 `VideoStage`（载荷 `VideoToken` / `VideoResult`），音频链路别名为 `AudioStage`（载荷 `AudioRequest` / `AudioResult`）。下文以视频侧 `VideoStage` / `VideoToken` / `VideoResult` 为主展开说明，通用契约同样适用于音频阶段。
 
 ## 1. 定位
 
@@ -51,31 +56,51 @@ graph LR
 | `Task<StageResult> on_execute(const Token&)` | protected，纯虚 | 派生类实现；从本阶段执行器开始运行 |
 | `Stage(const Stage&)` / 拷贝赋值 | 删除 | 阶段不可拷贝，由 `Flow` 独占 |
 
-### 3.1 入口调度
+### 3.1 入口调度、自动取消检查与耗时打点
 
-`Stage::execute()` 的实现是固定的模板方法：
+`BasicStage::execute()` 的实现是固定的模板方法（[stage.hpp](../src/mediaflow/core/runtime/stage.hpp)）：
 
 ```cpp
-Task<StageResult> Stage::execute(const Token& token) {
+Task<Result> BasicStage::execute(const TokenT& token) {
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
+
   co_await schedule_on(executor_);
-  StageResult result = co_await await_on(executor_, on_execute(token));
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
+
+  PhaseTimer wall(metrics_);
+  Result result = co_await await_on(executor_, on_execute(token));
+  wall.record(WaitPhase::wall, name_, token.context);
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
   co_return result;
 }
 ```
 
-由此得到三条必须遵守的规则：
+由此得到几条必须遵守的规则：
 
-- 派生类**不要**在 `on_execute()` 开头再次 `schedule_on(executor_)`，入口已经完成切换。
-- `on_execute()` 开始时、以及每次 `execute_input()` 返回后，都位于本阶段的执行器上；可以安全访问阶段的可变状态。
+- 派生类**不要**在 `on_execute()` 开头再次 `schedule_on(executor_)`，入口已经完成切换；
+- 入口、切执行器后与 `on_execute()` 返回后都会自动检查 `token.context.cancelled()`，硬取消时统一短路返回 `Result::cancelled()`；同时通过 `PhaseTimer` 自动向 `Metrics` 打点 `wall` 阶段耗时；
+- 长循环或挂起等待（如解码包循环、预取等待、呈现定时等待）内部仍需在关键检查点自行检查 `token.cancelled()`，以便第一时间退出；
+- `on_execute()` 开始时、以及每次 `execute_input()` 返回后，都位于本阶段的执行器上；可以安全访问阶段的可变状态；
 - `execute()` 是协程，只有被 `co_await` 或顶层驱动时才真正运行；调用它只创建任务，不会立即切线程。
 
-`execute()` 之所以不是虚函数，是为了把「执行器归属」收敛在一个地方。派生类只实现业务处理，避免某个阶段忘记切换执行器或忘记在等待上游后回到自己的 strand。
+`execute()` 之所以不是虚函数，是为了把「执行器归属 + 硬取消检查 + 耗时打点」收敛在一个地方，派生类只需专注业务处理。
 
 ### 3.2 拉取上游
 
 ```cpp
-Task<StageResult> Stage::execute_input(std::size_t index, const Token& token) {
-  StageResult result = co_await await_on(executor_, inputs_[index]->execute(token));
+Task<Result> BasicStage::execute_input(std::size_t index, const TokenT& token) {
+  PhaseTimer upstream(metrics_);
+  Result result = co_await await_on(executor_, inputs_[index]->execute(token));
+  upstream.record(WaitPhase::upstream, name_, token.context);
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
   co_return result;
 }
 ```
@@ -91,35 +116,43 @@ Task<StageResult> Stage::execute_input(std::size_t index, const Token& token) {
 - `StageResult` 中的 `FrameRef` 是引用计数句柄，拷贝即增加引用；最后一个引用释放时缓冲归还所属帧池，与线程无关。
 - 阶段不应缓存上游返回的 `FrameRef` 之外的裸载荷指针；需要跨 token 保留时保存 `FrameRef`。
 
-### 3.4 `Token` 中的字段
+### 3.4 `TokenContext` 与 `VideoToken` 中的字段
 
-`Token` 是控制面小对象，不携带帧。`Stage::execute()` 只读取它，不取得所有权。
+`VideoToken` 由公共控制面 `TokenContext` 与视频载荷描述组成，不携带像素帧，`BasicStage::execute()` 只读引用它。
 
-| 字段 | 含义 | 在 Stage/汇合中的用途 |
-| --- | --- | --- |
-| `id` | token 序号 | 诊断与关联输出；子 token 保持不变 |
-| `epoch` | 播放/参数纪元 | seek 或参数突变后由上游递增；阶段在长等待或检查点自行比对并退出 |
-| `timeline_ts` | 本次要解析的时间线时刻 | Source 阶段用它查询 `Timeline` |
-| `speed` | 播放速率 | 由 Source 阶段传给时间映射相关逻辑；子 token 保持不变 |
-| `output_kind` | `playback` / `export_` | 节点不应读取它做分支；播放与导出的差异应由编译期图组成表达 |
-| `deadline` | 本帧的 `steady_clock` 截止时间 | 播放态用于迟到判定；子 token 原样继承 |
-| `active_tracks` | 本帧参与的轨道 | 为空表示全部已编译轨道；`join_tracks` 据此短路未活动链 |
+| 字段 | 归属 | 含义 | 在 Stage / 汇合中的用途 |
+| --- | --- | --- | --- |
+| `id` | `context` | token 序号 | 诊断、汇点保序与关联输出；子 token 保持不变 |
+| `epoch` | `context` | 播放/参数代次 | seek 或参数突变后递增；与 `cancel` 配合判定取消 |
+| `speed` | `context` | 播放速率 | 传给时间映射与汇点节律计算 |
+| `output_kind` | `context` | `playback` / `export_` | 区分播放与离线导出语境（差异主要由不同 Sink 表达） |
+| `deadline` | `context` | 本帧 `steady_clock` 截止时间 | 兼容绝对截止时间判定；主时钟节律下可置空 |
+| `cancel` | `context` | `CancelView` 双层取消视图 | 零分配无锁检查 `stale()` / `cancelled()` |
+| `clock` | `context` | `const IMediaClock*` 主时钟视图 | 供 `PreviewSinkStage` 节律呈现与后半段 `expired_for_playback()` 早停 |
+| `late_drop_threshold` | `context` | 严重迟到早停阈值 | 播放态落后超过该阈值时，后半段 Stage（色转/上传/合成）跳过以释槽 |
+| `immediate_present` | `context` | 立即呈现标记 | 暂停态单帧刷新（seek）绕过时钟等待与过期丢弃 |
+| `timeline_ts` | `VideoToken` | 本次解析的时间线时刻 | 汇点对齐主时钟及无 clip plan 时回退目标 |
+| `active_tracks` | `VideoToken` | 本帧参与的轨道列表 | `join_tracks` 据此短路未活动轨道链 |
+| `clip_plan` / `clips` | `VideoToken` | 控制面预解析的片段请求列表 | 为真时驱动解码阶段按 `ClipRequest::source_ts` 精准解码 |
+| `scrub` | `VideoToken` | `ScrubHint` | 拖动式 seek 的精度与窗口半径提示 |
 
-`join_tracks` 派生子 token 时只把 `active_tracks` 收窄为单条轨道，其余字段全部复制，因此同一次扇出的所有链看到的是同一帧身份与同一时间。
+`join_tracks` 派生子 token 时完整复制 `context` 与公共字段，只把 `active_tracks` 与 `clips` 收窄到单条轨道。
 
 ## 4. 结果类型
 
-### 4.1 `StageResult`
+### 4.1 `VideoResult`（原 `StageResult`）
 
 | 字段 / 工厂 | 含义 |
 | --- | --- |
-| `status` | `ok` / `missing` / `failed`；默认 `missing` |
+| `status` | `ok` / `missing` / `no_material` / `end_of_stream` / `end_of_file` / `skipped` / `cancelled` / `failed`；默认 `missing` |
 | `frame` | 单帧结果，可为空 |
 | `samples` | 轨道图层样本，最多 `kMaxLayerSamples = 2` 个 |
 | `error` | `StageError`；仅 `failed` 时有意义 |
 | `success(FrameRef)` | 构造 `ok` 单帧结果 |
 | `success(std::vector<LayerSample>)` | 构造 `ok` 轨道结果；超过 2 个样本时返回 `failed(too_many_samples)` |
-| `missing()` | 构造默认 `missing` 结果 |
+| `missing()` / `no_material()` | 缺失帧 / 编辑语义上当前时刻无素材 |
+| `end_of_stream()` / `end_of_file()` | 流结束 / 容器文件结束 |
+| `skipped()` / `cancelled()` | 播放迟到跳过 / 代次硬取消 |
 | `failed(StageError)` | 构造 `failed` 结果 |
 
 `success(std::vector<LayerSample>)` 对样本数做硬上限检查：正常时刻一条轨道一个样本，转场重叠时 A/B 两个样本。超过 2 个属于链内契约破坏，显式失败而不是静默截断，便于在测试与诊断中暴露错误的节点实现。
@@ -160,8 +193,7 @@ Task<StageResult> Stage::execute_input(std::size_t index, const Token& token) {
 | `none` | 无错误 |
 | `invalid_flow` | 图结构或汇合前置条件不成立 |
 | `too_many_samples` | 轨道结果超过 2 个图层样本 |
-
-当前是过渡性最小错误集合，尚未接入统一错误码体系。
+| `execution_failed` | 节点运行期执行失败（如解码、色转、上传或渲染错误） |
 
 ## 5. 单输入执行时序
 
@@ -312,11 +344,11 @@ sequenceDiagram
 - **把 `missing` 当失败并中断合成**：无素材是正常状态；是否占位由合成阶段决定。
 - **在错误线程调用 `join_tracks`**：它不会切执行器，必须在 `owner.executor()` 上调用。
 - **认为 `execute()` 会转移阶段或帧所有权**：阶段仍由 `Flow` 拥有，帧由引用计数管理。
-- **忽略 token 的 epoch/取消**：`Stage` 不自动检查取消；需要在长等待或关键节点自行检查。token 槽位由接收 token 的下游以 RAII 持有，`Stage` 不应假设自己负责归还。
+- **忽略长循环内的 token 取消**：虽然 `BasicStage::execute()` 与 `execute_input()` 会在阶段边界自动检查 `token.context.cancelled()`，但阶段内部的解码循环或长等待仍需在检查点主动判取消。token 槽位由驱动层通过 `TokenAdmission::Slot` 以 RAII 持有，`Stage` 不负责归还。
 
 ## 10. 参考实现与测试
 
 - 单输入执行、执行器进入/返回、多输入顺序：[flow_test.cpp](../tests/unit/flow_test.cpp)
 - 轨道扇出、活动轨道过滤、并行执行、结果顺序、样本上限：[track_join_test.cpp](../tests/unit/track_join_test.cpp)
-- 阶段入口调度实现：[stage.cpp](../src/mediaflow/core/runtime/stage.cpp)
+- 阶段入口调度、自动取消与耗时打点实现：[stage.hpp](../src/mediaflow/core/runtime/stage.hpp)
 - 帧句柄语义与池化：[frame_ref_test.cpp](../tests/unit/frame_ref_test.cpp)、[frame_allocator_test.cpp](../tests/unit/frame_allocator_test.cpp)

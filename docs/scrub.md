@@ -6,10 +6,10 @@
 
 - [cancel_view.hpp](../src/mediaflow/core/runtime/cancel_view.hpp)：token 携带的双层取消判据
 - [epoch_source.hpp](../src/mediaflow/core/runtime/epoch_source.hpp) / [epoch_source.cpp](../src/mediaflow/core/runtime/epoch_source.cpp)：代次权威状态与 scrub/settle/cancel 操作
-- [token.hpp](../src/mediaflow/core/runtime/token.hpp)：token 的代次快照与 `stale()` / `cancelled()`
+- [request.hpp](../src/mediaflow/core/runtime/request.hpp) / [video_token.hpp](../src/mediaflow/core/runtime/video_token.hpp)：`TokenContext` / `VideoToken` 的代次快照与 `stale()` / `cancelled()`
 - [keyframe_index.hpp](../src/mediaflow/core/runtime/keyframe_index.hpp) / [keyframe_index.cpp](../src/mediaflow/core/runtime/keyframe_index.cpp)：关键帧索引
 - [scrub_planner.hpp](../src/mediaflow/pipeline/scrub_planner.hpp) / [scrub_planner.cpp](../src/mediaflow/pipeline/scrub_planner.cpp)：解码策略（顺序续解 / 关键帧跳转 / supersede）
-- 规划中：`ScrubDecodeStage`（执行计划，依赖 demux / decoder 接口）、`ScrubController`、`PreviewSinkStage` 的 scrub 模式
+- 规划中：`ScrubDecodeStage`、`ScrubController`、`PreviewSinkStage` 的 scrub/final 模式接入（当前 `PreviewSinkStage` 已实现播放态主时钟节律呈现与暂停态 `immediate_present` 刷新）
 
 ## 1. 定位与范围
 
@@ -34,11 +34,13 @@ scrub 与普通播放 seek 是两种不同的产品语义：
 | `current` | 最新目标代次 | `epoch < current` → `stale` | 软过期：可以继续跑，允许上屏 |
 | `floor` | 硬取消下限 | `epoch < floor` → `cancelled` | 必须停止工作，不得输出 |
 
-`Token` 保存发放时的 `epoch` 快照，只做两次比较，不持锁、不分配：
+`VideoToken` 通过 `TokenContext` 保存发放时的 `epoch` 快照，只做两次原子比较，不持锁、不分配：
 
 ```cpp
-bool Token::stale() const noexcept { return cancel.stale(epoch); }
-bool Token::cancelled() const noexcept { return cancel.cancelled(epoch); }
+bool TokenContext::stale() const noexcept { return cancel.stale(epoch); }
+bool TokenContext::cancelled() const noexcept { return cancel.cancelled(epoch); }
+bool VideoToken::stale() const noexcept { return context.stale(); }
+bool VideoToken::cancelled() const noexcept { return context.cancelled(); }
 ```
 
 代次单调递增，旧 token 不会复活；`CancelView` 只保存指向 `EpochSource` 内部原子量的指针，生命周期必须覆盖所有 token 与 Flow。
@@ -260,14 +262,15 @@ sequenceDiagram
 
 | 项 | 状态 |
 | --- | --- |
-| `CancelView` 双层阈值、`Token::stale()/cancelled()` | 已实现 |
+| `CancelView` 双层阈值、`TokenContext` / `VideoToken::stale()/cancelled()` | 已实现 |
 | `EpochSource::advance / seek / settle / cancel_before` | 已实现 |
 | 单元测试：软过期继续执行、settle 保留最终帧、按阈值驱逐 | 已实现 |
-| `SeekAccuracy` / `ScrubHint` 与 `Token::scrub` | 已实现 |
+| `SeekAccuracy` / `ScrubHint` 与 `VideoToken::scrub` | 已实现 |
 | `KeyframeIndex`（排序去重、`at_or_before` / `first_after` / `nearest`） | 已实现 |
 | `ScrubPlanner`（顺序 / 关键帧决策、帧预算、落点回退、supersede 收尾） | 已实现 |
+| `Metrics` 分阶段耗时打点基础设施 | 已实现 |
 | 结果携带 `source_ts` | 待实现 |
-| `ScrubDecodeStage`（执行计划，依赖 demux / decoder 接口） | 待实现 |
+| `ScrubDecodeStage`（执行计划） | 待实现 |
 | `ScrubController`（速度估计、滞回、settle 触发） | 待实现 |
 | `PreviewSinkStage` scrub/final 模式与单调游标 | 待实现 |
-| 观测指标 | 随可观测性任务实现 |
+| Scrub 专用观测指标 | 待随 `ScrubController` 接入 |

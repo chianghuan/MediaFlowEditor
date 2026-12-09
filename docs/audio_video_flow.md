@@ -1,266 +1,200 @@
 # MediaFlow 音视频双图架构
 
-**建议采用：复用图的骨架，分离音视频的 typed 执行契约。**
+**已落地架构：复用图的骨架，分离音视频的 typed 执行契约，音视频与各轨道各自独占独立容器读取器。**
 
-> 本文记录音视频图架构的讨论结论与后续设计决策，描述目标架构而非当前已落地实现。实施拆分为 `video-flow` 与 `audio-flow` 两个 change，必须先完成前者。
+> 本文同步反映当前已落地的 `VideoFlow`、`AudioFlow`、`PlayerGraph`、`PlaybackClock` 与 Windows WASAPI 音频后端实现，并明确区分仍在规划中的演进项（如 WSOLA 变速不变调、移动端原生后端与 Filament GPU 渲染）。
 
 ## 1. 方案选择
 
-音频和视频可以放进同一张 Flow，也可以由 PlayerGraph 统一装配两张独立 Flow。两种方案都可行，但代价不同。
+音频和视频可以放进同一张 Flow，也可以由 `PlayerGraph` 统一装配两张独立 Flow：
 
 | 方案 | 必要改造 | 主要问题 |
 | --- | --- | --- |
-| 单一 AVFlow | 把帧 Token 泛化为时间区间请求，把视频结果泛化为通用媒体结果，并让公共 Source 同时服务音视频分支 | 视频节点被迫感知音频载荷；帧与样本区间、背压与 Sink 语义混杂，容易退化成大量模式分支 |
-| 独立 VideoFlow + AudioFlow | 提炼公共 DAG 骨架，统一 Source 与 epoch，分别定义音视频请求、结果和 Sink | 需要显式处理共享 Reader、多逻辑游标和跨图代次切换 |
+| 单一 AVFlow | 把帧 Token 泛化为时间区间请求，把视频结果泛化为通用媒体结果 | 视频节点被迫感知音频载荷；帧与样本区间、背压与 Sink 语义混杂，容易退化成大量模式分支 |
+| 独立 `VideoFlow` + `AudioFlow`（采用） | 提炼公共模板 DAG 骨架，统一 `TokenContext` 与 `FlowEpochBarrier`，分别定义音视频请求、结果和 Sink | 需在会话层协调双图代次切换与音画时钟同步 |
 
-选择第二种：**PlayerGraph 统一控制与资源所有权，VideoFlow 和 AudioFlow 保持独立数据契约。**
+这里的独立不是复制两套 DAG 实现：连接、环检测、Executor 调度、取消检查、指标打点和增量编译全部复用公共模板骨架；分离的是媒体载荷、执行粒度、线程池资源与终端 Sink 语义。
 
-这里的独立不是复制两套 DAG 实现。连接、环检测、Executor 调度、取消、指标和增量编译仍然复用；分离的是媒体载荷、执行粒度与终端语义。
+## 2. `PlayerGraph` 的含义
 
-## 2. PlayerGraph 的含义
+`PlayerGraph`（[player_graph.hpp](../src/mediaflow/editor/player_graph.hpp)）表示“一次 player 会话的图组合与控制协调根”，负责：
 
-`PlayerGraph` 表示“一次 player 会话的图组合与资源根”，不是某一张 `core::Flow` 的别名。它负责：
-
-- 持有 VideoFlow、AudioFlow 及其编译产物；
-- 持有 SourceRuntimeRegistry 和 FlowEpochBarrier；
-- 按轨道类型把统一 Timeline 分发给视频图和音频图；
-- 协调 play、pause、resume、seek、speed、stop 与销毁顺序；
-- 保证 SourceRuntime 比所有消费者阶段活得更久。
-
-因此 PlayerGraph 的命名仍然贴切，无需改成 AVFlow。VideoFlow 是视频装配单元，AudioFlow 是音频装配单元，PlayerGraph 是二者及共享资源的组合根。
+- 持有 `VideoFlow` 与可选的 `AudioFlow` 及其编译产物；
+- 持有统一的 `FlowEpochBarrier`，在每次代次突变时按固定阶段编排双图复位；
+- 透传 `compile(PlayerContent)`、`abort_in_flight(bool permanent)` 与 `shutdown()`，按轨道类型把统一 `Timeline` 分发给视频图和音频图。
 
 ## 3. 复用骨架，分离 typed 契约
 
-目标公共骨架：
+公共模板骨架（头文件模板实现）：
 
 ```cpp
-template <class TokenT, class Result> class BasicStage;
-template <class TokenT, class Result> class BasicFlow;
-template <class TokenT, class Result> class BasicFlowBuilder;
-template <class TokenT, class Result> class BasicFlowCompiler;
+template <class TokenT, class Result> class BasicStage;         // stage.hpp
+template <class TokenT, class Result> class BasicFlow;          // flow.hpp
+template <class TokenT, class Result> class BasicFlowBuilder;   // flow_builder.hpp
+template <class TokenT, class Result> class BasicFlowCompiler;  // flow_compiler.hpp
 
-using VideoStage = BasicStage<VideoToken, VideoResult>;
-using VideoFlow = BasicFlow<VideoToken, VideoResult>;
-using AudioStage = BasicStage<AudioRequest, AudioResult>;
-using AudioFlowGraph = BasicFlow<AudioRequest, AudioResult>;
+using VideoStage = BasicStage<VideoToken, VideoResult>;         // video_stage.hpp
+using VideoFlow = BasicFlow<VideoToken, VideoResult>;           // video_flow.hpp
+using AudioStage = BasicStage<AudioRequest, AudioResult>;       // audio_stage.hpp
+using AudioFlowGraph = BasicFlow<AudioRequest, AudioResult>;    // audio_flow.hpp
 ```
 
-公共控制面：
+公共控制面（[request.hpp](../src/mediaflow/core/runtime/request.hpp)）：
 
 ```cpp
 struct TokenContext {
-  RequestId id;
-  Epoch epoch;
-  double speed;
-  OutputKind output_kind;
-  Deadline deadline;
+  TokenId id = 0;
+  std::uint64_t epoch = 0;
+  double speed = 1.0;
+  OutputKind output_kind = OutputKind::playback;
+  std::chrono::steady_clock::time_point deadline{};
   CancelView cancel;
+  const IMediaClock* clock = nullptr;
+  std::chrono::nanoseconds late_drop_threshold{0};
+  bool immediate_present = false;
 };
 ```
 
 ### 3.1 公共部分
 
-- 节点所有权、输入连接、重复输入与环检测；
-- 非虚执行入口中的 Executor 切换、取消检查和 Metrics；
-- FlowBuilder 的构建与 FlowCompiler 的轨道链增量复用；
-- TokenContext、TrackId、ClipId、SourceId 等控制面类型；
-- SourceRuntimeRegistry、SourceGate 与 epoch barrier；
-- 播放与离线图的编译期组装机制。
+- 节点所有权、输入连接、重复输入与环检测（`BasicFlow` / `BasicFlowBuilder`）；
+- 非虚执行入口中的 Executor 切换、`CancelView` 自动取消检查和 `Metrics` 分阶段耗时采集（`BasicStage`）；
+- 轨道链增量复用与单汇点编译（`BasicFlowCompiler`，支持 `TrackChainFactory`、`CompositorFactory`、`SinkFactory`）；
+- `TokenContext`、`TrackId`、`ClipId`、`SourceId`、`FlowEpochBarrier`、`PlaybackClock`。
 
 ### 3.2 视频契约
 
-`VideoToken` 表达一个帧时刻，包含 `timeline_ts`、活动轨道、clip plan、clips 和 scrub 信息。`VideoResult` 只包含视频需要的状态、`FrameRef` 与图层样本。
+`VideoToken`（[video_token.hpp](../src/mediaflow/core/runtime/video_token.hpp)）表达一个帧时刻，包含 `TokenContext`、`timeline_ts`、`active_tracks`、`clip_plan`、`clips`、`scrub` 以及播放态迟到早停判断 `expired_for_playback()`。`VideoResult`（[video_result.hpp](../src/mediaflow/core/runtime/video_result.hpp)）只携带视频所需的 `StageStatus`、`FrameRef`、`LayerSample` 与 `StageError`。
 
-视频仍由协程按帧驱动，保留图层合成、背压以及 Preview/Encode 两类视频 Sink。
+视频由空槽背压驱动（`TokenAdmission` + `TokenPump`），消费端在 `PreviewSinkStage` 按 `TokenId` 保序并由 `TimerExecutor` 对齐主时钟节律上屏；离线导出则直接接入 `VideoEncodeStage`。
 
 ### 3.3 音频契约
 
+`AudioRequest` / `AudioResult`（[audio_request.hpp](../src/mediaflow/core/runtime/audio_request.hpp)）：
+
 ```cpp
 struct AudioRequest {
-  core::TokenContext context;
-  SampleRange timeline_range;
+  TokenContext context;
+  SampleRange range;
   AudioFormat output_format;
+  std::vector<TrackId> active_tracks;
+  bool clip_plan = false;
   std::vector<AudioClipRequest> clips;
+  float master_gain = 1.0F;
+  bool master_muted = false;
 };
 
 struct AudioResult {
-  core::StageStatus status;
+  StageStatus status = StageStatus::missing;
   AudioBlock samples;
   SampleRange range;
-  core::StageError error;
+  StageError error = StageError::none;
 };
 ```
 
-音频按时间线样本区间推进，不携带 `FrameRef` 或图层样本。图内部统一 planar float32；实时预渲染末端与离线输出末端才转换为 interleaved float32。
-
-实时 Sink 写入无锁 ring，离线 Sink 输出确定的样本块。二者复用上游阶段，但节点不得读取 Sink 类型做模式分支。
+音频按时间线样本区间推进（默认 20ms / 960 帧 @ 48 kHz 立体声），不携带 `FrameRef` 或图层样本。图内部统一使用 planar float32；实时预渲染末端由 `RealtimeAudioSinkStage` 转为 interleaved float32 写入无锁 SPSC 环缓，离线导出末端由 `OfflineAudioSinkStage` 提交给 `IAudioCommitter`。
 
 ### 3.4 明确否决的两种实现
 
-- **不使用 `std::variant<VideoResult, AudioResult>` 作为统一结果**：这会让所有视频节点感知音频，并重新引入模式分支。
-- **不复制一套 AudioDAG**：两份连接、取消、指标和增量编译实现会逐渐漂移。模板在编译期隔离载荷，不增加热路径动态分派。
+- **不使用 `std::variant<VideoResult, AudioResult>` 作为统一结果**：避免视频节点感知音频并引入模式分支。
+- **不复制一套 AudioDAG**：两份连接、取消、指标和增量编译实现会逐渐漂移。
 
 ## 4. 总体结构
 
 ```mermaid
 graph TD
   TR[Transport<br/>epoch 唯一权威] --> EB[FlowEpochBarrier]
+  PC[PlaybackClock<br/>Wall + Audio 自适应主时钟] -. 节律与早停基准 .-> VS
 
-  subgraph PG[PlayerGraph：组合与资源根]
+  subgraph PG[PlayerGraph：组合与协调根]
     EB
-    SR[SourceRuntimeRegistry]
-    VF[VideoFlow]
-    AF[AudioFlow]
+    VF[VideoFlow<br/>pool 线程池]
+    AF[AudioFlow<br/>独立 audio_pool 线程池]
   end
 
-  VF -->|帧请求| VS[Preview / Video Encode Sink]
-  AF -->|样本区间请求| AS[Realtime / Offline Audio Sink]
-  AS --> RB[SPSC 无锁 ring]
-  RB --> DEV[IAudioOutput 设备回调]
+  VF -->|视频帧 Token| VS[PreviewSinkStage / VideoEncodeStage]
+  AF -->|样本区间 AudioRequest| AS[RealtimeAudioSink / OfflineAudioSink]
+  AS --> RB[SpscAudioRingBuffer 无锁环缓]
+  RB --> DEV[IAudioOutput 实时设备回调]
+  DEV -. 消费帧数 + device_latency .-> PC
 
-  VF -->|消费者 + 逻辑游标 + epoch| SG[SourceGate]
-  AF -->|消费者 + 逻辑游标 + epoch| SG
-  SR -. 每个 SourceId 持有唯一 SourceRuntime .-> SG
-  SG --> MR[唯一 MultiStreamReader]
+  VF -->|每视频轨独占| VR[视频 MultiStreamReader<br/>音频流 AVDISCARD_ALL]
+  AF -->|每音频轨独占| AR[音频 MultiStreamReader<br/>视频流 AVDISCARD_ALL]
 
-  EB -. 作废旧请求并复位本地状态 .-> VF
-  EB -. 停顿预渲染并复位本地状态 .-> AF
-  EB -. 每个 Source 只 seek/flush 一次 .-> SG
+  EB -. quiesce / position / reset / resume .-> VF
+  EB -. quiesce / position / reset / resume .-> AF
 ```
 
-视频典型链：
+当前已装配的视频播放链（[video_flow.cpp](../src/mediaflow/editor/video_flow.cpp)）：
 
 ```text
-Demux → VideoDecode → Upload → ColorConvert → Transform → Effect → TrackOut → Compositor → VideoSink
+TrackVideoPacketSource → DemuxStage(PacketPrefetcher) → VideoDecodeStage → ColorConvertStage → UploadStage → CompositorStage → PreviewSinkStage
 ```
 
-音频典型链：
+> 注：当前图像色转与合成暂运行在 CPU 侧；`TransformStage`、`VideoEffectStage`、`TransitionStage` 已有独立阶段实现，待后续引入 Filament GPU 渲染链路时统一整合为 GPU Shader 流程（见 [known_issues.md](known_issues.md) `ISSUE-05`）。
+
+当前已装配的音频链（[audio_flow.cpp](../src/mediaflow/editor/audio_flow.cpp)）：
 
 ```text
-AudioSource → AudioDecode → AudioConvert → TimeStretch → AudioEffect → AudioMix → AudioSink
+AudioTrackStage(独占音频 Reader + SoftAudioDecoder + SampleConverter) → AudioMixStage → RealtimeAudioSinkStage / OfflineAudioSinkStage
 ```
 
-两条链共享 Source 与代次控制，不共享载荷或 Sink。
+## 5. 独立 Reader 策略（已取代共享 SourceGate）
 
-## 5. 共享 Reader：SourceRuntimeRegistry + SourceGate
+早期设计曾尝试用 `SourceRuntimeRegistry` + `SourceGate` 让多条轨道和音视频共享同一个 `MultiStreamReader`。实测发现，多轨画中画、不同起点/倒放区间以及音视频并行预读会频繁争抢同一容器游标并引发大量物理 seek 放大。
 
-### 5.1 每个 SourceId 只有一个 Reader
+当前实现已改为**每条轨道独占独立 `MultiStreamReader`**：
 
-SourceRuntimeRegistry 在一次播放器会话内按 `SourceId` 持有唯一 SourceRuntime。SourceRuntime 聚合：
+- **视频轨**：`VideoFlow` 的每条 `TrackRuntime` 持有专属视频 `MultiStreamReader`（`subscribed_kinds = video`，容器层对音频流置 `AVDISCARD_ALL`）与 `TrackVideoPacketSource`；
+- **音频轨**：`AudioFlow` 的每条 `AudioTrackStage` 持有专属音频 `MultiStreamReader`（`subscribed_kinds = audio`，容器层对视频流置 `AVDISCARD_ALL`），且支持同轨多素材自动切源，对纯视频无音轨素材合法输出等长静音；
+- **线程池物理隔离**：`EditorRuntime` 为音频单独分配 `audio_pool`（`"mf-audio"`），与重算力视频软解/倒放/色转物理隔离，避免音频预渲染被视频饿死；
+- **预取双重校验**：`PacketPrefetcher` 在入口和完成时均校验 `stopped / aborted / seeking / generation / epoch`，彻底避免旧事务污染缓存或析构后访问 `source`。
 
-- 一个 MultiStreamReader 与容器元信息；
-- 一个串行执行物理 read/seek/flush 的 SourceGate；
-- 当前物理游标、epoch、打开/关闭状态和诊断计数；
-- 各消费者注册信息，供 barrier 重置本地 demux、prefetch 和 decoder。
+> 原 `SourceGate` / `SourceRuntime` 代码目前仅保留在仓库与单测中，已退出生产主链路（清理决策记录于 [known_issues.md](known_issues.md) `ISSUE-10`）。
 
-TrackRuntime 只保存 SourceId、SourceRuntime 的稳定引用，以及本消费者独立的逻辑游标、Demux、PacketPrefetcher 和解码状态。多个 TrackId 或音视频同时引用同一素材时，不得重复打开文件。
+## 6. Epoch 协调、全链路打断与安全生命周期
 
-### 5.2 SourceGate 串行化逻辑游标事务
+`Transport` 是播放会话 `epoch` 的唯一权威（放入 `PlayerSession` 以保证 `CancelView` 生命周期覆盖全部在途协程）。
 
-每次 Reader 访问必须携带：
+Seek、Stop 或重建触发时，播放器按以下顺序推进：
 
-- 消费者身份；
-- 该消费者的逻辑游标；
-- 当前 epoch；
-- read、seek 或 flush 操作。
+1. **停设备与停泵**：停止音频硬件回调，停止视频 `TokenPump`；
+2. **发布新代次并全链路主动打断**：`transport_.stop/seek` 递增 `epoch` 使旧 `CancelView` 失效；触发 `PreviewSinkStage` 唤醒与 `PlayerGraph::abort_in_flight()`（同时打断所有视频/音频 `MultiStreamReader::set_abort(true)` 与 `PacketPrefetcher::abort()`）；
+3. **排空在途协程**：通过统一 RAII `InFlightGuard`（覆盖 `run_token`、`run_refresh`、`run_audio_block`）等待所有在途协程归零；运行期 Seek/Rebuild 排空超时直接返回 `ErrorCode::timeout`，绝不带病操作底层 Reader 或改图；停机拆除遇到极端驱动卡死超时时，转交独立后台回收线程等待归零后再安全拆除；
+4. **`FlowEpochBarrier` 四阶段复位**：`quiesce` → `position_sources`（各轨独立定位独占 Reader）→ `reset_local`（重置预取器、音频窗与环缓）→ `resume`（解除所有轨打断状态）；
+5. **重新预热并恢复**：同步预填 160ms（8 块 × 20ms）音频环缓、重锚 `PlaybackClock`、启动音频设备与视频空槽泵。
 
-SourceGate 在同一 IO strand 事务中先验证 epoch，再确认物理游标是否对应该消费者的位置，必要时完成 seek，最后执行读取。
+不伪造 seek epoch 的操作：
 
-不同消费者的逻辑游标不一致时，仅靠 mutex 无法判断 Reader 当前属于哪个位置。Gate 必须把“定位 + 读取”作为一个串行事务，并让结果与该消费者、游标和 epoch 绑定。
+- `pause` / `resume`：不推进 epoch；暂停时按当前权威主时钟播头经 `Transport::pause_at()` 冻结；
+- `set_volume` / `set_mute`、渲染参数更新（`EffectParamsVersion`）：只影响后续请求，不触发 barrier。
 
-连续读取可以保持游标 lease，减少消费者切换与 seek 放大。发生切换时允许吞吐退化，但结果必须与独立读取一致；不得偷偷重开 Reader 规避约束。
+## 7. 音频实时约束与 AV Sync（`PlaybackClock`）
 
-### 5.3 Prefetch 双重校验
+`AudioFlow` 的协程仅在 `audio_pool` 预渲染线程或离线导出线程运行。硬件设备回调（`Impl::audio_fill_callback`）只读无锁 `SpscAudioRingBuffer`（默认容量 300ms / 14400 帧）并上报消费帧数，严禁在回调内执行 DAG、FFmpeg、堆分配、加锁或日志 IO。
 
-PacketPrefetcher 的每次后台读取都必须携带消费者、逻辑游标和 epoch，并在两个时点验证：
+播放期通过统一自适应主时钟 **`PlaybackClock`**（[playback_clock.hpp](../src/mediaflow/core/runtime/playback_clock.hpp)）实现 AV Sync：
 
-1. 发出读取前；
-2. 读取完成、准备入队前。
+- **四态自动切换**：`wall`（无音频/纯视频）→ `audio_starting`（启动宽限 80ms 防首拍微跳）→ `audio_master`（声卡消费样本并扣除 `device_latency`，对齐蓝牙耳机等高延迟设备与声卡晶振）→ `audio_fallback`（若硬件回调停滞超过 150ms 或 `MockAudioOutput` 无回调，无缝重锚回墙钟防冻屏）；
+- **统一时间基准**：视频 `PreviewSinkStage` 节律呈现、后半段过期早停、驱动线程 `skip_to` / 自然结束判定、`pause()` 冻结落点与 UI `snapshot()` 播头全部读取同一个 `PlaybackClock`；
+- **片尾延迟排空**：音频预渲染抵达 `content_.duration` 后置 `audio_eos_`，硬件回调继续按拉流帧数把硬件缓冲中剩余的 `device_latency` 样本推完到扬声器出口，避免片尾提前截断。
 
-游标或 epoch 已变化时，完成结果必须作废，不能重新进入有界缓存。仅给 Reader 加锁只能消除数据竞争，不能解决游标覆盖和旧代次数据穿透。
+## 8. 伴随音频、变速、静音与分段倒放
 
-## 6. Epoch：Transport 权威与跨图 barrier
+- **视频轨默认伴随音频**：草稿中的视频轨只要 `volume > 0`（未静音），会自动作为音频源参与 `AudioFlow`，天然跟随视频片段的 `speed` 与 `reversed`；独立音频轨与视频伴随音频共享 `AudioMixStage` 混音，支持 `volume`、`fade_in`、`fade_out`。
+- **工作采样率**：音频引擎默认统一重采样到 `48000 Hz, 2ch`（通过 `AudioFlowConfig::output_format` 可配置；素材本身同格式时走零重采样快路径）。
+- **静音保时钟**：`set_mute(true)` 不断开音频设备，由 `AudioMixStage` 输出等长全 `0.0f` 静音块，声卡晶振继续驱动 `AudioMediaClock`，取消静音时音画零跳变。
+- **有界滑窗倒放（Chunked Reverse Window）**：音频倒放采用 **2 秒正向解码滑窗**（`kReverseWindowDuration = 2s`，48kHz stereo float32 约 768 KB，恒定内存 `< 2 MB`）+ **100ms AAC MDCT 预热**（`kDecoderPrerollMargin = 100ms`），支持任意时长素材流畅倒放且消除切窗/seek 爆音，不再依赖停播期全量预解大缓存。
+- **变速现状**：当前变速采用线性插值重采样（变速会变调），WSOLA 等变速不变调（`TimeStretch`）作为后续增强项记录在 [known_issues.md](known_issues.md) `ISSUE-10`。
 
-Transport 是播放会话 epoch 的唯一权威。Reader 内部代次只用于诊断，不能反向驱动播放器。TokenAdmission 槽位归零也不等于旧协程已经执行完毕，因此 SourceGate 需要独立 barrier。
+## 9. 平台边界与当前落地状态
 
-seek 或 speed 突变时，FlowEpochBarrier 按以下顺序执行：
+- **Windows**：已落地可替换的 WASAPI 音频后端（[wasapi_audio_output.hpp](../src/mediaflow/platform/windows/wasapi_audio_output.hpp)）与 Win32 预览窗口/输出面（[win32_surface.hpp](../src/mediaflow/platform/windows/win32_surface.hpp)）；公共 `core/editor/pipeline` 零 Windows SDK 依赖。
+- **macOS / iOS / Android**：已建立 [`platform/ios/`](../src/mediaflow/platform/ios/) 与 [`platform/android/`](../src/mediaflow/platform/android/) 目录占位，后续在相同 `IAudioOutput` / `IVideoDecoder` / `IRenderer` 契约下接入原生后端。
+- **离线导出**：`AudioFlow` 已支持构造注入 `IAudioCommitter` 切换 `OfflineAudioSinkStage`，AAC-LC 编码器位于 [audio_encoder.hpp](../src/mediaflow/ffmpeg/audio_encoder.hpp)。
 
-1. **停发新请求并发布新 epoch**：旧视频请求通过 CancelView 失效，音频原子代次立即可见。
-2. **收束旧生产者**：等待旧视频在途协程结束，停顿音频预渲染；实时回调不参与等待，只按代次填静音。
-3. **逐 Source 执行一次物理 seek/flush**：由 SourceGate 作废旧 read/prefetch，不允许每个消费者重复定位 Reader。
-4. **重置两图本地状态**：demux、decoder、converter、effect、time-stretch 和 ring 按参与者的图归属复位。
-5. **发布新锚点并恢复生产**：重新预填后再恢复请求发放和设备输出。
+## 10. 相关文档
 
-以下事件不得伪造 seek epoch：
-
-- pause/resume：只重锚播放头并清理超前缓冲；
-- mute/solo、音量和纯渲染参数更新：只影响后续请求；
-- stop/shutdown：走生命周期停止，不创建新的播放代次。
-
-只使用 epoch 也不够：它不能让 AVFormatContext 的并发访问变安全。SourceGate 与 epoch barrier 必须同时存在。
-
-## 7. 音频实时约束
-
-AudioFlow 的协程只能运行在预渲染线程或离线程。设备回调只读 SPSC 无锁 ring，负责部分拷贝、欠载填静音和原子统计。
-
-设备回调内禁止：
-
-- 执行 DAG 或 AudioFlow；
-- 调用 FFmpeg 或访问容器；
-- 堆分配；
-- 互斥锁、条件变量或其他等待；
-- 日志及其他可能阻塞的操作。
-
-即使把节点接口改成同步 render，也不能让回调直接执行音频图，因为 IO 和解码抖动仍会迫使回调等待。
-
-离线 Sink 没有设备时钟和欠载概念。输入未就绪时应等待协程或返回显式错误，不能填静音冒充完成。
-
-## 8. 变速、静音与倒放
-
-- 默认 TimeStretch 变速不变调；变调重采样只能作为显式图参数。
-- speed 突变通过新 epoch 清空插值历史；片间或源区间不连续也重置 TimeStretch。
-- mute/solo 是等长显式静音，不改变拓扑、效果延迟或 epoch。所有轨静音时仍输出时长正确的样本流。
-- 播放与离线输出复用相同时间映射、阶段和参数轨迹；效果延迟通过预卷与尾部裁剪处理，保证输出长度不变。
-
-倒放采用“容器正向读取/解码 + 有界 PCM 缓存反向消费”，禁止播放期反向 seek 或全局负播放头。
-
-首个端到端切片在停播装配期：
-
-1. 协商输出格式并检查 Source、区间和缓存预算，默认总预算 256 MiB；
-2. 经 SourceGate 正向 seek/read/decode/drain，按 PCM 时间戳精确裁剪并保存 planar float32；
-3. 新缓存完整成功后原子替换旧缓存，失败时清理部分缓存并显式报错；
-4. 播放期只读缓存，通过 warp 和块内反序实现 reverse。
-
-该缓存路径播放期容器读取必须为零。超出预算必须失败，不得另开 Reader 或无限增长缓存。通用正向 AudioFlow 仍可通过 SourceGate 流式读取。
-
-## 9. 生命周期与平台边界
-
-- play/resume：从 Transport 锚点清理超前样本，预填后启动设备；resume 不伪造 seek epoch。
-- tick：按水位推进 10–20ms 音频块，在片段边界切分，部分写 ring 时保留余量。
-- seek/speed：经过统一 epoch barrier，两图复位后重新预填。
-- stop/shutdown：先停止生产和设备、join 平台线程，再释放 AudioFlow、SourceRuntime 和 VideoFlow。
-
-Windows 使用可替换的 WASAPI `IAudioOutput` 后端，公共 core/editor/pipeline 不得包含 Windows SDK 类型。iOS/Android 后续在相同抽象下注入各自后端。未注入音频设备时保留纯视频行为；声明需要音频输出但装配失败时必须显式报错。
-
-AAC-LC 编码后端由已归档的 `audio-export` capability 提供。离线 AudioFlow 之后的导出图装配不属于本双图骨架。
-
-## 10. 实施顺序与验收切片
-
-1. 先完成 `video-flow`：类型化 Basic 骨架、VideoFlow/PlayerGraph、SourceRegistry/SourceGate 和 epoch barrier，并保持纯视频行为不变。
-2. 再完成 `audio-flow`：AudioRequest/AudioResult、音频阶段、实时/离线 Sink、PCM 缓存、player 生命周期与平台后端。
-3. 不在同一步重写视频算法，不保留旧/新图或单/双 Reader 的长期兼容分支。
-
-首个真实验收切片固定为：
-
-- 单个 H.264/AAC MP4；
-- 单视频轨 + 单音频轨；
-- 前半正放、后半倒放；
-- Windows 默认音频设备；
-- 自动统计缓存、解码、非零样本、reverse、播放期容器读取、underrun、设备回调和错误，并自动退出。
-
-## 11. 对应规划
-
-- [video-flow 设计](../openspec/changes/video-flow/design.md)：公共类型化骨架、PlayerGraph、SourceGate 与 epoch barrier。
-- [audio-flow 设计](../openspec/changes/audio-flow/design.md)：AudioFlow、音频阶段、实时 ring、PCM 倒放缓存和平台输出。
-- [Flow 现有实现说明](flow.md)：当前视频 Flow、FlowBuilder 与 FlowCompiler 的职责和接口。
-- [Stage 现有实现说明](stage.md)：当前视频 Stage、结果类型和多轨汇合语义。
+- [Flow 与图编译](flow.md)：`BasicFlow` / `BasicFlowBuilder` / `BasicFlowCompiler` 与运行期 DAG。
+- [Stage 接口与执行语义](stage.md)：`BasicStage`、结果状态与多轨汇合 `join_tracks`。
+- [已知问题与演进记录](known_issues.md)：P0/P1/P2 问题清单与落地状态。

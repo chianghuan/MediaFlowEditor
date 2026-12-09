@@ -81,7 +81,8 @@
   2. **移除有害的倒放跳包逻辑**：删除 `video_decode_stage.cpp` 中 `packet.pts > source_ts` 的 `continue` 跳包分支，保证分层 B 帧参考链完整且探测计数正常推进。
   3. **以实际解码产出的最小帧 PTS 定义 `segment_start_pts_`**：改在 `decoder_->retrieve()` 成功产出帧时以 `min(decoded_pts)` 维护 `segment_start_pts_`，天然同时兼容 Closed-GOP、Open-GOP（RADL/RASL）与 Edit List。
   4. **补齐解码器 EOF 排空（`IVideoDecoder::signal_end_of_stream()`）**：`FFmpegSoftVideoDecoder` 在待发包清空后发送 `avcodec_send_packet(nullptr)` 并由 `flush()` 复位排空态；`VideoDecodeStage` 在收到 `container_eof` 时排空所有尾帧进 `reorder_` 再 `mark_end()`。
-- **决议与状态**：`✅ 已解决`（2026-12-10 已落地并通过全量构建与单测：新增 `LongGopReverseRespectsFrameBudgetAndSubGopRollbacks`、`LongGopReverseRespectsByteBudget`、`ReverseHierarchicalBFramesDoNotSkipReferencePackets`、`OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped`、`DrainsBufferedTailFramesOnContainerEof` 及 `SoftVideoDecoder.SignalEndOfStreamDrainsAllFramesAndFlushResets` 6 项回归测试，全量 488 项单测与真素材套件 100% 通过）
+  5. **正放长 GOP Seek 实时早丢废帧（`FrameReorderBuffer::prune_forward()`）**：正放追帧期间仅保留 `pts <= source_ts` 中最大的 1 帧及 `> source_ts` 的帧，使正放跨长 GOP 寻帧时的解码帧池峰值恒定在 `1~2` 帧。
+- **决议与状态**：`✅ 已解决`（2026-12-10 已落地并通过全量构建与单测：新增 7 项回归测试覆盖帧/字节预算子窗口回退、分层 B 帧参考链、Open-GOP RADL、解码器 EOF 排空与正放早丢，全量 493 项单测与真素材套件 100% 通过）
 
 ---
 
@@ -107,8 +108,8 @@
 
 - **涉及文件**：[video_flow.cpp](../src/mediaflow/editor/video_flow.cpp)、[color_convert_stage.cpp](../src/mediaflow/pipeline/color_convert_stage.cpp)、[upload_stage.cpp](../src/mediaflow/pipeline/upload_stage.cpp)、[transform_stage.cpp](../src/mediaflow/pipeline/transform_stage.cpp)、[video_effect_stage.cpp](../src/mediaflow/pipeline/video_effect_stage.cpp)
 - **问题描述**：
-  - 当前装配链为 `SoftDecode (YUV) → CPU ColorConvert (YUV→RGBA8) → Upload → CPU Compositor`（先转 RGBA8 再上传，带宽膨胀 2.67×，且与 `docs/flow.md` 规划的 `Upload → ColorConvert` 相反）。
-  - `TransformStage` / `VideoEffectStage` 等也假设 `FrameRef::payload()` 是可读 CPU 字节缓冲。这与 iOS（VideoToolbox `CVPixelBuffer` → Metal）和 Android（MediaCodec `SurfaceTexture` → GLES/Vulkan）的零拷贝 GPU Shader 渲染模型存在根本冲突。
+  - 当前装配链为 `SoftDecode (YUV) → CPU ColorConvert (YUV→RGBA8) → Upload → CPU Compositor`（先转 RGBA8 再上传，带宽膨胀 2.67×，暂运行在 CPU 侧）。
+  - `TransformStage` / `VideoEffectStage` 等也假设 `FrameRef::payload()` 是可读 CPU 字节缓冲。后续计划引入 **Filament** 承担跨平台 GPU/GL 渲染处理（macOS/iOS/Android/Windows），并同步向零拷贝 GPU Shader 管线演进；转场与特效能力尚未进入当前阶段。
 - **方案讨论**：_待讨论_
 - **决议与状态**：`待讨论`
 

@@ -936,6 +936,7 @@ explicit TimerExecutor(Executor& base, std::string thread_name = "timerThread");
 Awaiter sleep_for(std::chrono::nanoseconds delay);
 Awaiter sleep_until(std::chrono::steady_clock::time_point deadline);
 Handle post_after(std::chrono::nanoseconds delay, std::coroutine_handle<> handle);
+Handle schedule_after(std::chrono::nanoseconds delay, std::function<void()> callback);
 ```
 
 常用方式是让定时器的底层执行器就是 Stage 的 strand：
@@ -963,7 +964,7 @@ Task<bool> delayed_work() {
 - `Handle` 析构会取消定时项，但不会销毁原始协程帧。
 - 定时器析构不会像线程池一样排空所有未来定时项；销毁前必须确保没有仍依赖它的挂起协程。
 
-`post_after()` 是原始句柄接口。取消一个尚未触发的原始句柄后，调用方仍需按自己的所有权协议销毁该帧；普通代码应优先使用 `co_await sleep_for/sleep_until`。
+`post_after()` 是原始协程句柄接口，取消一个尚未触发的原始句柄后，调用方仍需按自己的所有权协议销毁该帧；当需要无协程帧泄漏风险的延迟回调调度时（如 `PreviewSinkStage` 的短切片时钟节律驱动），可使用 `schedule_after(delay, callback)`；普通协程等待优先使用 `co_await sleep_for/sleep_until`。
 
 `TimerExecutor` 也不是现成的“给任意 Task 加超时”的组合器。仅把解码任务和定时任务放进 `when_all` 仍会等待两者全部完成；真正的操作超时需要额外的竞争、取消和结果回收协议。
 
@@ -1073,25 +1074,36 @@ CoroutineFramePool pool;
 
 ### 11.1 单输入 Stage：不要重复手写入口调度
 
-当前 [stage.cpp](../src/mediaflow/core/runtime/stage.cpp) 已经完成两件事：
+当前 [stage.hpp](../src/mediaflow/core/runtime/stage.hpp) 中的 `BasicStage<TokenT, Result>` 已经把执行器切换、硬取消短路检查与 `Metrics` 分阶段耗时打点收敛在唯一非虚入口：
 
 ```cpp
-Task<StageResult> Stage::execute(const Token& token) {
+Task<Result> BasicStage::execute(const TokenT& token) {
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
   co_await schedule_on(executor_);
-  StageResult result = co_await await_on(executor_, on_execute(token));
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
+  PhaseTimer wall(metrics_);
+  Result result = co_await await_on(executor_, on_execute(token));
+  wall.record(WaitPhase::wall, name_, token.context);
+  if (token.context.cancelled()) {
+    co_return Result::cancelled();
+  }
   co_return result;
 }
 ```
 
-因此派生 Stage 的 `on_execute()` 从所属执行器开始；单上游拉取使用 `execute_input()`，它会在上游完成后回到本 Stage：
+因此派生 Stage（如 `VideoStage` / `AudioStage`）的 `on_execute()` 从所属执行器开始；单上游拉取使用 `execute_input()`，它会在上游完成后回到本 Stage 并自动记录 `upstream` 耗时与检查取消：
 
 ```cpp
-class PassthroughStage final : public Stage {
+class PassthroughStage final : public VideoStage {
  public:
-  using Stage::Stage;
+  using VideoStage::VideoStage;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     co_return co_await execute_input(0, token);
   }
 };

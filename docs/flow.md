@@ -2,11 +2,14 @@
 
 本文说明运行时持久图的三层对象：`Flow`、`FlowBuilder`、`FlowCompiler`，以及它们的职责边界、增量重建规则和设计意图。协程与执行器语义请先阅读 [coroutine_executor.md](coroutine_executor.md)；阶段接口见 [stage.md](stage.md)；时间线查询与时间映射见 [timeline.md](timeline.md)；拖动式 seek 的取消与解码策略见 [scrub.md](scrub.md)；音视频双图目标架构见 [audio_video_flow.md](audio_video_flow.md)。
 
-源码：
+源码（均为核心层头文件模板，并由类型化别名实例化）：
 
-- [flow.hpp](../src/mediaflow/core/runtime/flow.hpp) / [flow.cpp](../src/mediaflow/core/runtime/flow.cpp)
-- [flow_builder.hpp](../src/mediaflow/core/runtime/flow_builder.hpp) / [flow_builder.cpp](../src/mediaflow/core/runtime/flow_builder.cpp)
-- [flow_compiler.hpp](../src/mediaflow/core/runtime/flow_compiler.hpp) / [flow_compiler.cpp](../src/mediaflow/core/runtime/flow_compiler.cpp)
+- [flow.hpp](../src/mediaflow/core/runtime/flow.hpp) / [video_flow.hpp](../src/mediaflow/core/runtime/video_flow.hpp) / [audio_flow.hpp](../src/mediaflow/core/runtime/audio_flow.hpp)
+- [flow_builder.hpp](../src/mediaflow/core/runtime/flow_builder.hpp)
+- [flow_compiler.hpp](../src/mediaflow/core/runtime/flow_compiler.hpp)
+- [stage.hpp](../src/mediaflow/core/runtime/stage.hpp) / [video_stage.hpp](../src/mediaflow/core/runtime/video_stage.hpp) / [audio_stage.hpp](../src/mediaflow/core/runtime/audio_stage.hpp)
+
+> 注：原非模板 `Flow` / `FlowBuilder` / `FlowCompiler` / `Stage` 已重构为模板骨架 `BasicFlow<TokenT, Result>`、`BasicFlowBuilder`、`BasicFlowCompiler`、`BasicStage`，并对外提供视频别名 `VideoFlow` / `VideoFlowBuilder` / `VideoFlowCompiler` / `VideoStage` 与音频别名 `AudioFlowGraph` / `AudioFlowBuilder` / `AudioFlowCompiler` / `AudioStage`。下文中为简洁起见统称 `Flow` / `FlowBuilder` / `FlowCompiler` / `Stage`。
 
 ## 1. 定位与职责边界
 
@@ -50,84 +53,76 @@ Timeline.track 2  ->  [链内阶段 ...] -> 链末端 2  --+
 - 合成阶段是唯一输出汇点；空时间线也保留它，因此输出地址稳定。
 - 链内节点由工厂注入，本层不依赖具体解码、色彩或合成实现。
 
-### 2.1 运行期 DAG（含规划中的阶段）
+### 2.1 运行期 DAG（实现状态一览）
 
-下图把当前已实现的运行时基础设施与后续 change 落地的具体阶段放在同一张逻辑图上。绿色实线为已实现，黄色虚线为规划中；播放与导出实际是两张独立编译的 `Flow` 实例，图中共用节点只表示复用同一套 Stage 实现，不代表共享实例。
+下图展示了当前已实现的运行时与媒体阶段以及仍待集成/规划的节点。绿色实线为已实现且已接入主链路，蓝色实线为已独立实现但尚未装配进 `VideoFlow`，黄色虚线为规划中；播放与导出是两张独立编译的 `Flow` 实例，共用节点只表示复用同一套 Stage 实现。
 
 ```mermaid
 graph LR
-  TP[TokenPump<br/>已实现]
+  TP[TokenPump + TokenAdmission<br/>空槽背压驱动]
 
-  subgraph VideoTrack["每条视频轨道：一条持久链（FlowCompiler 生成）"]
+  subgraph VideoTrack["每条视频轨道：一条持久链（每轨独占 Reader）"]
     direction LR
-    DM[DemuxStage<br/>规划] --> VD[VideoDecodeStage<br/>规划]
-    VD --> UP[UploadStage<br/>规划]
-    UP --> CC[ColorConvertStage<br/>规划]
-    CC --> TF[TransformStage<br/>规划]
-    TF -. 可选效果 .-> FX[VideoEffectStage<br/>规划]
-    FX -.-> TR[TransitionStage<br/>规划，位置待定]
-    TF -.-> TR
-    TR --> TO[TrackOutStage<br/>规划]
+    DM[DemuxStage + PacketPrefetcher<br/>已实现] --> VD[VideoDecodeStage + FrameReorder<br/>已实现]
+    VD --> CC[ColorConvertStage<br/>已实现 · 当前在 CPU]
+    CC --> UP[UploadStage<br/>已实现]
+    UP -. 独立已实现/待接入 .-> TF[TransformStage]
+    TF -. 独立已实现/待接入 .-> FX[VideoEffectStage]
+    FX -. 独立已实现/待接入 .-> TR[TransitionStage]
   end
 
   subgraph VideoGraph["视频合成与汇点"]
-    CP[CompositorStage<br/>规划，继承 EffectStage]
-    PS[PreviewSinkStage<br/>规划]
-    VE[VideoEncodeStage<br/>规划]
-    MX[MuxerStage<br/>规划，导出装配层持有]
+    CP[CompositorStage<br/>已实现，继承 EffectStage]
+    PS[PreviewSinkStage<br/>已实现 · 主时钟保序呈现]
+    VE[VideoEncodeStage<br/>已实现]
+    MX[MuxerStage<br/>已实现]
   end
 
-  TO --> CP
+  UP --> CP
   CP -. 播放 Flow .-> PS
   CP -. 导出 Flow .-> VE
   VE --> MX
-  TP -. token/槽位 .-> PS
-  TP -. token/槽位 .-> VE
+  TP -. token / 槽位 .-> PS
+  TP -. token / 槽位 .-> VE
 
-  subgraph AudioGraph["音频：独立 AudioFlow（复用类型化 DAG 骨架）"]
+  subgraph AudioGraph["音频：独立 AudioFlow（每轨独占 Reader）"]
     direction LR
-    AS[AudioSourceStage<br/>规划] --> ADC[AudioDecodeStage<br/>规划]
-    ADC --> AC[AudioConvertStage<br/>规划]
-    AC --> TS[TimeStretchStage<br/>规划]
-    TS --> AE[AudioEffectStage<br/>规划]
-    AE --> AM[AudioMixStage<br/>规划]
-    AM -. 实时预渲染 .-> AO[RealtimeAudioSink<br/>规划]
-    AM -. 离线样本 .-> AES[OfflineAudioSink<br/>规划]
-    AO --> RB[SPSC 无锁 ring<br/>规划]
-    RB --> OUT[IAudioOutput<br/>设备回调只读]
+    AT[AudioTrackStage<br/>Reader + Decode + Convert<br/>已实现] -. 规划 .-> TS[TimeStretchStage<br/>变速不变调]
+    AT --> AM[AudioMixStage<br/>已实现]
+    AM -. 实时预渲染 .-> AO[RealtimeAudioSinkStage<br/>已实现]
+    AM -. 离线样本 .-> AES[OfflineAudioSinkStage<br/>已实现]
+    AO --> RB[SpscAudioRingBuffer<br/>已实现]
+    RB --> OUT[IAudioOutput<br/>Windows WASAPI 已实现]
   end
 
   classDef done fill:#e8f5e9,stroke:#2e7d32,color:#1b5e20;
+  classDef standalone fill:#e3f2fd,stroke:#1565c0,color:#0d47a1;
   classDef planned fill:#fff8e1,stroke:#b26a00,stroke-dasharray:5 3,color:#5d4037;
-  class TP done;
-  class DM,VD,UP,CC,TF,FX,TR,TO,CP,PS,VE,MX,AS,ADC,AC,TS,AE,AM,AO,AES,RB planned;
+  class TP,DM,VD,CC,UP,CP,PS,VE,MX,AT,AM,AO,AES,RB,OUT done;
+  class TF,FX,TR standalone;
+  class TS planned;
 ```
 
 阅读这张图时注意：
 
-- 箭头从左到右表示**逻辑数据/阶段关系**；实际执行仍然是汇点向上游拉取（`PreviewSinkStage` 拉 `CompositorStage`，合成器再拉各轨道链）。
-- 每条视频链的 `TrackOutStage` 是 `CompositorStage` 的一个输入。`CompositorStage` 通过 `join_tracks()` 等齐全部轨道，再按 [stage.md](stage.md) 中的 `(layer, track, clip_id)` 全序串行消费；它应继承已实现的 `EffectStage`，但具体实现尚未落地。
-- `TransitionStage` 的计划位置在 `TransformStage` 与 `TrackOutStage` 之间，参数通道和 A/B 子链形态仍由视频合成 change 收口；图中虚线只表示计划关系，不是当前编译器的固定拓扑。
+- 箭头从左到右表示**逻辑数据/阶段关系**；实际执行仍然是汇点向上游拉取（`PreviewSinkStage` 拉 `CompositorStage`，合成器通过 `join_tracks()` 并行拉各轨道链）。
+- 当前视频播放链（[video_flow.cpp](../src/mediaflow/editor/video_flow.cpp)）暂运行在 CPU 侧，顺序为 `VideoDecode → ColorConvert(YUV→RGBA8) → Upload → Compositor → PreviewSink`；未来引入 **Filament** 跨平台 GPU/GL 渲染后将统一调整为 GPU Shader 零拷贝链路，并接入 `TransformStage` / `VideoEffectStage` / `TransitionStage`（见 [known_issues.md](known_issues.md) `ISSUE-05`）。
 - 播放与导出分别编译：播放视频 Flow 的汇点是 `PreviewSinkStage`，导出视频 Flow 的汇点是 `VideoEncodeStage`；两者不会在同一 `Flow` 里同时作为输出。
-- 音频采用独立 `AudioFlow`，与视频复用类型化 DAG、Executor、取消、指标和增量编译骨架，但请求、结果和 Sink 分离。AudioFlow 协程只在预渲染/离线程执行，设备回调只读 SPSC 无锁 ring；音视频通过 SourceRuntimeRegistry/SourceGate 共享每个 SourceId 的唯一 Reader，并由统一 epoch barrier 复位。详见 [音视频双图架构](audio_video_flow.md)。`MuxerStage` 仍由导出装配层持有，视频链不得独占其生命周期。
-- 缩略图是第三张独立图，固定为 `DemuxStage → VideoDecodeStage → ScaleStage → ThumbnailSinkStage`，不接入合成与音频链。
-- 链内节点顺序由 `TrackChainFactory` / `CompositorFactory` 决定；上图表达的是规划组成，不是 `FlowCompiler` 硬编码的节点顺序。
+- 音频采用独立 `AudioFlow`（运行在专属 `audio_pool` 线程池），与视频复用类型化 DAG 骨架；每条视频轨与每条音频轨各自独占独立 `MultiStreamReader`，不再经共享 `SourceGate` 争抢游标。详见 [音视频双图架构](audio_video_flow.md)。
+- 链内节点顺序由 `TrackChainFactory` / `CompositorFactory` / `SinkFactory` 决定，不由 `BasicFlowCompiler` 硬编码。
 
-### 2.2 音视频双图架构（规划）
+### 2.2 音视频双图架构（已落地）
 
-**建议采用：复用图的骨架，分离音视频的 typed 执行契约。**
+公共 `BasicStage<TokenT, Result>`、`BasicFlow<TokenT, Result>`、Builder 与 Compiler 复用 DAG、调度、取消、指标和增量编译；`VideoToken/VideoResult` 与 `AudioRequest/AudioResult` 分别表达帧和样本区间，不使用统一 variant，也不复制两套 DAG。
 
-公共 `Basic`Stage<TokenT, Result>`、`Basic`Flow<TokenT, Result>`、Builder 与 Compiler 复用 DAG、调度、取消、指标和增量编译；`VideoToken/VideoResult` 与 `AudioRequest/AudioResult` 分别表达帧和样本区间，不使用统一 variant，也不复制两套 DAG。
-
-PlayerGraph 是一次 player 会话的组合与资源根，持有 VideoFlow、AudioFlow、SourceRuntimeRegistry 和 FlowEpochBarrier。每个 SourceId 只有一个 Reader，所有访问经 SourceGate 串行化并携带消费者、逻辑游标与 epoch；seek/speed 由统一 barrier 作废旧请求、每源定位一次、复位两图后再恢复。
-
-音频图只在预渲染/离线程执行，设备回调只读 SPSC 无锁 ring。倒放采用正向解码与有界 PCM 缓存反向消费。完整决策、时序和约束见 [音视频双图架构](audio_video_flow.md)。
+`PlayerGraph` 是一次 player 会话的组合与协调根，持有 `VideoFlow`、`AudioFlow` 和 `FlowEpochBarrier`；每条视频轨与音频轨各自持有独立 `MultiStreamReader`；播放期由统一自适应主时钟 `PlaybackClock`（`WallMediaClock` + `AudioMediaClock`）驱动音画同步。音频倒放采用 2 秒有界正向滑窗（恒定内存 `< 2 MB`）。完整架构见 [音视频双图架构](audio_video_flow.md)。
 
 ## 3. `Flow` 接口
 
 | 接口 | 含义 |
 | --- | --- |
-| `Task<StageResult> execute(const Token&)` | 从 `output()` 开始拉取整个图；没有输出时返回 `failed(invalid_flow)` |
+| `Task<Result> execute(const TokenT&)` | 从 `output()` 开始拉取整个图；没有输出时返回 `failed(invalid_flow)` |
+| `void set_metrics(const Metrics*)` | 向图内全部阶段透传可观测性采集器，自动记录 `wall` / `upstream` 耗时 |
 | `FlowError validate() const` | 检查输出存在且被本 Flow 拥有；不检查可达性与环 |
 | `void remove_stage(Stage&)` | 断开该阶段作为上游的全部连接、清空其所有权；若它是输出则清空输出 |
 | `FlowError set_inputs(Stage&, const std::vector<Stage*>&)` | 直接重设下游的上游集合，顺序即拉取顺序；用于增量重连 |
@@ -206,8 +201,9 @@ if (!built.ok()) {
 
 | 工厂 | 签名 | 契约 |
 | --- | --- | --- |
-| `TrackChainFactory` | `Stage*(FlowBuilder&, TrackId)` | 必须把新建阶段加入 builder，并返回链末端阶段；返回 `nullptr` 表示失败 |
-| `CompositorFactory` | `Stage*(FlowBuilder&, const std::vector<TrackId>&)` | 接收按升序排列的轨道列表，其顺序即连接顺序；返回 `nullptr` 表示失败 |
+| `TrackChainFactory` | `Stage*(Builder&, TrackId)` | 必须把新建阶段加入 builder，并返回链末端阶段；返回 `nullptr` 表示失败 |
+| `CompositorFactory` | `Stage*(Builder&, const std::vector<TrackId>&)` | 接收按升序排列的轨道列表，其顺序即连接顺序；返回 `nullptr` 表示失败 |
+| `SinkFactory`（可选） | `Stage*(Builder&, Stage& compositor)` | 在合成阶段下游挂载唯一输出汇点（如 `PreviewSinkStage` / `RealtimeAudioSinkStage`）；仅创建一次，未提供时合成阶段即为整图输出 |
 
 工厂负责节点组成（Demux、Decode、Color、TrackOut 等），`FlowCompiler` 只负责拓扑。工厂创建的全部阶段必须通过传入的 builder 加入图，编译器据此记录「本链拥有哪些阶段」，以便轨道删除时整体回收。
 
@@ -244,6 +240,7 @@ flowchart TD
 | `created_tracks` | 新建链的轨道数 |
 | `removed_tracks` | 移除链的轨道数 |
 | `compositor` | 合成阶段；首次构建失败时为 `nullptr` |
+| `sink` | 汇点阶段；未提供 `SinkFactory` 或首次构建失败时为 `nullptr` |
 
 `ok()` 等价于 `error == FlowError::none`。
 
@@ -330,4 +327,4 @@ sequenceDiagram
 
 - 构建、执行、多输入顺序、非法拓扑：[flow_test.cpp](../tests/unit/flow_test.cpp)
 - 每轨一条链、空时间线、工厂失败、增量复用与增删轨道：[flow_compiler_test.cpp](../tests/unit/flow_compiler_test.cpp)
-- 阶段入口调度与上游返回值：[stage.cpp](../src/mediaflow/core/runtime/stage.cpp)
+- 阶段入口调度、取消检查与指标采集：[stage.hpp](../src/mediaflow/core/runtime/stage.hpp)

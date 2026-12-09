@@ -51,6 +51,9 @@ graph LR
 | `source_out` | 时间线终点对应的源时刻（不含） | 方向必须与 `reversed` 一致 |
 | `speed` | 播放速率 | 必须 `> 0` |
 | `reversed` | 是否倒放 | 为真时要求 `source_out < source_in` |
+| `volume` | 音频增益 | 默认 `1.0F`（视频轨默认产出伴随音频）；设为 `0` 表示静音且不构建伴随音轨 |
+| `fade_in` / `fade_out` | 音频淡入/淡出时长 | 时间线时长（纳秒），`0` 表示无淡入淡出 |
+| `offline` | 素材离线标记 | 加载期打开失败时置 `true`：保留时间线总时长但不产生素材请求、不装配轨道链 |
 
 片段**不存储** `end` 或时长，而是由源区间和速率推导。这避免「trim、speed、end」三者不一致；编辑 trim 或调速后，终点自动随之变化。
 
@@ -291,7 +294,7 @@ sequenceDiagram
 
 职责边界：
 
-- `TokenPump` 只负责发放 `token.timeline_ts`，当前由 `FixedIntervalClock` 按 `t(n) = floor(n * den * 1e9 / num)` 计算（帧独立取整，不用截断间隔累加）。它不查询时间线。
+- `TokenPump` 负责按 `TokenAdmission` 空槽背压发放 `VideoToken`（帧时间戳由 `FixedIntervalClock` 按 `t(n) = floor(n * den * 1e9 / num)` 独立取整计算，可选经 `clip_resolver` 预解析 `ClipRequest`）；消费端呈现节律由 `PreviewSinkStage` 对齐 `IMediaClock`（`PlaybackClock`）控制。
 - `Timeline` 不产生 token，也不关心播放、导出、epoch 或槽位；所有函数都是同步纯计算（`add_clip` 除外）。
 - `FlowCompiler` 只读取 `Timeline::clips()` 的 `track` 集合来编译拓扑，不使用时间映射。
 - 音频侧同样使用 `warp` 换算源样本区间 `[warp(t0), warp(t1))`，不得另建一套变速/倒放映射。
