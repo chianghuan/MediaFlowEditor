@@ -49,7 +49,8 @@ VideoDecodeStage::VideoDecodeStage(std::string_view name, core::Executor& execut
     : core::VideoStage(name, executor),
       decoder_(std::move(decoder)),
       demux_(demux),
-      config_(config) {}
+      config_(config),
+      reorder_(config.reorder_budget) {}
 
 core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& token) {
   if (token.cancelled()) {
@@ -184,11 +185,17 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       co_return VideoResult::success(std::move(frame->frame));
     }
 
-    // 倒放 GOP 回退：目标已经早于当前段起点（seek 落到的关键帧），本段没有
-    // 更早的帧可用。flush 后从目标重新定位，reader 的 BACKWARD 语义落到前一
-    // 关键帧，只解码 [关键帧, target] 这一 GOP，避免整段重解。
-    if (reversed && segment_start_pts_.has_value() &&
-        source_ts + kSelectionTolerance < *segment_start_pts_) {
+    // 倒放回退：
+    // 1. 目标早于当前段实际最早产出帧（越出本 GOP）：回退到前一关键帧；
+    // 2. 长 GOP 下缓冲因内存/帧数预算淘汰了头部早帧，且本段已推进到/越过目标（或已耗尽）：
+    //    触发子窗口回退，重新从当前关键帧解码到目标，只留靠近目标的有界窗口，彻底杜绝 OOM。
+    const bool below_segment_start =
+        segment_start_pts_.has_value() && source_ts + kSelectionTolerance < *segment_start_pts_;
+    const bool evicted_before_target =
+        reorder_.evicted_max_pts().has_value() &&
+        (demux_exhausted_ || (last_decoded_pts_.has_value() &&
+                              *last_decoded_pts_ + kSelectionTolerance >= source_ts));
+    if (reversed && (below_segment_start || evicted_before_target)) {
       // 同一次定位后仍拿不到更早的帧，说明素材前部没有可用帧，按 EOS 收尾。
       if (!gop_seek_armed_) {
         co_return VideoResult::end_of_stream();
@@ -214,10 +221,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       continue;
     }
 
-    // 定位/换段后，本段最早呈现时刻仍晚于目标：该 target 不可能有帧。
+    // 定位/换段后，本段最早产出帧仍晚于目标：该 target 不可能有帧。
     // 正放继续读只会把素材整体推进到目标之后（开头缺口）；倒放则已到素材低位。
-    if (segment_start_pts_.has_value() &&
-        source_ts + kSelectionTolerance < *segment_start_pts_) {
+    if (below_segment_start) {
       co_return reversed ? VideoResult::end_of_stream() : VideoResult::missing();
     }
 
@@ -241,6 +247,36 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         co_return VideoResult::cancelled();
       }
       if (packet.error() == ErrorCode::container_eof) {
+        // 容器到达末尾：通知解码器进入排空模式（如 avcodec_send_packet(nullptr)），
+        // 把内部 DPB 缓冲的尾帧全部刷出送进 reorder_，再标记流结束。
+        if (const core::Status signalled = decoder_->signal_end_of_stream(); !signalled.ok()) {
+          co_return VideoResult::failed(StageError::execution_failed);
+        }
+        for (;;) {
+          core::Expected<hal::DecodedFrame> decoded = co_await decoder_->retrieve(token);
+          if (!decoded) {
+            const ErrorCode error = decoded.error();
+            if (error == ErrorCode::not_ready || error == ErrorCode::invalid_argument ||
+                error == ErrorCode::container_eof) {
+              break;
+            }
+            if (error == ErrorCode::cancelled) {
+              co_return VideoResult::cancelled();
+            }
+            co_return VideoResult::failed(StageError::execution_failed);
+          }
+          const std::chrono::nanoseconds decoded_pts = decoded.value().pts;
+          if (!segment_start_pts_.has_value() || decoded_pts < *segment_start_pts_) {
+            segment_start_pts_ = decoded_pts;
+          }
+          if (!last_decoded_pts_.has_value() || decoded_pts > *last_decoded_pts_) {
+            last_decoded_pts_ = decoded_pts;
+          }
+          reorder_.push(std::move(decoded.value()));
+          if (token.cancelled()) {
+            co_return VideoResult::cancelled();
+          }
+        }
         demux_exhausted_ = true;
         reorder_.mark_end();
         continue;
@@ -263,20 +299,6 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       last_decoded_pts_.reset();
     }
 
-    if (!segment_start_pts_.has_value()) {
-      // 本段解码顺序的首包时间：B 帧让 pts 可前可后，但都不会早于关键帧的呈现时刻。
-      segment_start_pts_ = packet.value().packet.pts;
-    }
-
-    // 倒放优化：已解出的最高 pts 越过 target 且当前包的 pts 也越过 target 时，
-    // 该包解出的帧不会被当前 token 消费，跳过以节省解码器算力。
-    // 仅在 last_decoded_pts_ 已越过 target 后启用，同 GOP 倒放期间不会误跳参考帧。
-    if (reversed && last_decoded_pts_.has_value() &&
-        *last_decoded_pts_ > source_ts + kSelectionTolerance &&
-        packet.value().packet.pts > source_ts + kSelectionTolerance) {
-      continue;
-    }
-
     if (!decoder_->submit_packet(packet.value().packet).ok()) {
       co_return VideoResult::failed(StageError::execution_failed);
     }
@@ -286,7 +308,8 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       core::Expected<hal::DecodedFrame> decoded = co_await decoder_->retrieve(token);
       if (!decoded) {
         const ErrorCode error = decoded.error();
-        if (error == ErrorCode::not_ready || error == ErrorCode::invalid_argument) {
+        if (error == ErrorCode::not_ready || error == ErrorCode::invalid_argument ||
+            error == ErrorCode::container_eof) {
           break;
         }
         if (error == ErrorCode::cancelled) {
@@ -295,6 +318,10 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         co_return VideoResult::failed(StageError::execution_failed);
       }
       const std::chrono::nanoseconds decoded_pts = decoded.value().pts;
+      // 以解码器实际产出帧的最小 pts 作为本段起点：兼容 Closed-GOP、Open-GOP（RADL/RASL）与 Edit List。
+      if (!segment_start_pts_.has_value() || decoded_pts < *segment_start_pts_) {
+        segment_start_pts_ = decoded_pts;
+      }
       if (!last_decoded_pts_.has_value() || decoded_pts > *last_decoded_pts_) {
         last_decoded_pts_ = decoded_pts;
       }

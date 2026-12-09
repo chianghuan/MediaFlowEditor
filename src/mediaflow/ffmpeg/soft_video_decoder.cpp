@@ -308,6 +308,14 @@ class FFmpegSoftVideoDecoder::Impl {
     return {};
   }
 
+  core::Status signal_end_of_stream() {
+    if (!configured_) {
+      return core::ErrorCode::not_ready;
+    }
+    eos_signaled_ = true;
+    return {};
+  }
+
   core::Expected<hal::DecodedFrame> retrieve(const core::VideoToken& token) {
     if (!configured_) {
       return core::ErrorCode::not_ready;
@@ -332,6 +340,19 @@ class FFmpegSoftVideoDecoder::Impl {
         return core::ErrorCode::decode_failed;
       }
       if (queue_.empty()) {
+        if (eos_signaled_ && !eos_sent_) {
+          // 排空解码器内部 DPB / 帧级多线程队列里残留的尾帧，避免片尾丢帧。
+          const int sent = avcodec_send_packet(context_, nullptr);
+          eos_sent_ = true;
+          if (sent == AVERROR_EOF) {
+            return core::ErrorCode::container_eof;
+          }
+          if (sent < 0 && sent != AVERROR(EAGAIN)) {
+            log_error("avcodec_send_packet(drain)", sent);
+            return core::ErrorCode::decode_failed;
+          }
+          continue;
+        }
         // 同步驱动：没有帧可出时不挂起，由调用方继续提交包后再取。
         return core::ErrorCode::not_ready;
       }
@@ -369,6 +390,8 @@ class FFmpegSoftVideoDecoder::Impl {
     }
     avcodec_flush_buffers(context_);
     queue_.clear();
+    eos_signaled_ = false;
+    eos_sent_ = false;
     return {};
   }
 
@@ -413,6 +436,8 @@ class FFmpegSoftVideoDecoder::Impl {
     }
     configured_ = false;
     has_parameter_sets_ = false;
+    eos_signaled_ = false;
+    eos_sent_ = false;
     layout_.reset();
     pool_.reset();
     last_submitted_pts_ = std::chrono::nanoseconds{0};
@@ -471,6 +496,8 @@ class FFmpegSoftVideoDecoder::Impl {
   SoftDecoderOptions options_;
   bool configured_ = false;
   bool has_parameter_sets_ = false;
+  bool eos_signaled_ = false;
+  bool eos_sent_ = false;
   hal::ColorInfo output_color_;
   AVCodecContext* context_ = nullptr;
   AVFrame* frame_ = nullptr;
@@ -502,6 +529,10 @@ core::Status FFmpegSoftVideoDecoder::submit_packet(const EncodedPacket& packet) 
 core::Task<core::Expected<hal::DecodedFrame>> FFmpegSoftVideoDecoder::retrieve(
     const core::VideoToken& token) {
   co_return impl_->retrieve(token);
+}
+
+core::Status FFmpegSoftVideoDecoder::signal_end_of_stream() {
+  return impl_->signal_end_of_stream();
 }
 
 core::Status FFmpegSoftVideoDecoder::flush() { return impl_->flush(); }

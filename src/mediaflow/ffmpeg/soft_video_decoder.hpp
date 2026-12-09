@@ -82,6 +82,7 @@ class FFmpegSoftVideoDecoder final : public hal::IVideoDecoder {
   core::Status configure(const hal::DecoderConfig& config) override;
   core::Status submit_packet(const EncodedPacket& packet) override;
   core::Task<core::Expected<hal::DecodedFrame>> retrieve(const core::VideoToken& token) override;
+  core::Status signal_end_of_stream() override;
   core::Status flush() override;
   std::chrono::nanoseconds latency() const noexcept override;
 

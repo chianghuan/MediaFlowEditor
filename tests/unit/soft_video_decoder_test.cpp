@@ -488,3 +488,100 @@ TEST(SoftVideoDecoder, StreamInfoParameterSetsFeedDecoderConfigure) {
     std::fprintf(stderr, "    note: media has no audio codec-specific config, ASC check skipped\n");
   }
 }
+
+TEST(SoftVideoDecoder, SignalEndOfStreamDrainsAllFramesAndFlushResets) {
+  std::filesystem::path media;
+  for (const auto& candidate :
+       {std::filesystem::path("tests/data/media/clip-a.mp4"),
+        std::filesystem::path("../tests/data/media/clip-a.mp4"),
+        std::filesystem::path("../../tests/data/media/clip-a.mp4")}) {
+    if (std::filesystem::exists(candidate)) {
+      media = candidate;
+      break;
+    }
+  }
+  ASSERT_FALSE(media.empty());
+
+  MultiStreamReader reader;
+  const auto opened = reader.open(media.string());
+  ASSERT_TRUE(opened.has_value());
+  const auto& info = opened.value();
+  ASSERT_TRUE(info.video_stream_index.has_value());
+
+  const StreamInfo* video = nullptr;
+  for (const StreamInfo& stream : info.streams) {
+    if (stream.stream_index == info.video_stream_index.value()) {
+      video = &stream;
+      break;
+    }
+  }
+  ASSERT_TRUE(video != nullptr);
+
+  DecoderConfig config;
+  config.selected_capabilities.codec = video->video.codec_name;
+  config.width = video->video.width;
+  config.height = video->video.height;
+  config.parameter_sets = video->video.parameter_sets;
+
+  FFmpegSoftVideoDecoder decoder;
+  ASSERT_TRUE(decoder.configure(config).ok());
+
+  std::size_t submitted = 0;
+  std::size_t decoded_before_eos = 0;
+  for (;;) {
+    auto pkt = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
+    if (!pkt) {
+      ASSERT_EQ(pkt.error(), ErrorCode::container_eof);
+      break;
+    }
+    ASSERT_TRUE(decoder.submit_packet(pkt.value()).ok());
+    ++submitted;
+    for (;;) {
+      auto frame = mediaflow::core::sync_wait(decoder.retrieve(VideoToken{}));
+      if (!frame) {
+        ASSERT_EQ(frame.error(), ErrorCode::not_ready);
+        break;
+      }
+      ++decoded_before_eos;
+    }
+  }
+  ASSERT_TRUE(submitted > 0);
+
+  // 显式发 EOF 排空：必须把解码器内部 DPB / 帧级多线程队列里残留的尾帧全部吐完，0 丢帧。
+  ASSERT_TRUE(decoder.signal_end_of_stream().ok());
+  std::size_t decoded_total = decoded_before_eos;
+  bool reached_eof = false;
+  for (;;) {
+    auto frame = mediaflow::core::sync_wait(decoder.retrieve(VideoToken{}));
+    if (!frame) {
+      if (frame.error() == ErrorCode::container_eof) {
+        reached_eof = true;
+        break;
+      }
+      ASSERT_EQ(frame.error(), ErrorCode::not_ready);
+      break;
+    }
+    ++decoded_total;
+  }
+  EXPECT_TRUE(reached_eof);
+  EXPECT_EQ(decoded_total, submitted);
+
+  // flush 后必须退出排空态并能重新从头正常解码（支撑倒放跨 GOP 回退）。
+  ASSERT_TRUE(decoder.flush().ok());
+  ASSERT_TRUE(reader.seek(std::chrono::nanoseconds::zero()).ok());
+  bool decoded_after_flush = false;
+  for (std::size_t i = 0; i < 64 && !decoded_after_flush; ++i) {
+    auto pkt = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
+    if (!pkt) {
+      break;
+    }
+    ASSERT_TRUE(decoder.submit_packet(pkt.value()).ok());
+    auto frame = mediaflow::core::sync_wait(decoder.retrieve(VideoToken{}));
+    if (frame) {
+      decoded_after_flush = frame.value().frame.valid();
+    } else {
+      ASSERT_EQ(frame.error(), ErrorCode::not_ready);
+    }
+  }
+  EXPECT_TRUE(decoded_after_flush);
+}

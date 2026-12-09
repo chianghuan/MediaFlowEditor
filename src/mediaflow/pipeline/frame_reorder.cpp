@@ -4,11 +4,32 @@
 
 namespace mediaflow::pipeline {
 
+bool FrameReorderBuffer::over_budget() const noexcept {
+  const bool over_frames = budget_.max_frames > 0 && frames_.size() > budget_.max_frames;
+  const bool over_bytes = budget_.max_bytes > 0 && cached_bytes_ > budget_.max_bytes;
+  return over_frames || over_bytes;
+}
+
+void FrameReorderBuffer::enforce_budget() noexcept {
+  // 至少保留 2 帧（1 帧候选 + 1 帧安全点），确保极端小预算下解码仍能正常出帧前进。
+  constexpr std::size_t kMinRetainedFrames = 2;
+  while (frames_.size() > kMinRetainedFrames && over_budget()) {
+    const hal::DecodedFrame& oldest = frames_.front();
+    const std::size_t bytes = oldest.frame.size();
+    cached_bytes_ = cached_bytes_ >= bytes ? (cached_bytes_ - bytes) : 0;
+    if (!evicted_max_pts_.has_value() || oldest.pts > *evicted_max_pts_) {
+      evicted_max_pts_ = oldest.pts;
+    }
+    frames_.erase(frames_.begin());
+  }
+}
+
 void FrameReorderBuffer::push(hal::DecodedFrame frame) {
   // 已作为「当前帧」保留的重复时间戳同样丢弃，避免同一帧进两次缓冲。
   if (held_.has_value() && held_->pts == frame.pts) {
     return;
   }
+  const std::size_t bytes = frame.frame.size();
   for (auto it = frames_.begin(); it != frames_.end(); ++it) {
     if (it->pts == frame.pts) {
       // 重复时间戳：保留先到的帧，后到的丢弃，避免输出不确定。
@@ -16,10 +37,14 @@ void FrameReorderBuffer::push(hal::DecodedFrame frame) {
     }
     if (frame.pts < it->pts) {
       frames_.insert(it, std::move(frame));
+      cached_bytes_ += bytes;
+      enforce_budget();
       return;
     }
   }
   frames_.push_back(std::move(frame));
+  cached_bytes_ += bytes;
+  enforce_budget();
 }
 
 std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
@@ -74,6 +99,10 @@ std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
         [](std::chrono::nanoseconds value, const hal::DecodedFrame& frame) {
           return value < frame.pts;
         });
+    for (auto it = frames_.begin(); it != erase_end; ++it) {
+      const std::size_t bytes = it->frame.size();
+      cached_bytes_ = cached_bytes_ >= bytes ? (cached_bytes_ - bytes) : 0;
+    }
     frames_.erase(frames_.begin(), erase_end);
   } else {
     // 倒放：清掉 pts >= best.pts 的帧（选中帧之后，未来不会再用到）。
@@ -82,6 +111,10 @@ std::optional<hal::DecodedFrame> FrameReorderBuffer::take_for(
         [](const hal::DecodedFrame& frame, std::chrono::nanoseconds value) {
           return frame.pts < value;
         });
+    for (auto it = erase_begin; it != frames_.end(); ++it) {
+      const std::size_t bytes = it->frame.size();
+      cached_bytes_ = cached_bytes_ >= bytes ? (cached_bytes_ - bytes) : 0;
+    }
     frames_.erase(erase_begin, frames_.end());
   }
   if (hold) {

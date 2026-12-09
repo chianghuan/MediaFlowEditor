@@ -35,6 +35,8 @@ struct VideoDecodeConfig {
   hal::DecoderConfig decoder;
   // 单个 token 最多向解码器提交的包数，防止坏流导致无限推进。
   std::size_t max_packets_per_token = 4096;
+  // 重排与倒放帧缓存预算：限制内存与帧数上界，防止长 GOP 倒放 OOM。
+  FrameReorderBuffer::Budget reorder_budget{};
 };
 
 class VideoDecodeStage final : public core::VideoStage {
@@ -49,6 +51,8 @@ class VideoDecodeStage final : public core::VideoStage {
 
   const VideoDecodeConfig& config() const noexcept { return config_; }
   hal::IVideoDecoder& decoder() noexcept { return *decoder_; }
+  std::size_t reorder_cached_frames() const noexcept { return reorder_.size(); }
+  std::size_t reorder_cached_bytes() const noexcept { return reorder_.cached_bytes(); }
 
  protected:
   core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
@@ -65,7 +69,8 @@ class VideoDecodeStage final : public core::VideoStage {
   bool demux_exhausted_ = false;
   // 当前素材请求：换片段 / 换素材 / 换方向时重置解码会话。
   std::optional<core::ClipRequest> request_;
-  // 当前段（seek 或换段后）解码顺序首包的呈现时刻；用于判定目标时刻早于本段。
+  // 当前段（seek 或换段后）解码器实际产出的最小呈现时刻；用于判定目标时刻早于本段，
+  // 兼容 Closed-GOP、Open-GOP（RADL/RASL）与 Edit List。
   std::optional<std::chrono::nanoseconds> segment_start_pts_;
   // 当前段已经解出的最大呈现时刻；倒放据此判断需要回退到前一 GOP。
   std::optional<std::chrono::nanoseconds> last_decoded_pts_;

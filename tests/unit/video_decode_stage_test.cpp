@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
@@ -582,4 +583,363 @@ TEST(VideoDecodeStage, HoldsLastFrameWhenTargetFallsPastItsPts) {
   const core::VideoResult covered = core::sync_wait(stage.execute(make_token(1, 91)));
   ASSERT_EQ(covered.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(covered), ms(66).count());
+}
+
+namespace {
+
+// 可指定单帧载荷字节数的假解码器：用于验证 FrameReorderBuffer 按字节预算淘汰。
+class SizedFakeDecoder final : public hal::IVideoDecoder {
+ public:
+  explicit SizedFakeDecoder(std::size_t frame_bytes)
+      : pool_(core::byte_buffer_traits(frame_bytes)) {}
+
+  int flush_calls = 0;
+
+  hal::DecoderCapabilities query_capabilities() const noexcept override { return {}; }
+  core::Status configure(const hal::DecoderConfig& /*config*/) override { return {}; }
+
+  core::Status submit_packet(const EncodedPacket& packet) override {
+    pending_.push_back(packet);
+    return {};
+  }
+
+  core::Task<core::Expected<hal::DecodedFrame>> retrieve(
+      const core::VideoToken& /*token*/) override {
+    if (pending_.empty()) {
+      co_return ErrorCode::not_ready;
+    }
+    const EncodedPacket packet = pending_.front();
+    pending_.pop_front();
+
+    core::BufferHandle handle = pool_.acquire();
+    if (!handle.valid()) {
+      co_return ErrorCode::decode_failed;
+    }
+    *handle.as<std::int64_t>() = packet.pts.count();
+    hal::DecodedFrame decoded;
+    decoded.frame = core::FrameRef(std::move(handle));
+    decoded.pts = packet.pts;
+    co_return decoded;
+  }
+
+  core::Status flush() override {
+    ++flush_calls;
+    pending_.clear();
+    return {};
+  }
+
+  std::chrono::nanoseconds latency() const noexcept override { return ms(1); }
+
+ private:
+  std::deque<EncodedPacket> pending_;
+  core::FrameBufferPool pool_;
+};
+
+// 模拟真实 H.264/HEVC 分层 B 帧解码器（按呈现顺序输出）：
+// 收到 P(120ms) 之前拒绝解出依赖它的 B(60ms)；一旦 P(120ms) 被误跳，B(60ms) 解码失败。
+class HierarchicalBFrameDecoder final : public hal::IVideoDecoder {
+ public:
+  hal::DecoderCapabilities query_capabilities() const noexcept override { return {}; }
+  core::Status configure(const hal::DecoderConfig& /*config*/) override { return {}; }
+
+  core::Status submit_packet(const EncodedPacket& packet) override {
+    if (packet.pts == ms(120)) {
+      saw_ref_120_ = true;
+    }
+    if (packet.pts == ms(60) && !saw_ref_120_) {
+      missing_ref_ = true;
+      return ErrorCode::decode_failed;
+    }
+    dpb_.push_back(packet.pts);
+    std::sort(dpb_.begin(), dpb_.end());
+    // 模拟 3 帧重排深度的 DPB：按呈现顺序吐出最早帧。
+    if (dpb_.size() >= 4) {
+      ready_.push_back(dpb_.front());
+      dpb_.erase(dpb_.begin());
+    }
+    return {};
+  }
+
+  core::Task<core::Expected<hal::DecodedFrame>> retrieve(
+      const core::VideoToken& /*token*/) override {
+    if (missing_ref_) {
+      co_return ErrorCode::decode_failed;
+    }
+    if (ready_.empty()) {
+      co_return ErrorCode::not_ready;
+    }
+    const std::chrono::nanoseconds pts = ready_.front();
+    ready_.pop_front();
+    core::BufferHandle handle = pool_.acquire();
+    if (!handle.valid()) {
+      co_return ErrorCode::decode_failed;
+    }
+    *handle.as<std::int64_t>() = pts.count();
+    hal::DecodedFrame decoded;
+    decoded.frame = core::FrameRef(std::move(handle));
+    decoded.pts = pts;
+    co_return decoded;
+  }
+
+  core::Status flush() override {
+    dpb_.clear();
+    ready_.clear();
+    saw_ref_120_ = false;
+    missing_ref_ = false;
+    return {};
+  }
+
+  std::chrono::nanoseconds latency() const noexcept override { return ms(1); }
+
+ private:
+  bool saw_ref_120_ = false;
+  bool missing_ref_ = false;
+  std::vector<std::chrono::nanoseconds> dpb_;
+  std::deque<std::chrono::nanoseconds> ready_;
+  core::FrameBufferPool pool_{core::byte_buffer_traits(sizeof(std::int64_t))};
+};
+
+// 模拟 Open-GOP（CRA + RADL）：解码顺序先收 CRA(100ms)，后收早于 CRA 的 RADL(33ms, 66ms)，
+// 解码器缓存 2 帧后按呈现顺序吐出（33ms, 66ms, 100ms, 133ms）。
+class OpenGopRadlDecoder final : public hal::IVideoDecoder {
+ public:
+  hal::DecoderCapabilities query_capabilities() const noexcept override { return {}; }
+  core::Status configure(const hal::DecoderConfig& /*config*/) override { return {}; }
+
+  core::Status submit_packet(const EncodedPacket& packet) override {
+    dpb_.push_back(packet.pts);
+    std::sort(dpb_.begin(), dpb_.end());
+    if (dpb_.size() >= 3) {
+      ready_.push_back(dpb_.front());
+      dpb_.erase(dpb_.begin());
+    }
+    return {};
+  }
+
+  core::Task<core::Expected<hal::DecodedFrame>> retrieve(
+      const core::VideoToken& /*token*/) override {
+    if (ready_.empty()) {
+      co_return ErrorCode::not_ready;
+    }
+    const std::chrono::nanoseconds pts = ready_.front();
+    ready_.pop_front();
+    core::BufferHandle handle = pool_.acquire();
+    if (!handle.valid()) {
+      co_return ErrorCode::decode_failed;
+    }
+    *handle.as<std::int64_t>() = pts.count();
+    hal::DecodedFrame decoded;
+    decoded.frame = core::FrameRef(std::move(handle));
+    decoded.pts = pts;
+    co_return decoded;
+  }
+
+  core::Status signal_end_of_stream() override {
+    ++eos_calls;
+    while (!dpb_.empty()) {
+      ready_.push_back(dpb_.front());
+      dpb_.erase(dpb_.begin());
+    }
+    return {};
+  }
+
+  core::Status flush() override {
+    dpb_.clear();
+    ready_.clear();
+    return {};
+  }
+
+  int eos_calls = 0;
+
+  std::chrono::nanoseconds latency() const noexcept override { return ms(1); }
+
+ private:
+  std::vector<std::chrono::nanoseconds> dpb_;
+  std::deque<std::chrono::nanoseconds> ready_;
+  core::FrameBufferPool pool_{core::byte_buffer_traits(sizeof(std::int64_t))};
+};
+
+}  // namespace
+
+TEST(VideoDecodeStage, LongGopReverseRespectsFrameBudgetAndSubGopRollbacks) {
+  // 单一超长 GOP：仅 0ms 是关键帧，共 30 帧（0..290ms），帧预算上限设为 6 帧。
+  FakeSource source;
+  source.keyframes = {ms(0)};
+  for (int i = 0; i < 30; ++i) {
+    source.packets.push_back(make_packet(i * 10));
+  }
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 8});
+  auto owned = std::make_unique<FakeDecoder>();
+  FakeDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  config.reorder_budget.max_frames = 6;
+  config.reorder_budget.max_bytes = 0;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  core::TokenId id = 1;
+  // 包含一个落在两帧间隙的目标 235ms（应落回 230ms，验证淘汰边界的间隙目标）。
+  for (int i = 29; i >= 0; --i) {
+    if (i == 23) {
+      const core::VideoResult gap = core::sync_wait(
+          stage.execute(make_clip_token(1, make_request(235, 290, -1, true), id++)));
+      ASSERT_EQ(gap.status, core::StageStatus::ok);
+      EXPECT_EQ(stamp_of(gap), ms(230).count());
+      EXPECT_TRUE(stage.reorder_cached_frames() <= std::size_t{6});
+    }
+    const core::VideoResult result = core::sync_wait(
+        stage.execute(make_clip_token(1, make_request(i * 10, 290, -1, true), id++)));
+    ASSERT_EQ(result.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(result), ms(i * 10).count());
+    EXPECT_TRUE(stage.reorder_cached_frames() <= std::size_t{6});
+  }
+
+  // 单个超长 GOP 被自动切成多段子窗口回退解码，内存严格不超过 6 帧。
+  EXPECT_TRUE(source.seek_calls > 1);
+  EXPECT_TRUE(decoder->flush_calls > 0);
+}
+
+TEST(VideoDecodeStage, LongGopReverseRespectsByteBudget) {
+  constexpr std::size_t kFrameBytes = 1024;
+  constexpr std::size_t kBudgetBytes = 4 * kFrameBytes;
+  FakeSource source;
+  source.keyframes = {ms(0)};
+  for (int i = 0; i < 20; ++i) {
+    source.packets.push_back(make_packet(i * 10));
+  }
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 8});
+  auto owned = std::make_unique<SizedFakeDecoder>(kFrameBytes);
+  SizedFakeDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  config.reorder_budget.max_frames = 0;
+  config.reorder_budget.max_bytes = kBudgetBytes;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  for (int i = 19; i >= 0; --i) {
+    const core::VideoResult result = core::sync_wait(stage.execute(
+        make_clip_token(1, make_request(i * 10, 190, -1, true), static_cast<core::TokenId>(20 - i))));
+    ASSERT_EQ(result.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(result), ms(i * 10).count());
+    EXPECT_TRUE(stage.reorder_cached_bytes() <= kBudgetBytes);
+  }
+  EXPECT_TRUE(decoder->flush_calls > 0);
+}
+
+TEST(VideoDecodeStage, ReverseHierarchicalBFramesDoNotSkipReferencePackets) {
+  // 分层 B 帧解码顺序：I(0), P(80), B(40), P(120, ref for 60), B(60), P(160), P(200), P(240)。
+  // 倒放目标 60ms 时，必须正常提交 PTS 大于目标的参考包 P(120ms)，使 B(60ms) 完整解码。
+  FakeSource source;
+  source.keyframes = {ms(0)};
+  source.packets = {make_packet(0),   make_packet(80),  make_packet(40),  make_packet(120),
+                    make_packet(60),  make_packet(160), make_packet(200), make_packet(240)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 8});
+  auto owned = std::make_unique<HierarchicalBFrameDecoder>();
+
+  core::InlineExecutor executor;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+
+  const std::vector<std::int64_t> targets{80, 60, 40, 0};
+  for (std::size_t i = 0; i < targets.size(); ++i) {
+    const core::VideoResult result = core::sync_wait(stage.execute(
+        make_clip_token(1, make_request(targets[i], 80, -1, true),
+                        static_cast<core::TokenId>(i + 1))));
+    ASSERT_EQ(result.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(result), ms(targets[i]).count());
+  }
+}
+
+TEST(VideoDecodeStage, OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped) {
+  // Open-GOP 解码顺序：首包是 CRA(100ms)，随后两包 RADL 引导帧 pts=33ms, 66ms 早于 CRA。
+  FakeSource source;
+  source.keyframes = {ms(100)};
+  source.seek_to_start = true;
+  source.packets = {make_packet(100), make_packet(33), make_packet(66), make_packet(133),
+                    make_packet(166), make_packet(200)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 8});
+  auto owned = std::make_unique<OpenGopRadlDecoder>();
+
+  core::InlineExecutor executor;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+
+  // 正放请求早于首包 CRA(100ms) 的引导帧 33ms 与 66ms：必须成功出帧，不得误判 missing。
+  const core::VideoResult f1 = core::sync_wait(stage.execute(make_token(1, 33, 1)));
+  ASSERT_EQ(f1.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(f1), ms(33).count());
+
+  const core::VideoResult f2 = core::sync_wait(stage.execute(make_token(1, 66, 2)));
+  ASSERT_EQ(f2.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(f2), ms(66).count());
+
+  const core::VideoResult f3 = core::sync_wait(stage.execute(make_token(1, 100, 3)));
+  ASSERT_EQ(f3.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(f3), ms(100).count());
+
+  // 倒放跨过 CRA(100ms) 继续回到 66ms / 33ms：不得因首包 100ms 提前误判 EOS。
+  const std::vector<std::int64_t> rev_targets{133, 100, 66, 33};
+  for (std::size_t i = 0; i < rev_targets.size(); ++i) {
+    const core::VideoResult rev = core::sync_wait(stage.execute(
+        make_clip_token(2, make_request(rev_targets[i], 133, 0, true),
+                        static_cast<core::TokenId>(10 + i))));
+    ASSERT_EQ(rev.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(rev), ms(rev_targets[i]).count());
+  }
+}
+
+TEST(VideoDecodeStage, DrainsBufferedTailFramesOnContainerEof) {
+  // OpenGopRadlDecoder 内部 DPB 会保留最后 2 帧直到收到 signal_end_of_stream()。
+  // 验证容器到达 EOF 时，VideoDecodeStage 必须排空解码器尾帧，正放/倒放片尾均不丢帧。
+  FakeSource source;
+  source.keyframes = {ms(0)};
+  source.seek_to_start = true;
+  source.packets = {make_packet(0), make_packet(33), make_packet(66), make_packet(99),
+                    make_packet(132)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 8});
+  auto owned = std::make_unique<OpenGopRadlDecoder>();
+  OpenGopRadlDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+
+  // 正放取最尾两帧 99ms 与 132ms：若未 signal_end_of_stream 则会永远卡在 DPB 里取不到。
+  for (const std::int64_t ts : {std::int64_t{0}, std::int64_t{33}, std::int64_t{66},
+                                std::int64_t{99}, std::int64_t{132}}) {
+    const core::VideoResult res = core::sync_wait(stage.execute(make_token(1, ts)));
+    ASSERT_EQ(res.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(res), ms(ts).count());
+  }
+  EXPECT_EQ(decoder->eos_calls, 1);
+
+  // 倒放直接从最后一帧 132ms 起播：也必须排空尾帧并完整回退到 0ms。
+  const std::vector<std::int64_t> rev_targets{132, 99, 66, 33, 0};
+  for (std::size_t i = 0; i < rev_targets.size(); ++i) {
+    const core::VideoResult res = core::sync_wait(stage.execute(
+        make_clip_token(2, make_request(rev_targets[i], 132, -1, true),
+                        static_cast<core::TokenId>(20 + i))));
+    ASSERT_EQ(res.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(res), ms(rev_targets[i]).count());
+  }
+  EXPECT_EQ(decoder->eos_calls, 2);
 }

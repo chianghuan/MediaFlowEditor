@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `ISSUE-01` | 🔴 P0 | `editor/player` | 停机/刷新超时后强拆图与在途协程裸引用 UAF 风险 | ✅ 已解决 |
 | `ISSUE-02` | 🔴 P0 | `pipeline/packet_prefetch` | 取消打断 IO 后消费端可能挂死，且 `read_once` 未先判 `stopped` | ✅ 已解决 |
-| `ISSUE-03` | 🔴 P0 | `pipeline/video_decode` | 视频倒放无界帧缓存（移动端 OOM）与分层 B 帧跳包/首包 PTS 风险 | 待讨论 |
+| `ISSUE-03` | 🔴 P0 | `pipeline/video_decode` | 视频倒放无界帧缓存（移动端 OOM）与分层 B 帧跳包/首包 PTS 风险 | ✅ 已解决 |
 | `ISSUE-04` | 🔴 P0 | `editor/player` | `AudioMediaClock` 尚未在播放期正式接管视频主时钟（AV Sync 切入点） | 待讨论 |
 | `ISSUE-05` | 🟡 P1 | `pipeline` / `hal` | CPU 像素链路与移动端零拷贝硬解/GPU Shader 渲染模型冲突 | 待讨论 |
 | `ISSUE-06` | 🟡 P1 | `editor/video_flow` | 违背 `IGpuContext::executor()` 线程亲和契约（GLES/Metal 隐患） | 待讨论 |
@@ -68,13 +68,20 @@
 
 ### `ISSUE-03`（🔴 P0）：视频倒放无界内存（OOM）与分层 B 帧跳包风险
 
-- **涉及文件**：[frame_reorder.cpp](../src/mediaflow/pipeline/frame_reorder.cpp)、[video_decode_stage.cpp](../src/mediaflow/pipeline/video_decode_stage.cpp)（L257-L269）
+- **涉及文件**：[frame_reorder.hpp](../src/mediaflow/pipeline/frame_reorder.hpp)、[frame_reorder.cpp](../src/mediaflow/pipeline/frame_reorder.cpp)、[video_decode_stage.hpp](../src/mediaflow/pipeline/video_decode_stage.hpp)、[video_decode_stage.cpp](../src/mediaflow/pipeline/video_decode_stage.cpp)、[video_decoder.hpp](../src/mediaflow/hal/video_decoder.hpp)、[soft_video_decoder.hpp](../src/mediaflow/ffmpeg/soft_video_decoder.hpp)、[soft_video_decoder.cpp](../src/mediaflow/ffmpeg/soft_video_decoder.cpp)
 - **问题描述**：
   1. `FrameReorderBuffer` 没有任何帧数或字节数上限。长 GOP 视频（如 4K 30fps、GOP=250~300）倒放时，会把整段未压缩帧全部缓存在内存（数 GB），在 iOS/Android 必然 OOM。
-  2. `video_decode_stage.cpp` 倒放优化跳过 `packet.pts > source_ts` 的包，但在分层 B 帧（Hierarchical B-frames，H.264 High / HEVC 常见）下，PTS 大于目标的参考帧可能是后续 PTS 小于等于目标的 B 帧的依赖帧，跳过会破坏参考链导致花屏或解码失败。
-  3. 直接把段内首包 PTS 记为 `segment_start_pts_` 在 Open-GOP 或含容器 Edit List 的码流上可能偏大，导致误判缺失或提前结束。
-- **方案讨论**：_待讨论_
-- **决议与状态**：`待讨论`
+  2. `video_decode_stage.cpp` 倒放优化跳过 `packet.pts > source_ts` 的包，在分层 B 帧（Hierarchical B-frames）下会破坏参考链导致花屏或解码失败；同时跳包还会跳过 `++probes`，在等待迟到 B 帧时反而造成空转与误判 `missing`。
+  3. 直接把段内未解码首包 PTS 记为 `segment_start_pts_` 在 Open-GOP（CRA + RADL/RASL）或含容器 Edit List 的码流上可能偏大，导致误判缺失或提前触发回退。
+  4. 容器到达 `container_eof` 时未向解码器发 EOF 排空信号（`avcodec_send_packet(nullptr)`），导致含 B 帧或帧级多线程解码的片尾最后几帧滞留在解码器 DPB 中丢失。
+- **方案讨论**：
+  1. **有界倒放滑窗 + 超长 GOP 分段回退**：
+     - 为 `FrameReorderBuffer` 增加硬预算 `Budget{max_frames = 60, max_bytes = 128 MiB}`（经 `VideoDecodeConfig::reorder_budget` 可配置），准确追踪 `cached_bytes_`；超限时淘汰缓冲头部最旧帧（至少保留 2 帧以维持安全点与候选帧），并记录 `evicted_max_pts_`。
+     - 倒放期间若目标帧未命中且本段曾发生头部淘汰（且已解码推进到/越过目标或流耗尽），自动触发子窗口回退（`flush` + `reorder_.clear()` + `demux_.seek(source_ts)`），把超长 GOP 切成受预算约束的若干子窗口倒放；正常短 GOP 零额外开销。
+  2. **移除有害的倒放跳包逻辑**：删除 `video_decode_stage.cpp` 中 `packet.pts > source_ts` 的 `continue` 跳包分支，保证分层 B 帧参考链完整且探测计数正常推进。
+  3. **以实际解码产出的最小帧 PTS 定义 `segment_start_pts_`**：改在 `decoder_->retrieve()` 成功产出帧时以 `min(decoded_pts)` 维护 `segment_start_pts_`，天然同时兼容 Closed-GOP、Open-GOP（RADL/RASL）与 Edit List。
+  4. **补齐解码器 EOF 排空（`IVideoDecoder::signal_end_of_stream()`）**：`FFmpegSoftVideoDecoder` 在待发包清空后发送 `avcodec_send_packet(nullptr)` 并由 `flush()` 复位排空态；`VideoDecodeStage` 在收到 `container_eof` 时排空所有尾帧进 `reorder_` 再 `mark_end()`。
+- **决议与状态**：`✅ 已解决`（2026-12-10 已落地并通过全量构建与单测：新增 `LongGopReverseRespectsFrameBudgetAndSubGopRollbacks`、`LongGopReverseRespectsByteBudget`、`ReverseHierarchicalBFramesDoNotSkipReferencePackets`、`OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped`、`DrainsBufferedTailFramesOnContainerEof` 及 `SoftVideoDecoder.SignalEndOfStreamDrainsAllFramesAndFlushResets` 6 项回归测试，全量 488 项单测与真素材套件 100% 通过）
 
 ---
 

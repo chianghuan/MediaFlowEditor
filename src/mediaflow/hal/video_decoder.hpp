@@ -109,6 +109,11 @@ class IVideoDecoder {
   // 代次失效时提前返回取消，缩短 seek 后旧解码的收尾延迟。
   virtual core::Task<core::Expected<DecodedFrame>> retrieve(const core::VideoToken& token) = 0;
 
+  // 通知解码器输入流已达 EOF，进入排空模式（如 FFmpeg avcodec_send_packet(nullptr)、
+  // MediaCodec BUFFER_FLAG_END_OF_STREAM），使后续 retrieve() 刷出内部 DPB 缓冲的尾帧，
+  // 直至返回 not_ready 或 container_eof；下一次 flush() 退出排空模式。
+  virtual core::Status signal_end_of_stream() { return {}; }
+
   // 重置内部状态，丢弃所有在途包；等待所有尚未完成的 retrieve 结束或被取消。
   virtual core::Status flush() = 0;
 

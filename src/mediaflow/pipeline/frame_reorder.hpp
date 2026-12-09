@@ -30,7 +30,24 @@ class FrameReorderBuffer {
     reverse = 1,
   };
 
+  // 缓存内存与帧数上限：防止长 GOP 倒放把数百帧未压缩像素全部囤在内存导致 OOM。
+  // 任一维度为 0 表示不限制该维度；淘汰时至少保留 2 帧（候选帧 + 安全点帧）保证前进。
+  struct Budget {
+    std::size_t max_frames = 60;
+    std::size_t max_bytes = 128U * 1024U * 1024U;
+  };
+
+  FrameReorderBuffer() noexcept = default;
+  explicit FrameReorderBuffer(Budget budget) noexcept : budget_(budget) {}
+
+  void set_budget(Budget budget) noexcept {
+    budget_ = budget;
+    enforce_budget();
+  }
+  Budget budget() const noexcept { return budget_; }
+
   // 按 pts 有序插入；相同 pts 只保留先到的帧，保证结果确定。
+  // 超出预算时优先淘汰头部（pts 最小）的旧帧，并记录被淘汰帧的最大 pts。
   void push(hal::DecodedFrame frame);
 
   // 标记流结束：此后不再等待更晚的帧，剩余帧可全部按呈现顺序释放。
@@ -52,17 +69,30 @@ class FrameReorderBuffer {
   void clear() noexcept {
     frames_.clear();
     held_.reset();
+    cached_bytes_ = 0;
+    evicted_max_pts_.reset();
     end_of_stream_ = false;
   }
 
   bool empty() const noexcept { return frames_.empty() && !held_.has_value(); }
   std::size_t size() const noexcept { return frames_.size(); }
+  std::size_t cached_bytes() const noexcept { return cached_bytes_; }
+  // 本段因预算淘汰过的帧中最大的 pts；有值表示本段前半部已被裁剪，倒放越界时需子窗口回退。
+  std::optional<std::chrono::nanoseconds> evicted_max_pts() const noexcept {
+    return evicted_max_pts_;
+  }
   bool end_of_stream() const noexcept { return end_of_stream_; }
 
  private:
+  bool over_budget() const noexcept;
+  void enforce_budget() noexcept;
+
+  Budget budget_{};
   std::vector<hal::DecodedFrame> frames_;  // 按 pts 严格递增
   // hold 语义下最近一次选中的帧；仍可能被重复请求。
   std::optional<hal::DecodedFrame> held_;
+  std::size_t cached_bytes_ = 0;
+  std::optional<std::chrono::nanoseconds> evicted_max_pts_;
   bool end_of_stream_ = false;
 };
 
