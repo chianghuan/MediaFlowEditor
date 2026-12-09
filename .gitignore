@@ -18,4 +18,6 @@ compile_commands.json
 .idea/
 .vs/
 .vscode/
+.trae/
+.screenshots/
 *.user
