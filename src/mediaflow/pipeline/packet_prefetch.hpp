@@ -26,6 +26,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/executor/executor.hpp"
+#include "mediaflow/core/runtime/cancel_view.hpp"
 #include "mediaflow/pipeline/packet_source.hpp"
 
 namespace mediaflow::pipeline {
@@ -48,7 +49,9 @@ class PacketPrefetcher {
   PacketPrefetcher& operator=(const PacketPrefetcher&) = delete;
 
   // 取下一包（解码顺序）。缓存为空时挂起协程，恢复发生在 consumer_executor 上。
-  core::Task<core::Expected<SourcePacket>> next();
+  // 可选传入 CancelView 与 token 代次，便于在入口与唤醒检查点及时响应硬取消。
+  core::Task<core::Expected<SourcePacket>> next(core::CancelView cancel = {},
+                                                std::uint64_t cancel_epoch = 0);
 
   // 作废在途读、清空缓存，并在 IO 执行器上定位。
   core::Task<core::Status> seek(std::chrono::nanoseconds timeline_ts);

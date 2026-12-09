@@ -234,8 +234,8 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     ++inline_packets;
 
     // 取包是异步的：容器 IO 在独立执行器上预读，解码线程不因等 IO 而阻塞。
-    core::Expected<SourcePacket> packet =
-        co_await core::await_on(executor(), demux_.next());
+    core::Expected<SourcePacket> packet = co_await core::await_on(
+        executor(), demux_.next(token.context.cancel, token.context.epoch));
     if (!packet) {
       if (packet.error() == ErrorCode::cancelled || token.cancelled()) {
         co_return VideoResult::cancelled();

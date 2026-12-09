@@ -97,10 +97,14 @@ struct PlayerSession {
   PlayerSession(EditorRuntime& rt, VideoSurface& surf, bool enable_audio,
                 std::weak_ptr<ControlChannel> ctrl)
       : surface(&surf),
+        transport(rt.control),
         graph(std::make_unique<PlayerGraph>(rt, surf, enable_audio)),
         control(std::move(ctrl)) {}
 
   VideoSurface* surface = nullptr;
+  // Transport 内部持有 EpochSource（CancelView 指向其原子量），放进 PlayerSession
+  // 确保超时转交后台回收时所有在途 token 的 CancelView 始终有效。
+  core::Transport transport;
   core::WallMediaClock media_clock;
   core::AudioMediaClock audio_clock;
   std::unique_ptr<PlayerGraph> graph;
@@ -312,7 +316,7 @@ class MediaFlowPlayer::Impl {
         session_(std::make_shared<PlayerSession>(*runtime_, surface, audio_output != nullptr,
                                                  control_)),
         admission_(kAdmissionCapacity),
-        transport_(runtime_->control),
+        transport_(session_->transport),
         pump_(admission_, runtime_->clock,
               [this](VideoToken token, core::TokenAdmission::Slot slot) {
                 issue(std::move(token), std::move(slot));
@@ -1086,7 +1090,7 @@ class MediaFlowPlayer::Impl {
   std::shared_ptr<ControlChannel> control_;
   std::shared_ptr<PlayerSession> session_;
   core::TokenAdmission admission_;
-  core::Transport transport_;
+  core::Transport& transport_;
   core::TokenPump pump_;
 
   std::thread driver_;

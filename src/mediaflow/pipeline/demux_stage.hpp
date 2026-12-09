@@ -18,6 +18,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/executor/executor.hpp"
+#include "mediaflow/core/runtime/cancel_view.hpp"
 #include "mediaflow/pipeline/packet_prefetch.hpp"
 #include "mediaflow/pipeline/packet_source.hpp"
 
@@ -57,8 +58,9 @@ class DemuxStage {
   DemuxStage& operator=(const DemuxStage&) = delete;
 
   // 下一包（解码顺序，已在范围内）；读完或越过范围返回 container_eof。
-  // 缓存未命中时挂起协程，IO 在 io_executor 上并行推进。
-  core::Task<core::Expected<SourcePacket>> next();
+  // 缓存未命中时挂起协程，IO 在 io_executor 上并行推进；可选透传 CancelView 响应硬取消。
+  core::Task<core::Expected<SourcePacket>> next(core::CancelView cancel = {},
+                                                std::uint64_t cancel_epoch = 0);
 
   // 定位：清空预读、重置耗尽状态、调用源 seek，并递增段号。
   core::Task<core::Status> seek(std::chrono::nanoseconds timeline_ts);
@@ -88,7 +90,7 @@ class DemuxStage {
 
  private:
   // 预读至 lookahead 深度，遇到不连续点即停，不跨段预读。
-  core::Task<core::Status> fill();
+  core::Task<core::Status> fill(core::CancelView cancel, std::uint64_t cancel_epoch);
 
   PacketPrefetcher prefetch_;
   Config config_;

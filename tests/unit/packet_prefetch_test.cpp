@@ -1,7 +1,9 @@
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -11,6 +13,8 @@
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/executor/thread_pool_executor.hpp"
+#include "mediaflow/core/runtime/epoch_source.hpp"
+#include "mediaflow/core/runtime/token_admission.hpp"
 #include "mediaflow/pipeline/packet_prefetch.hpp"
 #include "support/test_framework.hpp"
 
@@ -353,4 +357,235 @@ TEST(PacketPrefetcher, AbortWakesSuspendedConsumerAndRecoversOnRestart) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   EXPECT_EQ(prefetch.in_flight(), 0u);
+}
+
+namespace {
+
+// 模拟真实 TrackVideoPacketSource：
+// - 可先阻塞首读；
+// - context.epoch < min_epoch 时直接返回 ErrorCode::cancelled；
+// - 或者当 force_cancel_first 为真时，首读直接返回 ErrorCode::cancelled。
+class EpochCancelBlockingSource final : public IEncodedPacketSource {
+ public:
+  core::Expected<SourcePacket> next(const SourceReadContext& context,
+                                    StreamKind /*kind*/) override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    const std::size_t call_index = calls_.fetch_add(1, std::memory_order_acq_rel);
+    entered_cv_.notify_all();
+    if (block_first_ && call_index == 0) {
+      release_cv_.wait(lock, [this] { return released_; });
+    }
+    if (force_cancel_first_ && call_index == 0) {
+      return ErrorCode::cancelled;
+    }
+    if (context.epoch < min_epoch_) {
+      return ErrorCode::cancelled;
+    }
+    if (delivered_ >= 8) {
+      return ErrorCode::container_eof;
+    }
+    return make_packet(10 * ++delivered_);
+  }
+
+  core::Status seek(const SourceReadContext& /*context*/,
+                    std::chrono::nanoseconds /*timeline_ts*/) override {
+    return {};
+  }
+
+  core::Status flush(const SourceReadContext& /*context*/) override { return {}; }
+
+  void set_force_cancel_first(bool value) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    force_cancel_first_ = value;
+  }
+
+  void set_min_epoch(std::uint64_t epoch) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    min_epoch_ = epoch;
+  }
+
+  bool wait_calls(std::size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    return entered_cv_.wait_for(
+        lock, std::chrono::seconds(3),
+        [this, count] { return calls_.load(std::memory_order_acquire) >= count; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      released_ = true;
+    }
+    release_cv_.notify_all();
+  }
+
+  std::size_t calls() const noexcept { return calls_.load(std::memory_order_acquire); }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable entered_cv_;
+  std::condition_variable release_cv_;
+  bool block_first_ = true;
+  bool force_cancel_first_ = false;
+  bool released_ = false;
+  std::uint64_t min_epoch_ = 0;
+  std::atomic<std::size_t> calls_{0};
+  std::int64_t delivered_ = 0;
+};
+
+}  // namespace
+
+TEST(PacketPrefetcher, SourceCancelledWakesSuspendedConsumerWithoutHanging) {
+  EpochCancelBlockingSource source;
+  source.set_force_cancel_first(true);
+  core::ThreadPoolExecutor io_pool(1, "prefetchCancelWakeIo");
+  core::InlineExecutor consumer;
+  PacketPrefetcher prefetch(source, io_pool, consumer,
+                            PacketPrefetcher::Config{StreamKind::video, 1,
+                                                     SourceReadContext{1, 0}});
+
+  std::mutex mutex;
+  std::condition_variable done_cv;
+  bool done = false;
+  ErrorCode err = ErrorCode::none;
+
+  (void)core::spawn([&]() -> core::Task<void> {
+    core::Expected<SourcePacket> pkt = co_await prefetch.next();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      err = pkt ? ErrorCode::none : pkt.error();
+      done = true;
+    }
+    done_cv.notify_one();
+  }());
+
+  ASSERT_TRUE(source.wait_calls(1));
+  source.release();
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(2), [&] { return done; }));
+    EXPECT_TRUE(err == ErrorCode::cancelled);
+  }
+
+  // 瞬态 cancelled 不污染永久 error，后续拉包恢复正常。
+  core::Expected<SourcePacket> next_pkt = core::sync_wait(prefetch.next());
+  ASSERT_TRUE(next_pkt.has_value());
+  EXPECT_EQ(next_pkt.value().packet.pts.count(), ms(10).count());
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (prefetch.in_flight() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(prefetch.in_flight(), 0u);
+}
+
+TEST(PacketPrefetcher, SetEpochWithSourceReturningCancelledDoesNotHang) {
+  EpochCancelBlockingSource source;
+  core::ThreadPoolExecutor io_pool(1, "prefetchEpochCancelIo");
+  core::InlineExecutor consumer;
+  PacketPrefetcher prefetch(source, io_pool, consumer,
+                            PacketPrefetcher::Config{StreamKind::video, 1,
+                                                     SourceReadContext{3, 0}});
+
+  std::mutex mutex;
+  std::condition_variable done_cv;
+  bool done = false;
+  std::int64_t received = -1;
+
+  (void)core::spawn([&]() -> core::Task<void> {
+    core::Expected<SourcePacket> pkt = co_await prefetch.next();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      received = pkt ? pkt.value().packet.pts.count() : -1;
+      done = true;
+    }
+    done_cv.notify_one();
+  }());
+
+  // 首读在源内阻塞；源先升代次使旧读返回 ErrorCode::cancelled，同时 prefetch.set_epoch(5)。
+  ASSERT_TRUE(source.wait_calls(1));
+  source.set_min_epoch(5);
+  prefetch.set_epoch(5);
+  source.release();
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(2), [&] { return done; }));
+    EXPECT_EQ(received, ms(10).count());
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (prefetch.in_flight() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(prefetch.in_flight(), 0u);
+}
+
+TEST(PacketPrefetcher, DestructorSkipsQueuedReadOnceWithoutTouchingSource) {
+  EpochCancelBlockingSource source;
+  core::ThreadPoolExecutor io_pool(1, "prefetchStopSkipIo");
+  core::InlineExecutor consumer;
+  std::optional<PacketPrefetcher> prefetch;
+  prefetch.emplace(source, io_pool, consumer,
+                   PacketPrefetcher::Config{StreamKind::video, 4, SourceReadContext{4, 0}});
+
+  std::mutex mutex;
+  std::condition_variable done_cv;
+  bool done = false;
+  ErrorCode err = ErrorCode::none;
+
+  (void)core::spawn([&]() -> core::Task<void> {
+    core::Expected<SourcePacket> pkt = co_await prefetch->next();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      err = pkt ? ErrorCode::none : pkt.error();
+      done = true;
+    }
+    done_cv.notify_one();
+  }());
+
+  // capacity=4 已往单线程 io_pool 塞入 4 个 read_once；第 1 个正阻塞，后 3 个排队等待。
+  ASSERT_TRUE(source.wait_calls(1));
+  prefetch.reset();  // 析构置 stopped=true 并唤醒 waiter
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(2), [&] { return done; }));
+    EXPECT_TRUE(err == ErrorCode::cancelled);
+  }
+
+  source.release();
+  // 在单线程 io_pool 上做一次屏障，确保后面排队的 3 个 read_once 都已轮转完毕。
+  core::sync_wait([&]() -> core::Task<void> {
+    co_await core::schedule_on(io_pool);
+    co_return;
+  }());
+
+  // 后面排队的 3 个 read_once 在入口判 stopped 短路，绝不得再调用 source.next()。
+  EXPECT_EQ(source.calls(), std::size_t{1});
+}
+
+TEST(PacketPrefetcher, NextRespectsCancelViewImmediately) {
+  OrderedSource source({0, 33, 66});
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  PacketPrefetcher prefetch(source, io, consumer,
+                            PacketPrefetcher::Config{StreamKind::video, 2,
+                                                     SourceReadContext{5, 1}});
+
+  core::EpochSource epochs(1);
+  core::TokenAdmission admission(2);
+  const std::uint64_t next_epoch = epochs.seek(admission);
+  EXPECT_TRUE(next_epoch > 1u);
+
+  core::Expected<SourcePacket> cancelled =
+      core::sync_wait(prefetch.next(epochs.view(), /*cancel_epoch=*/1));
+  ASSERT_FALSE(cancelled.has_value());
+  EXPECT_TRUE(cancelled.error() == ErrorCode::cancelled);
+
+  core::Expected<SourcePacket> active =
+      core::sync_wait(prefetch.next(epochs.view(), /*cancel_epoch=*/next_epoch));
+  ASSERT_TRUE(active.has_value());
+  EXPECT_EQ(active.value().packet.pts.count(), ms(0).count());
 }

@@ -9,7 +9,7 @@
 | 编号 | 优先级 | 模块 | 问题简述 | 当前状态 |
 | :--- | :--- | :--- | :--- | :--- |
 | `ISSUE-01` | 🔴 P0 | `editor/player` | 停机/刷新超时后强拆图与在途协程裸引用 UAF 风险 | ✅ 已解决 |
-| `ISSUE-02` | 🔴 P0 | `pipeline/packet_prefetch` | 取消打断 IO 后消费端可能挂死，且 `read_once` 未先判 `stopped` | 待讨论 |
+| `ISSUE-02` | 🔴 P0 | `pipeline/packet_prefetch` | 取消打断 IO 后消费端可能挂死，且 `read_once` 未先判 `stopped` | ✅ 已解决 |
 | `ISSUE-03` | 🔴 P0 | `pipeline/video_decode` | 视频倒放无界帧缓存（移动端 OOM）与分层 B 帧跳包/首包 PTS 风险 | 待讨论 |
 | `ISSUE-04` | 🔴 P0 | `editor/player` | `AudioMediaClock` 尚未在播放期正式接管视频主时钟（AV Sync 切入点） | 待讨论 |
 | `ISSUE-05` | 🟡 P1 | `pipeline` / `hal` | CPU 像素链路与移动端零拷贝硬解/GPU Shader 渲染模型冲突 | 待讨论 |
@@ -51,12 +51,18 @@
 
 ### `ISSUE-02`（🔴 P0）：`PacketPrefetcher` 取消挂死与析构裸指针访问风险
 
-- **涉及文件**：[packet_prefetch.cpp](../src/mediaflow/pipeline/packet_prefetch.cpp)（L106-L141、L185）
+- **涉及文件**：[packet_prefetch.hpp](../src/mediaflow/pipeline/packet_prefetch.hpp)、[packet_prefetch.cpp](../src/mediaflow/pipeline/packet_prefetch.cpp)、[demux_stage.hpp](../src/mediaflow/pipeline/demux_stage.hpp)、[demux_stage.cpp](../src/mediaflow/pipeline/demux_stage.cpp)、[video_decode_stage.cpp](../src/mediaflow/pipeline/video_decode_stage.cpp)
 - **问题描述**：
-  1. `read_once` 被 `abort_in_flight()` 打断返回 `ErrorCode::cancelled` 时，刻意跳过 `waiter->complete()`，且 `set_epoch()` / `restart()` 不唤醒 `state_->waiter`，`next()` 也不接收 `CancelView`。若消费端此时挂在 `co_await *waiter`，会卡死直到上层 `wait_active()` 2s 超时。
-  2. `read_once` 入口未先加锁检查 `state->stopped` 就直接解引用裸指针 `state->source->next(...)`，析构安全性过度依赖外部手动 `yield_io` 且假设 IO 执行器为单线程串行。
-- **方案讨论**：_待讨论_
-- **决议与状态**：`待讨论`
+  1. `read_once` 被源侧打断返回 `ErrorCode::cancelled` 时，刻意跳过 `waiter->complete()`，且 `set_epoch()` 不唤醒 `state_->waiter`，`next()` 也不接收 `CancelView`。若消费端此时挂在 `co_await *waiter`，在 `in_flight == 0` 下会永久挂死（真实 `TrackVideoPacketSource` 在 `context.epoch < epoch_` 时返回 `cancelled` 会直接触发）。
+  2. `read_once` 入口未先加锁检查 `state->stopped` / `aborted` / `stale` 就直接解引用裸指针 `state->source->next(...)`，析构安全性过度依赖外部手动 `yield_io`，且队列中积压的旧 `generation` 任务会浪费无意义的容器读。
+- **方案讨论**：
+  1. **`read_once` 入口前置加锁校验**：在调用 `state->source->next(...)` 前检查 `stopped || aborted || seeking || generation != state->generation || context.epoch != state->context.epoch`；命中则直接 `--in_flight` 短路退出（不碰 `source`），若只是代次切换导致过期且存在等待者则唤醒 `waiter` 按新代次重 `arm`。
+  2. **彻底修复 `cancelled` 吞 `waiter` 挂死**：
+     - 旧事务（`stale`）收到 `cancelled`：依然取出并唤醒 `waiter`，让消费者醒来按新代次重 `arm` 或响应 `stopped`/`aborted`。
+     - 当前代次（`!stale`）收到 `cancelled`：置一次性瞬态取消标记 `cancelled_once`（不写入永久 `state->error`）并唤醒 `waiter`，让当前挂起的 `next()` 立即返回 `ErrorCode::cancelled`，后续 `next()`/`seek()`/`restart()` 仍可正常继续。
+     - `set_epoch()` 变更代次时同步取出并在锁外唤醒 `waiter`。
+  3. **`next()` 支持可选 `CancelView`**：`PacketPrefetcher::next(CancelView = {})` 与 `DemuxStage::next(CancelView = {})` 在入口及唤醒循环检查 `cancel.cancelled()`，`VideoDecodeStage` 透传 `token.context.cancel`。
+- **决议与状态**：`✅ 已解决`（2026-12-10 已落地并通过全量构建与单测：新增 `SourceCancelledWakesSuspendedConsumerWithoutHanging`、`SetEpochWithSourceReturningCancelledDoesNotHang`、`DestructorSkipsQueuedReadOnceWithoutTouchingSource`、`NextRespectsCancelViewImmediately` 4 项回归测试，全量 482 项单测与真素材套件 100% 通过）
 
 ---
 

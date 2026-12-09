@@ -25,6 +25,8 @@ struct PacketPrefetcher::State {
   bool eof = false;
   bool stopped = false;
   bool aborted = false;
+  // 当前代次读被底层源直接打断返回 cancelled 时的一次性唤醒标记（不污染永久 error）。
+  bool cancelled_once = false;
   ErrorCode error = ErrorCode::none;
 
   IEncodedPacketSource* source = nullptr;
@@ -48,14 +50,24 @@ PacketPrefetcher::PacketPrefetcher(IEncodedPacketSource& source, core::Executor&
 }
 
 void PacketPrefetcher::set_epoch(std::uint64_t epoch) {
-  std::lock_guard<std::mutex> lock(state_->mutex);
-  if (state_->context.epoch == epoch) {
-    return;
+  std::shared_ptr<core::CallbackAwaiter> waiter;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->context.epoch == epoch) {
+      return;
+    }
+    state_->context.epoch = epoch;
+    // 旧代次的在途读与缓存全部作废；同时唤醒挂起等待者按新代次重 arm，避免 0 在途时挂死。
+    ++state_->generation;
+    state_->cache.clear();
+    state_->cancelled_once = false;
+    if (!state_->seeking) {
+      waiter = std::move(state_->waiter);
+    }
   }
-  state_->context.epoch = epoch;
-  // 旧代次的在途读与缓存全部作废；等待者由 seek 重新补充。
-  ++state_->generation;
-  state_->cache.clear();
+  if (waiter) {
+    waiter->complete();
+  }
 }
 
 void PacketPrefetcher::restart() {
@@ -66,6 +78,7 @@ void PacketPrefetcher::restart() {
     state_->cache.clear();
     state_->eof = false;
     state_->aborted = false;
+    state_->cancelled_once = false;
     state_->error = ErrorCode::none;
     state_->seeking = false;
   }
@@ -77,6 +90,7 @@ void PacketPrefetcher::abort() noexcept {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->aborted = true;
+    state_->cancelled_once = false;
     ++state_->generation;
     state_->cache.clear();
     waiter = std::move(state_->waiter);
@@ -89,6 +103,7 @@ void PacketPrefetcher::abort() noexcept {
 void PacketPrefetcher::clear_abort() noexcept {
   std::lock_guard<std::mutex> lock(state_->mutex);
   state_->aborted = false;
+  state_->cancelled_once = false;
 }
 
 PacketPrefetcher::~PacketPrefetcher() {
@@ -135,6 +150,32 @@ void PacketPrefetcher::arm(const std::shared_ptr<State>& state) {
 core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
                                              std::uint64_t generation,
                                              SourceReadContext context) {
+  // 入口先加锁校验停机与代次：已停机/已打断/已过期任务直接短路，绝不解引用可能正在拆除的 source，
+  // 也避免队列中积压的旧 generation 任务浪费容器读。
+  {
+    bool skip = false;
+    std::shared_ptr<core::CallbackAwaiter> early_waiter;
+    {
+      std::lock_guard<std::mutex> lock(state->mutex);
+      skip = state->stopped || state->aborted || state->seeking ||
+             generation != state->generation || context.epoch != state->context.epoch;
+      if (skip) {
+        if (state->in_flight > 0) {
+          --state->in_flight;
+        }
+        if (!state->seeking) {
+          early_waiter = std::move(state->waiter);
+        }
+      }
+    }
+    if (early_waiter) {
+      early_waiter->complete();
+    }
+    if (skip) {
+      co_return;
+    }
+  }
+
   // 只碰容器的地方：必须运行在 IO 执行器上。
   core::Expected<SourcePacket> result = state->source->next(context, state->kind);
 
@@ -145,16 +186,16 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
     if (state->in_flight > 0) {
       --state->in_flight;
     }
-    // 完成时双重校验：代次或读取代次变化都说明结果属于旧事务。
-    // 旧事务只丢弃结果，不污染新代次缓存；下面仍会唤醒等待者，
-    // 让它按新代次重新补位，避免容量 1 时单在途读永久挂起。
+    // 完成时双重校验：停机、打断、代数或代次变化都说明结果属于旧事务，必须丢弃。
     const bool stale = state->stopped || state->aborted || generation != state->generation ||
                        context.epoch != state->context.epoch;
-    // cancelled 表示 barrier 主动打断在途读：不是错误，也不能写入 eof/error；
-    // 后续 seek/flush 会重新补位，因此这里不唤醒等待者，避免立刻空转重读。
-    const bool aborted = !result && result.error() == ErrorCode::cancelled;
-    if (!stale && !aborted) {
-      if (!result) {
+    const bool source_cancelled = !result && result.error() == ErrorCode::cancelled;
+    if (!stale) {
+      if (source_cancelled) {
+        // 当前代次读被底层源直接打断：标记一次性取消并唤醒等待者，
+        // 绝不能在 in_flight 归零后把消费者永远晾在 waiter 上。
+        state->cancelled_once = true;
+      } else if (!result) {
         if (result.error() == ErrorCode::container_eof) {
           state->eof = true;
         } else {
@@ -165,7 +206,10 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
         refill = true;
       }
     }
-    if (!aborted) {
+    // 只要不在 seek/flush 过程中，一律唤醒挂起的等待者重新求值：
+    // - stopped / aborted / cancelled_once -> next() 立即返回 cancelled；
+    // - 代次已切新 -> next() 醒来按新代次重 arm()，彻底杜绝假死。
+    if (!state->seeking) {
       waiter = std::move(state->waiter);
     }
   }
@@ -179,14 +223,21 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
   co_return;
 }
 
-core::Task<core::Expected<SourcePacket>> PacketPrefetcher::next() {
+core::Task<core::Expected<SourcePacket>> PacketPrefetcher::next(core::CancelView cancel,
+                                                                std::uint64_t cancel_epoch) {
   for (;;) {
+    if (cancel.cancelled(cancel_epoch)) {
+      co_return ErrorCode::cancelled;
+    }
     std::optional<SourcePacket> ready;
     std::shared_ptr<core::CallbackAwaiter> waiter;
     ErrorCode failure = ErrorCode::none;
     {
       std::lock_guard<std::mutex> lock(state_->mutex);
       if (state_->stopped || state_->aborted) {
+        failure = ErrorCode::cancelled;
+      } else if (state_->cancelled_once) {
+        state_->cancelled_once = false;
         failure = ErrorCode::cancelled;
       } else if (!state_->cache.empty()) {
         ready.emplace(std::move(state_->cache.front()));
@@ -224,6 +275,7 @@ core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timelin
     ++state_->generation;
     state_->seeking = true;
     state_->aborted = false;
+    state_->cancelled_once = false;
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;
@@ -253,6 +305,7 @@ core::Task<core::Status> PacketPrefetcher::flush() {
     ++state_->generation;
     state_->seeking = true;
     state_->aborted = false;
+    state_->cancelled_once = false;
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;

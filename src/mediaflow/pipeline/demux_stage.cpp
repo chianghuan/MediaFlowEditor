@@ -32,10 +32,13 @@ bool DemuxStage::positioned_for(std::uint64_t epoch,
   return positioned_ && positioned_epoch_ == epoch && positioned_target_ == source_target;
 }
 
-core::Task<core::Status> DemuxStage::fill() {
+core::Task<core::Status> DemuxStage::fill(core::CancelView cancel, std::uint64_t cancel_epoch) {
   const std::size_t depth = config_.lookahead == 0 ? 1 : config_.lookahead;
   while (lookahead_.size() < depth && !source_eof_) {
-    core::Expected<SourcePacket> packet = co_await prefetch_.next();
+    if (cancel.cancelled(cancel_epoch)) {
+      co_return core::ErrorCode::cancelled;
+    }
+    core::Expected<SourcePacket> packet = co_await prefetch_.next(cancel, cancel_epoch);
     if (!packet) {
       if (packet.error() == core::ErrorCode::container_eof) {
         source_eof_ = true;
@@ -53,14 +56,18 @@ core::Task<core::Status> DemuxStage::fill() {
   co_return core::Status{};
 }
 
-core::Task<core::Expected<SourcePacket>> DemuxStage::next() {
+core::Task<core::Expected<SourcePacket>> DemuxStage::next(core::CancelView cancel,
+                                                          std::uint64_t cancel_epoch) {
   for (;;) {
+    if (cancel.cancelled(cancel_epoch)) {
+      co_return core::ErrorCode::cancelled;
+    }
     if (lookahead_.empty()) {
       if (exhausted_ || source_eof_) {
         exhausted_ = true;
         co_return core::ErrorCode::container_eof;
       }
-      const core::Status filled = co_await fill();
+      const core::Status filled = co_await fill(cancel, cancel_epoch);
       if (!filled.ok()) {
         co_return filled.error();
       }
