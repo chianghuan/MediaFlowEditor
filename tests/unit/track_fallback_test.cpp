@@ -9,7 +9,7 @@
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/effect_stage.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -19,20 +19,20 @@ using mediaflow::core::byte_buffer_traits;
 using mediaflow::core::EffectStage;
 using mediaflow::core::Executor;
 using mediaflow::core::FallbackPolicy;
-using mediaflow::core::FlowBuilder;
+using mediaflow::core::VideoFlowBuilder;
 using mediaflow::core::FlowError;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::InlineExecutor;
 using mediaflow::core::LayerSample;
 using mediaflow::core::OrderedLayers;
-using mediaflow::core::Stage;
+using mediaflow::core::VideoStage;
 using mediaflow::core::StageError;
-using mediaflow::core::StageResult;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::sync_wait;
 using mediaflow::core::Task;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TrackFailure;
 using mediaflow::core::TrackFailureSink;
 using mediaflow::core::TrackFallbackConfig;
@@ -51,23 +51,23 @@ FrameRef make_frame(int value) {
 }
 
 // 按预设状态产出：ok 输出一个图层样本，missing 返回空，failed 显式失败。
-class ScriptedTrackStage final : public Stage {
+class ScriptedTrackStage final : public VideoStage {
  public:
   ScriptedTrackStage(std::string_view name, Executor& executor, TrackId track,
                      StageStatus status, std::uint32_t layer, int value)
-      : Stage(name, executor),
+      : VideoStage(name, executor),
         track_(track),
         status_(status),
         layer_(layer),
         value_(value) {}
 
  protected:
-  Task<StageResult> on_execute(const Token&) override {
+  Task<VideoResult> on_execute(const VideoToken&) override {
     if (status_ == StageStatus::failed) {
-      co_return StageResult::failed(StageError::execution_failed);
+      co_return VideoResult::failed(StageError::execution_failed);
     }
     if (status_ == StageStatus::missing) {
-      co_return StageResult::missing();
+      co_return VideoResult::missing();
     }
 
     LayerSample sample;
@@ -75,7 +75,7 @@ class ScriptedTrackStage final : public Stage {
     sample.track = track_;
     sample.clip = 1;
     sample.layer = layer_;
-    co_return StageResult::success(std::vector<LayerSample>{std::move(sample)});
+    co_return VideoResult::success(std::vector<LayerSample>{std::move(sample)});
   }
 
  private:
@@ -89,7 +89,7 @@ class RecordingFailureSink final : public TrackFailureSink {
  public:
   std::vector<TrackFailure> failures;
 
-  void on_track_failure(const Token&, const TrackFailure& failure) override {
+  void on_track_failure(const VideoToken&, const TrackFailure& failure) override {
     failures.push_back(failure);
   }
 };
@@ -106,7 +106,7 @@ class FallbackCompositor final : public EffectStage {
   std::vector<TrackId> rendered_tracks;
 
  protected:
-  Task<StageResult> on_render(const Token&, const std::vector<TrackResult>& tracks,
+  Task<VideoResult> on_render(const VideoToken&, const std::vector<TrackResult>& tracks,
                               const OrderedLayers& layers,
                               const mediaflow::core::EffectParams*) override {
     ++render_calls;
@@ -125,10 +125,10 @@ class FallbackCompositor final : public EffectStage {
     }
 
     // 汇点始终产出帧：单轨失败不得导致整帧缺失。
-    co_return StageResult::success(make_frame(999));
+    co_return VideoResult::success(make_frame(999));
   }
 
-  std::optional<LayerSample> on_placeholder(const Token&, const TrackResult& track) override {
+  std::optional<LayerSample> on_placeholder(const VideoToken&, const TrackResult& track) override {
     LayerSample sample;
     sample.frame = make_frame(7000 + static_cast<int>(track.track));
     sample.track = track.track;
@@ -153,7 +153,7 @@ FallbackRun run_once(const std::array<StageStatus, 3>& track_statuses, FallbackP
   InlineExecutor executor;
   RecordingFailureSink sink;
 
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& track0 = builder.add_stage<ScriptedTrackStage>("track-0", executor, 0,
                                                        track_statuses[0], 5, 50);
   auto& track1 = builder.add_stage<ScriptedTrackStage>("track-1", executor, 1,
@@ -181,9 +181,9 @@ FallbackRun run_once(const std::array<StageStatus, 3>& track_statuses, FallbackP
     return run;
   }
 
-  Token token;
+  VideoToken token;
   token.active_tracks = tracks;
-  StageResult result = sync_wait(built.flow.execute(token));
+  VideoResult result = sync_wait(built.flow.execute(token));
 
   run.status = result.status;
   run.has_frame = result.frame.valid();

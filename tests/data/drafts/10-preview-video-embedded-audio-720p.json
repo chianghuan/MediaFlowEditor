@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "canvas": {"width": 1280, "height": 720},
+  "assets": [
+    {"id": "bbb_av", "path": "../media-720p/BigBuckBunny-720p-av.mp4"},
+    {"id": "sintel", "path": "../media-720p/Sintel-720p.mp4"}
+  ],
+  "tracks": [
+    {
+      "id": "v-main",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "video",
+          "asset": "bbb_av",
+          "layer": 0,
+          "speed": 1.0,
+          "reverse": false,
+          "fade_in": 150,
+          "timeline": {"start": 0, "end": 4000},
+          "source": {"in": 0, "out": 4000}
+        },
+        {
+          "type": "video",
+          "asset": "bbb_av",
+          "layer": 0,
+          "speed": 1.5,
+          "reverse": false,
+          "timeline": {"start": 4000, "end": 7000},
+          "source": {"in": 4000, "out": 8500}
+        },
+        {
+          "type": "video",
+          "asset": "bbb_av",
+          "layer": 0,
+          "speed": 1.0,
+          "reverse": true,
+          "fade_out": 300,
+          "timeline": {"start": 7000, "end": 11000},
+          "source": {"in": 1000, "out": 5000}
+        }
+      ]
+    },
+    {
+      "id": "v-pip-muted",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "video",
+          "asset": "sintel",
+          "layer": 1,
+          "volume": 0,
+          "reverse": false,
+          "timeline": {"start": 1000, "end": 9000},
+          "source": {"in": 0, "out": 8000},
+          "attachments": [
+            {"type": "transform", "scale": {"x": 0.35, "y": 0.35}, "translate": {"x": 0.62, "y": 0.05}}
+          ]
+        }
+      ]
+    }
+  ]
+}

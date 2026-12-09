@@ -7,7 +7,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/hal/mock/mock_backends.hpp"
 #include "mediaflow/hal/renderer.hpp"
 #include "mediaflow/pipeline/upload_stage.hpp"
@@ -21,14 +21,14 @@ namespace hal = mediaflow::hal;
 using mediaflow::pipeline::UploadConfig;
 using mediaflow::pipeline::UploadStage;
 
-class FrameSourceStage final : public core::Stage {
+class FrameSourceStage final : public core::VideoStage {
  public:
   FrameSourceStage(core::Executor& executor, core::FrameRef frame)
-      : Stage("frame-source", executor), frame_(std::move(frame)) {}
+      : core::VideoStage("frame-source", executor), frame_(std::move(frame)) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
-    co_return core::StageResult::success(frame_);
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
+    co_return core::VideoResult::success(frame_);
   }
 
  private:
@@ -61,19 +61,19 @@ TEST(UploadStage, ImportsTextureWithoutCopyingFrame) {
   const core::FrameRef source_frame{std::move(handle)};
   const void* source_payload = source_frame.payload();
 
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& source = builder.add_stage<FrameSourceStage>(executor, source_frame);
   auto& upload = builder.add_stage<UploadStage>("upload", executor, context,
                                                 make_config(hal::TextureKind::platform_buffer));
   ASSERT_EQ(builder.connect(source, upload), core::FlowError::none);
   ASSERT_EQ(builder.set_output(upload), core::FlowError::none);
 
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
   ASSERT_TRUE(built.ok());
 
-  core::Token token;
-  token.epoch = 1;
-  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  core::VideoToken token;
+  token.context.epoch = 1;
+  const core::VideoResult result = core::sync_wait(built.flow.execute(token));
   ASSERT_EQ(result.status, core::StageStatus::ok);
   ASSERT_TRUE(result.frame.valid());
 
@@ -105,24 +105,24 @@ TEST(UploadStage, ImportedTextureKeepsSourceAliveAfterFlowDestroyed) {
       hal::mediaflow_hal_create_mock_renderer(std::chrono::milliseconds(1));
   hal::IGpuContext& context = renderer->context();
   core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4), 0);
-  core::StageResult result;
+  core::VideoResult result;
   const void* source_payload = nullptr;
 
   {
     core::FrameRef source_frame{bytes.acquire()};
     ASSERT_TRUE(source_frame.valid());
     source_payload = source_frame.payload();
-    core::FlowBuilder builder;
+    core::VideoFlowBuilder builder;
     auto& source = builder.add_stage<FrameSourceStage>(executor, std::move(source_frame));
     auto& upload = builder.add_stage<UploadStage>(
         "upload", executor, context, make_config(hal::TextureKind::platform_buffer));
     ASSERT_EQ(builder.connect(source, upload), core::FlowError::none);
     ASSERT_EQ(builder.set_output(upload), core::FlowError::none);
-    core::FlowBuildResult built = builder.build();
+    core::VideoFlowBuildResult built = builder.build();
     ASSERT_TRUE(built.ok());
 
-    core::Token token;
-    token.epoch = 1;
+    core::VideoToken token;
+    token.context.epoch = 1;
     result = core::sync_wait(built.flow.execute(token));
   }
 
@@ -143,19 +143,19 @@ TEST(UploadStage, ReportsFailureWhenImportPathUnsupported) {
   core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4));
   const core::FrameRef source_frame{bytes.acquire()};
 
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& source = builder.add_stage<FrameSourceStage>(executor, source_frame);
   auto& upload = builder.add_stage<UploadStage>("upload", executor, context,
                                                 make_config(hal::TextureKind::cpu_buffer));
   ASSERT_EQ(builder.connect(source, upload), core::FlowError::none);
   ASSERT_EQ(builder.set_output(upload), core::FlowError::none);
 
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
   ASSERT_TRUE(built.ok());
 
-  core::Token token;
-  token.epoch = 1;
-  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  core::VideoToken token;
+  token.context.epoch = 1;
+  const core::VideoResult result = core::sync_wait(built.flow.execute(token));
   EXPECT_EQ(result.status, core::StageStatus::failed);
   EXPECT_EQ(result.error, core::StageError::execution_failed);
   // 导入失败不静默拷贝：没有向纹理池取任何缓冲。

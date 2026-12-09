@@ -1,7 +1,7 @@
-# 具体阶段实现层：把 core 的 Stage 契约与 hal 的编解码接口装配起来。
+# 具体阶段实现层：把 core 的 BasicStage 契约与 hal 的编解码接口装配起来。
 #
 # 本层依赖 core + hal，反过来 hal 与 core 都不得依赖本层：
-#   - core   平台无关运行时（Stage / Token / 取消 / 时间线）
+#   - core   平台无关运行时（BasicStage / RequestContext / 取消 / 时间线）
 #   - hal    纯虚接口与描述结构（IVideoDecoder、EncodedPacket 等）
 #   - pipeline  连接二者的具体阶段（ScrubDecodeStage、DemuxStage 等）
 #

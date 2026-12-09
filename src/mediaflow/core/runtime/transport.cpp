@@ -10,32 +10,43 @@ namespace mediaflow::core {
 
 Transport::Transport(SerialExecutor& executor) noexcept : executor_(executor) {}
 
-Task<TransportSnapshot> Transport::play() {
+Task<TransportSnapshot> Transport::play(TimePoint at) {
   co_await schedule_on(executor_);
-  state_ = TransportState::playing;
-  co_return snapshot_unlocked();
+  if (state_ != TransportState::playing) {
+    state_ = TransportState::playing;
+    // 从当前冻结的播放头重新锚定；resume 不产生新 epoch。
+    anchor_now_ = at;
+    anchored_ = true;
+  }
+  co_return snapshot_at(at);
 }
 
-Task<TransportSnapshot> Transport::pause() {
+Task<TransportSnapshot> Transport::pause(TimePoint at) {
   co_await schedule_on(executor_);
   if (state_ == TransportState::playing) {
+    // 在 at 处结算，之后位置冻结不再随墙钟前进。
+    playhead_ = position_at(at);
+    subnanoseconds_ = 0;
+    anchored_ = false;
     state_ = TransportState::paused;
   }
-  co_return snapshot_unlocked();
+  co_return snapshot_at(at);
 }
 
-Task<TransportSnapshot> Transport::stop(TokenAdmission& admission) {
+Task<TransportSnapshot> Transport::stop(TokenAdmission& admission, TimePoint at) {
   co_await schedule_on(executor_);
   if (state_ != TransportState::stopped) {
-    state_ = TransportState::stopped;
+    playhead_ = position_at(at);
     subnanoseconds_ = 0;
+    anchored_ = false;
+    state_ = TransportState::stopped;
     epochs_.seek(admission);
   }
-  co_return snapshot_unlocked();
+  co_return snapshot_at(at);
 }
 
 Task<Expected<TransportSnapshot>> Transport::seek(std::chrono::nanoseconds position,
-                                                  TokenAdmission& admission) {
+                                                  TokenAdmission& admission, TimePoint at) {
   co_await schedule_on(executor_);
   if (position < std::chrono::nanoseconds::zero()) {
     co_return ErrorCode::invalid_argument;
@@ -43,24 +54,36 @@ Task<Expected<TransportSnapshot>> Transport::seek(std::chrono::nanoseconds posit
 
   playhead_ = position;
   subnanoseconds_ = 0;
+  if (state_ == TransportState::playing) {
+    anchor_now_ = at;
+    anchored_ = true;
+  } else {
+    anchored_ = false;
+  }
   epochs_.seek(admission);
-  co_return snapshot_unlocked();
+  co_return snapshot_at(at);
 }
 
-Task<Expected<TransportSnapshot>> Transport::set_speed(double speed,
-                                                       TokenAdmission& admission) {
+Task<Expected<TransportSnapshot>> Transport::set_speed(double speed, TokenAdmission& admission,
+                                                       TimePoint at) {
   co_await schedule_on(executor_);
   if (!std::isfinite(speed) || speed <= 0) {
     co_return ErrorCode::invalid_argument;
   }
   if (speed == speed_) {
-    co_return snapshot_unlocked();
+    co_return snapshot_at(at);
   }
 
-  speed_ = speed;
+  // 先按旧速率结算到 at，再以新速率重锚，避免变速点前后重复计时。
+  playhead_ = position_at(at);
   subnanoseconds_ = 0;
+  speed_ = speed;
+  if (state_ == TransportState::playing) {
+    anchor_now_ = at;
+    anchored_ = true;
+  }
   epochs_.seek(admission);
-  co_return snapshot_unlocked();
+  co_return snapshot_at(at);
 }
 
 Task<TransportSnapshot> Transport::advance(std::chrono::nanoseconds elapsed) {
@@ -71,17 +94,40 @@ Task<TransportSnapshot> Transport::advance(std::chrono::nanoseconds elapsed) {
     const auto whole = static_cast<std::chrono::nanoseconds::rep>(scaled);
     playhead_ += std::chrono::nanoseconds{whole};
     subnanoseconds_ = scaled - whole;
+    // 名义推进后重锚，随后的位置查询不会再把同一段墙钟时间算一次。
+    if (anchored_) {
+      anchor_now_ = now();
+    }
   }
-  co_return snapshot_unlocked();
+  co_return snapshot_at(now());
 }
 
-Task<TransportSnapshot> Transport::snapshot() const {
+Task<TransportSnapshot> Transport::position(TimePoint at) const {
   co_await schedule_on(executor_);
-  co_return snapshot_unlocked();
+  co_return snapshot_at(at);
 }
 
-TransportSnapshot Transport::snapshot_unlocked() const noexcept {
-  return TransportSnapshot{playhead_, speed_, epochs_.current(), state_};
+Task<TransportSnapshot> Transport::snapshot(TimePoint at) const {
+  co_await schedule_on(executor_);
+  co_return snapshot_at(at);
+}
+
+std::chrono::nanoseconds Transport::position_at(TimePoint at) const noexcept {
+  if (state_ != TransportState::playing || !anchored_) {
+    return playhead_;
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(at - anchor_now_);
+  if (elapsed <= std::chrono::nanoseconds::zero()) {
+    return playhead_;
+  }
+  const long double scaled =
+      static_cast<long double>(elapsed.count()) * speed_ + subnanoseconds_;
+  const auto whole = static_cast<std::chrono::nanoseconds::rep>(scaled);
+  return playhead_ + std::chrono::nanoseconds{whole};
+}
+
+TransportSnapshot Transport::snapshot_at(TimePoint at) const noexcept {
+  return TransportSnapshot{position_at(at), speed_, epochs_.current(), state_};
 }
 
 }  // namespace mediaflow::core

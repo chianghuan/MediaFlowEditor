@@ -14,6 +14,10 @@
 #include "mediaflow/core/runtime/transport.hpp"
 #include "mediaflow/editor/content.hpp"
 
+namespace mediaflow::hal {
+class IAudioOutput;
+}  // namespace mediaflow::hal
+
 namespace mediaflow::editor {
 
 class EditorRuntime;
@@ -33,7 +37,7 @@ class MediaFlowPlayer {
   core::Status stop();
   core::Status set_loop(bool enabled);
 
-  // 音频占位：本轮不实现音频，调用成功且不影响播放状态。
+  // 音量与静音控制：影响后续 AudioRequest 的混音增益，不改变播放状态或代次。
   core::Status set_volume(float volume);
   core::Status set_mute(bool mute);
 
@@ -49,9 +53,9 @@ class MediaFlowPlayer {
   explicit MediaFlowPlayer(std::unique_ptr<Impl> impl);
 
   // 由编辑器在绑定输出面时调用：编译首张图并启动驱动线程。
-  static core::Expected<std::unique_ptr<MediaFlowPlayer>> create(EditorRuntime& runtime,
-                                                                 VideoSurface& surface,
-                                                                 PlayerContent content);
+  static core::Expected<std::unique_ptr<MediaFlowPlayer>> create(
+      EditorRuntime& runtime, VideoSurface& surface, PlayerContent content,
+      hal::IAudioOutput* audio_output = nullptr);
 
   // 由编辑器在停止态下按新草稿增量重建；失败时保持旧内容。
   core::Status rebuild(PlayerContent content);

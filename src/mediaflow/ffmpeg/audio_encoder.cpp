@@ -44,7 +44,7 @@ class AudioEncoder::Impl {
   explicit Impl(AudioEncoderOptions options) : options_(std::move(options)) {}
   ~Impl() { close(); }
 
-  core::Status configure(const AudioEncoderConfig& config, const core::Token& token) {
+  core::Status configure(const AudioEncoderConfig& config, const core::TokenContext& context) {
     close();
     if (config.sample_rate == 0 || config.channel_count == 0 || config.bitrate == 0 ||
         config.sample_rate > static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
@@ -76,7 +76,7 @@ class AudioEncoder::Impl {
 
     const int opened = avcodec_open2(context_, codec, nullptr);
     if (opened < 0) {
-      log_error("avcodec_open2", opened, token);
+      log_error("avcodec_open2", opened, context);
       close();
       return core::ErrorCode::audio_encode_config_unsupported;
     }
@@ -112,7 +112,7 @@ class AudioEncoder::Impl {
   }
 
   core::Status submit(std::span<const float> samples, std::size_t frames,
-                      const core::Token& token) {
+                      const core::TokenContext& context) {
     if (!configured_) {
       return core::ErrorCode::not_ready;
     }
@@ -131,7 +131,7 @@ class AudioEncoder::Impl {
           std::min(frames - consumed, static_cast<std::size_t>(context_->frame_size));
       const core::Status sent = send_chunk(
           samples.subspan(consumed * config_.channel_count, chunk * config_.channel_count), chunk,
-          token);
+          context);
       if (!sent.ok()) {
         return sent;
       }
@@ -140,12 +140,12 @@ class AudioEncoder::Impl {
     return {};
   }
 
-  core::Expected<EncodedPacket> next_packet(const core::Token& token) {
+  core::Expected<EncodedPacket> next_packet(const core::TokenContext& context) {
     if (!configured_) {
       return core::ErrorCode::not_ready;
     }
     if (packets_.empty()) {
-      const core::Status received = receive_available(token);
+      const core::Status received = receive_available(context);
       if (!received.ok()) {
         return received.error();
       }
@@ -158,7 +158,7 @@ class AudioEncoder::Impl {
     return flushed_ ? core::ErrorCode::container_eof : core::ErrorCode::not_ready;
   }
 
-  core::Status flush(const core::Token& token) {
+  core::Status flush(const core::TokenContext& context) {
     if (!configured_) {
       return core::ErrorCode::not_ready;
     }
@@ -168,28 +168,28 @@ class AudioEncoder::Impl {
     for (;;) {
       const int sent = avcodec_send_frame(context_, nullptr);
       if (sent == AVERROR(EAGAIN)) {
-        const core::Status received = receive_available(token);
+        const core::Status received = receive_available(context);
         if (!received.ok()) {
           return received;
         }
         continue;
       }
       if (sent < 0 && sent != AVERROR_EOF) {
-        log_error("avcodec_send_frame(flush)", sent, token);
+        log_error("avcodec_send_frame(flush)", sent, context);
         return core::ErrorCode::audio_encode_failed;
       }
       break;
     }
     flushed_ = true;
-    return receive_available(token);
+    return receive_available(context);
   }
 
-  core::Status reset(const core::Token& token) noexcept {
+  core::Status reset(const core::TokenContext& context) noexcept {
     if (!configured_) {
       return core::ErrorCode::not_ready;
     }
     const AudioEncoderConfig config = config_;
-    return configure(config, token);
+    return configure(config, context);
   }
 
   void close() noexcept {
@@ -220,7 +220,7 @@ class AudioEncoder::Impl {
 
  private:
   core::Status send_chunk(std::span<const float> samples, std::size_t frames,
-                          const core::Token& token) {
+                          const core::TokenContext& context) {
     av_frame_unref(frame_);
     frame_->format = AV_SAMPLE_FMT_FLTP;
     frame_->sample_rate = context_->sample_rate;
@@ -228,12 +228,12 @@ class AudioEncoder::Impl {
     frame_->pts = static_cast<std::int64_t>(submitted_samples_);
     const int layout = av_channel_layout_copy(&frame_->ch_layout, &context_->ch_layout);
     if (layout < 0) {
-      log_error("av_channel_layout_copy", layout, token);
+      log_error("av_channel_layout_copy", layout, context);
       return core::ErrorCode::audio_encode_failed;
     }
     const int allocated = av_frame_get_buffer(frame_, 0);
     if (allocated < 0) {
-      log_error("av_frame_get_buffer", allocated, token);
+      log_error("av_frame_get_buffer", allocated, context);
       return core::ErrorCode::audio_encode_failed;
     }
 
@@ -248,14 +248,14 @@ class AudioEncoder::Impl {
     for (;;) {
       const int sent = avcodec_send_frame(context_, frame_);
       if (sent == AVERROR(EAGAIN)) {
-        const core::Status received = receive_available(token);
+        const core::Status received = receive_available(context);
         if (!received.ok()) {
           return received;
         }
         continue;
       }
       if (sent < 0) {
-        log_error("avcodec_send_frame", sent, token);
+        log_error("avcodec_send_frame", sent, context);
         av_frame_unref(frame_);
         return core::ErrorCode::audio_encode_failed;
       }
@@ -263,17 +263,17 @@ class AudioEncoder::Impl {
     }
     submitted_samples_ += frames;
     av_frame_unref(frame_);
-    return receive_available(token);
+    return receive_available(context);
   }
 
-  core::Status receive_available(const core::Token& token) {
+  core::Status receive_available(const core::TokenContext& context) {
     for (;;) {
       const int received = avcodec_receive_packet(context_, packet_);
       if (received == AVERROR(EAGAIN) || received == AVERROR_EOF) {
         return {};
       }
       if (received < 0) {
-        log_error("avcodec_receive_packet", received, token);
+        log_error("avcodec_receive_packet", received, context);
         return core::ErrorCode::audio_encode_failed;
       }
 
@@ -292,8 +292,8 @@ class AudioEncoder::Impl {
     }
   }
 
-  void log_error(const char* operation, int error, const core::Token& token) const {
-    options_.tracer.logf(core::LogLevel::error, core::TraceContext::from_token(token),
+  void log_error(const char* operation, int error, const core::TokenContext& context) const {
+    options_.tracer.logf(core::LogLevel::error, core::TraceContext::from_context(context),
                          "audio encode: %s failed: %s", operation, error_text(error).c_str());
   }
 
@@ -315,8 +315,8 @@ AudioEncoder::AudioEncoder(AudioEncoderOptions options)
 AudioEncoder::~AudioEncoder() = default;
 
 core::Status AudioEncoder::configure(const AudioEncoderConfig& config,
-                                     const core::Token& token) {
-  return impl_->configure(config, token);
+                                     const core::TokenContext& context) {
+  return impl_->configure(config, context);
 }
 
 core::Expected<hal::AudioStreamParams> AudioEncoder::stream_params() const {
@@ -324,18 +324,18 @@ core::Expected<hal::AudioStreamParams> AudioEncoder::stream_params() const {
 }
 
 core::Status AudioEncoder::submit(std::span<const float> samples, std::size_t frames,
-                                  const core::Token& token) {
-  return impl_->submit(samples, frames, token);
+                                  const core::TokenContext& context) {
+  return impl_->submit(samples, frames, context);
 }
 
-core::Expected<EncodedPacket> AudioEncoder::next_packet(const core::Token& token) {
-  return impl_->next_packet(token);
+core::Expected<EncodedPacket> AudioEncoder::next_packet(const core::TokenContext& context) {
+  return impl_->next_packet(context);
 }
 
-core::Status AudioEncoder::flush(const core::Token& token) { return impl_->flush(token); }
+core::Status AudioEncoder::flush(const core::TokenContext& context) { return impl_->flush(context); }
 
-core::Status AudioEncoder::reset(const core::Token& token) noexcept {
-  return impl_->reset(token);
+core::Status AudioEncoder::reset(const core::TokenContext& context) noexcept {
+  return impl_->reset(context);
 }
 
 void AudioEncoder::close() noexcept { impl_->close(); }

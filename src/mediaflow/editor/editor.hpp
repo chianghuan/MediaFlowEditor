@@ -19,9 +19,14 @@
 
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/effect_params.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
+#include "mediaflow/core/trace/metrics.hpp"
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/content.hpp"
+
+namespace mediaflow::hal {
+class IAudioOutput;
+}  // namespace mediaflow::hal
 
 namespace mediaflow::editor {
 
@@ -67,9 +72,9 @@ class MediaFlowEditor {
   core::EffectParamsVersion& effect_params() noexcept;
   const core::EffectParamsVersion& effect_params() const noexcept;
 
-  // 绑定输出面并创建唯一的播控面板。未加载草稿或已绑定时返回错误。
-  // 输出面必须比编辑器（进而比播放器）存活更久。
-  core::Status attach_surface(VideoSurface& surface);
+  // 绑定输出面（以及可选的音频输出设备）并创建唯一的播控面板。未加载草稿或已绑定时返回错误。
+  // 输出面与音频输出设备必须比编辑器（进而比播放器）存活更久。
+  core::Status attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr);
 
   // 停止驱动、等待在途工作、调用输出面拆除回调并销毁图。未绑定时为空操作。
   core::Status detach_surface();
@@ -85,6 +90,10 @@ class MediaFlowEditor {
     assert(player_ != nullptr);
     return *player_;
   }
+
+  // 宿主注入可观测性采集器：非空时所有 stage 自动打点；必须在 attach_surface
+  // 之前设置（或在 detach 后重建图之前），下次 compile 时透传到 Flow。
+  void set_metrics(core::Metrics* metrics) noexcept;
 
  private:
   explicit MediaFlowEditor(EditorConfig config);

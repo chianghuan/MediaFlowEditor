@@ -7,13 +7,13 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::StageError;
-using core::StageResult;
+using core::VideoResult;
 using core::StageStatus;
 
 }  // namespace
 
 MuxerStage::MuxerStage(std::string_view name, core::Executor& executor, hal::IMuxer& muxer)
-    : Stage(name, executor), muxer_(muxer) {}
+    : core::VideoStage(name, executor), muxer_(muxer) {}
 
 core::Status MuxerStage::finish() {
   if (finished_) {
@@ -24,32 +24,32 @@ core::Status MuxerStage::finish() {
   return status;
 }
 
-core::Task<StageResult> MuxerStage::on_execute(const core::Token& token) {
+core::Task<VideoResult> MuxerStage::on_execute(const core::VideoToken& token) {
   if (inputs().size() != 1) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
-  StageResult upstream = co_await execute_input(0, token);
+  VideoResult upstream = co_await execute_input(0, token);
   if (upstream.status != StageStatus::ok) {
     co_return upstream;
   }
   if (!upstream.frame.valid()) {
-    co_return StageResult::missing();
+    co_return VideoResult::missing();
   }
 
   const auto* payload = upstream.frame.as<EncodedPacketFrame>();
   if (payload == nullptr) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
   if (!muxer_.submit_packet(payload->packet).ok()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
   ++submitted_;
 
-  co_return StageResult::success(std::move(upstream.frame));
+  co_return VideoResult::success(std::move(upstream.frame));
 }
 
 }  // namespace mediaflow::pipeline

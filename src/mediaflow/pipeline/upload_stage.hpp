@@ -11,7 +11,7 @@
 
 #include <string_view>
 
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/hal/renderer.hpp"
 
 namespace mediaflow::pipeline {
@@ -24,7 +24,7 @@ struct UploadConfig {
   hal::TextureKind input_kind = hal::TextureKind::platform_buffer;
 };
 
-class UploadStage final : public core::Stage {
+class UploadStage final : public core::VideoStage {
  public:
   UploadStage(std::string_view name, core::Executor& executor, hal::IGpuContext& context,
               UploadConfig config);
@@ -36,7 +36,7 @@ class UploadStage final : public core::Stage {
   const UploadConfig& config() const noexcept { return config_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   hal::IGpuContext& context_;

@@ -11,13 +11,13 @@
 #include <cstddef>
 #include <string_view>
 
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/hal/muxer.hpp"
 #include "mediaflow/pipeline/video_encode_stage.hpp"
 
 namespace mediaflow::pipeline {
 
-class MuxerStage final : public core::Stage {
+class MuxerStage final : public core::VideoStage {
  public:
   MuxerStage(std::string_view name, core::Executor& executor, hal::IMuxer& muxer);
   ~MuxerStage() override = default;
@@ -30,7 +30,7 @@ class MuxerStage final : public core::Stage {
   std::size_t submitted() const noexcept { return submitted_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   hal::IMuxer& muxer_;

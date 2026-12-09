@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/ffmpeg/multi_stream_reader.hpp"
 #include "mediaflow/ffmpeg/soft_audio_decoder.hpp"
 #include "support/test_framework.hpp"
@@ -17,7 +17,7 @@
 namespace {
 
 using mediaflow::core::ErrorCode;
-using mediaflow::core::Token;
+using mediaflow::core::TokenContext;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftAudioDecoder;
 using mediaflow::ffmpeg::MultiStreamReader;
@@ -96,7 +96,7 @@ TEST(SoftAudioDecoder, SubmitRequiresConfigureAndAudioPackets) {
             ErrorCode::invalid_argument);
 
   // 未提交任何包时没有可输出数据，也不得阻塞。
-  auto block = mediaflow::core::sync_wait(decoder.retrieve(Token{}));
+  auto block = mediaflow::core::sync_wait(decoder.retrieve(TokenContext{}));
   EXPECT_EQ(block.error(), ErrorCode::not_ready);
 }
 
@@ -112,7 +112,7 @@ TEST(SoftAudioDecoder, FlushDropsQueuedPackets) {
                   .ok());
   ASSERT_TRUE(decoder.flush().ok());
 
-  auto block = mediaflow::core::sync_wait(decoder.retrieve(Token{}));
+  auto block = mediaflow::core::sync_wait(decoder.retrieve(TokenContext{}));
   EXPECT_EQ(block.error(), ErrorCode::not_ready);
 }
 
@@ -158,7 +158,7 @@ TEST(SoftAudioDecoder, DecodesContainerAudioToPlanarF32) {
     submitted.push_back(packet);
     ASSERT_TRUE(decoder.submit_packet(packet).ok());
     for (;;) {
-      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(Token{}));
+      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(TokenContext{}));
       if (!decoded) {
         break;
       }

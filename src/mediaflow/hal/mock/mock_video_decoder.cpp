@@ -49,7 +49,7 @@ class MockVideoDecoder final : public IVideoDecoder {
     return {};
   }
 
-  core::Task<core::Expected<DecodedFrame>> retrieve(const core::Token& token) override {
+  core::Task<core::Expected<DecodedFrame>> retrieve(const core::VideoToken& token) override {
     // sync_wait 驱动：mock 不挂起，直接产出结果。
     std::unique_lock<std::mutex> lock(mutex_);
     if (!configured_) {

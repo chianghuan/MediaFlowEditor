@@ -25,6 +25,7 @@ using mediaflow::hal::StreamKind;
 using mediaflow::pipeline::IEncodedPacketSource;
 using mediaflow::pipeline::PacketPrefetcher;
 using mediaflow::pipeline::SourcePacket;
+using mediaflow::pipeline::SourceReadContext;
 
 std::chrono::nanoseconds ms(std::int64_t value) {
   return std::chrono::milliseconds(value);
@@ -43,10 +44,11 @@ class OrderedSource final : public IEncodedPacketSource {
  public:
   explicit OrderedSource(std::vector<std::int64_t> pts_ms) : pts_(std::move(pts_ms)) {}
 
-  core::Expected<SourcePacket> next(StreamKind /*kind*/) override {
+  core::Expected<SourcePacket> next(const SourceReadContext& context, StreamKind /*kind*/) override {
     {
       std::lock_guard<std::mutex> lock(thread_mutex_);
       last_thread_ = std::this_thread::get_id();
+      last_context_ = context;
     }
     if (index_ >= pts_.size()) {
       return ErrorCode::container_eof;
@@ -54,9 +56,10 @@ class OrderedSource final : public IEncodedPacketSource {
     return make_packet(pts_[index_++]);
   }
 
-  core::Status seek(std::chrono::nanoseconds timeline_ts) override {
+  core::Status seek(const SourceReadContext& context, std::chrono::nanoseconds timeline_ts) override {
     ++seek_calls;
     last_seek = timeline_ts;
+    last_seek_context = context;
     index_ = 0;
     while (index_ < pts_.size() && ms(pts_[index_]) < timeline_ts) {
       ++index_;
@@ -64,7 +67,7 @@ class OrderedSource final : public IEncodedPacketSource {
     return {};
   }
 
-  core::Status flush() override {
+  core::Status flush(const SourceReadContext& /*context*/) override {
     ++flush_calls;
     return {};
   }
@@ -74,15 +77,69 @@ class OrderedSource final : public IEncodedPacketSource {
     return last_thread_;
   }
 
+  SourceReadContext last_context() {
+    std::lock_guard<std::mutex> lock(thread_mutex_);
+    return last_context_;
+  }
+
   int seek_calls = 0;
   int flush_calls = 0;
   std::chrono::nanoseconds last_seek{0};
+  SourceReadContext last_seek_context{};
 
  private:
   std::vector<std::int64_t> pts_;
   std::size_t index_ = 0;
   std::mutex thread_mutex_;
   std::thread::id last_thread_;
+  SourceReadContext last_context_{};
+};
+
+// 阻塞源：读请求先登记上下文，由测试放行后才返回，用来观察在途读的归属代次。
+class BlockingSource final : public IEncodedPacketSource {
+ public:
+  core::Expected<SourcePacket> next(const SourceReadContext& context,
+                                    StreamKind /*kind*/) override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    contexts_.push_back(context);
+    entered_cv_.notify_all();
+    release_cv_.wait(lock, [this] { return released_; });
+    if (delivered_ >= 8) {
+      return ErrorCode::container_eof;
+    }
+    return make_packet(10 * delivered_++);
+  }
+
+  core::Status seek(const SourceReadContext& /*context*/,
+                    std::chrono::nanoseconds /*timeline_ts*/) override {
+    return {};
+  }
+
+  core::Status flush(const SourceReadContext& /*context*/) override { return {}; }
+
+  void wait_calls(std::size_t count) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    entered_cv_.wait(lock, [&] { return contexts_.size() >= count; });
+  }
+
+  void release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    released_ = true;
+    release_cv_.notify_all();
+  }
+
+  std::vector<SourceReadContext> contexts() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return contexts_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable entered_cv_;
+  std::condition_variable release_cv_;
+  bool released_ = false;
+  int delivered_ = 0;
+  std::vector<SourceReadContext> contexts_;
 };
 
 }  // namespace
@@ -195,6 +252,56 @@ TEST(PacketPrefetcher, ReadsRunOnIoExecutorNotConsumerThread) {
   EXPECT_TRUE(source.last_thread() != caller);
 
   // 析构前等在途读全部结束，避免 IO 线程继续访问已销毁的 source。
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (prefetch.in_flight() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(prefetch.in_flight(), 0u);
+}
+
+TEST(PacketPrefetcher, SetEpochDropsInFlightReadAndRebindsContext) {
+  BlockingSource source;
+  core::ThreadPoolExecutor io_pool(1, "prefetchEpochIo");
+  core::InlineExecutor consumer;
+  PacketPrefetcher prefetch(source, io_pool, consumer,
+                            PacketPrefetcher::Config{StreamKind::video, 1,
+                                                     SourceReadContext{7, 0}});
+
+  std::mutex mutex;
+  std::condition_variable done_cv;
+  bool done = false;
+  std::int64_t received = -1;
+
+  (void)core::spawn([&]() -> core::Task<void> {
+    core::Expected<SourcePacket> packet = co_await prefetch.next();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      received = packet ? packet.value().packet.pts.count() : -1;
+      done = true;
+    }
+    done_cv.notify_one();
+  }());
+
+  // 第一次读已在源内阻塞；发布新代次后旧读结果必须作废。
+  source.wait_calls(1);
+  prefetch.set_epoch(5);
+  source.release();
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; }));
+    // 旧读的 pts 0 被丢弃，交付的是新代次读到的那一包。
+    EXPECT_EQ(received, ms(10).count());
+  }
+
+  // 请求时与完成时的代次都参与校验：旧事务没有重新入队，新事务使用新代次。
+  const std::vector<SourceReadContext> contexts = source.contexts();
+  ASSERT_TRUE(contexts.size() >= 2);
+  EXPECT_EQ(contexts[0].consumer, 7u);
+  EXPECT_EQ(contexts[0].epoch, 0u);
+  EXPECT_EQ(contexts[1].epoch, 5u);
+  EXPECT_TRUE(prefetch.cached() <= 1u);
+
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   while (prefetch.in_flight() != 0 && std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));

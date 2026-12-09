@@ -1,6 +1,6 @@
 ## Context
 
-见 `proposal.md` 的 Why。本 change 依赖 `video-flow` 已落地的 `BasicStage/BasicFlow/BasicFlowCompiler`、`RequestContext`、SourceRuntimeRegistry/SourceGate 和 FlowEpochBarrier，不再复制公共 DAG 或按 TrackId 打开 reader。
+见 `proposal.md` 的 Why。本 change 依赖 `video-flow` 已落地的 `BasicStage/BasicFlow/BasicFlowCompiler`、`TokenContext`、SourceRuntimeRegistry/SourceGate 和 FlowEpochBarrier，不再复制公共 DAG 或按 TrackId 打开 reader。
 
 核心继续遵循 C++20、平台无关和协程异步 IO/解码；FFmpeg 只进入 `ffmpeg/` 及适配实现，Windows SDK 只进入 Windows 音频后端。音频的实时约束与视频不同：协程图只能在预渲染/离线程运行，设备回调只读无锁缓冲。
 
@@ -15,7 +15,7 @@
 
 **Non-Goals:**
 
-- 不实现 AVSyncController 的误差分级调度（属 playback-sync），只提供延迟与修正手段。
+- 不实现音画同步的主从切换与误差分级调度（该口径已随 `playback-sync` 归档作废），只提供统一时间线时钟契约、延迟聚合与重采样修正手段。
 - 不实现 AAC 编码、MuxStage 或导出交错（属 audio-export）。
 - 不实现系统音频解码器、全局倒退播放、超长素材无限缓存或参数自动化框架。
 - 不让实时回调执行 DAG、FFmpeg、堆分配、锁、等待或日志。
@@ -26,7 +26,7 @@
 
 ```cpp
 struct AudioRequest {
-  core::RequestContext context;
+  core::TokenContext context;
   SampleRange timeline_range;
   AudioFormat output_format;
   std::vector<AudioClipRequest> clips;
@@ -110,7 +110,9 @@ mute/solo 是请求中的时间线区间语义：被静音轨可跳过解码/效
 
 `audio_schedule(T) = T - (device_latency + effect_latency)`
 
-离线路径按效果延迟预卷并裁剪尾部，保证输出总长度不变。AVSyncController 后续消费聚合值和重采样微调能力；本 change 不实现漂移分级策略。
+`T` 取自统一时间线时钟（D11），按呈现时刻对齐。
+
+离线路径按效果延迟预卷并裁剪尾部，保证输出总长度不变。漂移的测量与重采样执行在本 change（D11）；不再采用误差分级修正或主从降级。
 
 ### D8: 草稿分流与 PlayerGraph/player 生命周期
 
@@ -136,6 +138,19 @@ DraftLoader 让音频 clip 与轨道类型进入统一 Timeline；PlayerContent 
 
 自动模式覆盖 DraftLoader、SourceRegistry、正向解码缓存、正放/倒放、TimeStretch、混音、ring 和 WASAPI，输出缓存字节、解码/push/nonzero/reverse、播放期容器读取、underrun、设备回调和错误统计。成功要求设备已启动、关键计数大于零且无错误；统计不代替人工听感。
 
+### D11: 统一时间线时钟——播放用墙钟，导出用名义时钟
+
+时间基准只有一个：`Transport` 的时间线位置。音频不是时间权威，显示刷新也不是。
+
+- **播放态**：`pos = (steady_now - anchor) × rate`，锚点在 play/resume/seek 时重置，暂停冻结；`rate` 只由用户变速改变。
+- **离线态**：`pos = ordinal / nominal_rate`，按样本或帧序号解析推进，不读墙钟、不做漂移修正。
+- **视频**：按 pos 选择最接近的帧，迟到则丢帧；VSync 只决定“何时画”，不定义时间。
+- **音频**：按 pos 计算所需样本区间并写入 ring；设备回调仍只读 ring（D4 不变）。
+- **漂移**：声卡晶振与墙钟的 ppm 偏差由 `AudioConvertStage` 的动态比率（libswresample compensation）吸收，修正幅度上限 ±0.3%，MUST NOT 触发 seek、epoch 递增或 Transport 速率变更；偏差由 ring 水位长期趋势估计。
+- **设备失效**：时间线继续推进，音频按欠载填静音，视频不受影响。
+
+本条取代 `playback-sync` D8 的“视频主时钟”口径。该 change 已归档：其 D8 标注为废弃、`AVSyncController` 与主从降级移出范围，`Transport` 只保留锚点与速率供本条兑现。
+
 ## Risks / Trade-offs
 
 - [共享 Source 多游标切换导致 IO 放大] → 继承 SourceGate lease 和事务指标；首个缓存切片避免播放期倒放切换，不以第二 reader 掩盖问题。
@@ -146,6 +161,7 @@ DraftLoader 让音频 clip 与轨道类型进入统一 Timeline；PlayerContent 
 - [预渲染水位不足造成欠载] → 预填设备延迟加抖动余量，区分冷启动/稳态欠载；回调不阻塞补偿。
 - [WASAPI 生命周期导致退出回调悬挂] → 设备线程统一拥有平台对象，close 唤醒并 join 后才释放上游资源。
 - [静音被误实现为跳轨] → 等长显式静音进入混音和离线输出，验证全静音仍有时长正确的样本流。
+- [固定时钟与旧“视频主时钟”口径冲突] → 已由 D11 明确取代；`playback-sync` 的 D8、需求与任务已回收并归档，两 change 的时钟口径一致。
 
 ## Migration Plan
 
@@ -153,4 +169,4 @@ DraftLoader 让音频 clip 与轨道类型进入统一 Timeline；PlayerContent 
 2. 按 source/decode/convert/time-stretch/effect/mix 顺序实现阶段，再接实时 ring、离线 Sink 和延迟聚合；每步运行对应单测。
 3. 修改草稿轨道类型和 PlayerGraph 双图装配，先以 Mock 设备验证 Source/epoch/生命周期，再接缓存倒放路径。
 4. 增加 Windows WASAPI 后端和真实 MP4 自动纵切片，完成全量回归与平台扫描。
-5. `playback-sync` 和 `audio-export` 随后接入，不在本 change 内提前实现其职责。回退时移除音频设备注入可保持纯视频运行，但含音频且声明需要输出的失败不得静默降级。
+5. `playback-sync` 已归档（Transport/CFR 时钟可用），`audio-export` 随后接入编码与封装，不在本 change 内提前实现其职责。回退时移除音频设备注入可保持纯视频运行，但含音频且声明需要输出的失败不得静默降级。

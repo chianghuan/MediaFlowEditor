@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "mediaflow/core/runtime/clock_source.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/runtime/token_admission.hpp"
 
 namespace mediaflow::core {
@@ -35,12 +35,18 @@ struct TokenPumpConfig {
   std::chrono::nanoseconds deadline_budget{0};
   // 会话取消视图；写入每个发放的 token，默认无取消源。
   CancelView cancel;
+  // 播放主时钟视图（非拥有）：注入后后半段 Stage 与 PreviewSinkStage 按主时钟节律消费。
+  const IMediaClock* media_clock = nullptr;
+  // 播放态严重迟到早停阈值；<= 0 表示关闭基于主时钟的过期跳过。
+  std::chrono::nanoseconds late_drop_threshold{0};
+  // 起泵预卷策略：false 为传统 capacity-1 预卷；true 为填满全部 capacity 槽位（空槽流水线模式）。
+  bool warmup_fill_all = false;
 };
 
 class TokenPump {
  public:
   // 下游接收 token 及其槽位租约；租约所有权随参数转移，由接收方负责释放。
-  using TokenIssuer = std::function<void(Token token, TokenAdmission::Slot slot)>;
+  using TokenIssuer = std::function<void(VideoToken request, TokenAdmission::Slot slot)>;
 
   TokenPump(TokenAdmission& admission, const ClockSource& clock, TokenIssuer issuer);
 
@@ -67,6 +73,17 @@ class TokenPump {
   // 更新后续 token 的取消视图；seek / 会话切换时由控制面调用。
   void set_cancel(CancelView cancel) noexcept { config_.cancel = cancel; }
 
+  // 跳到指定帧号：越过的帧计入 dropped，用于墙钟反演发现落后时的追帧。
+  void skip_to(TokenId index) noexcept;
+
+  // 暂停恢复：不重置 next_index_，沿暂停前已预填位置继续按空槽补发。
+  void resume() noexcept;
+
+  // 动态调整后续发放 token 的迟到早停阈值（如周期性置 0 发放保底必画帧）。
+  void set_late_drop_threshold(std::chrono::nanoseconds threshold) noexcept {
+    config_.late_drop_threshold = threshold;
+  }
+
   void stop() noexcept;
   bool running() const noexcept { return running_; }
 
@@ -77,7 +94,7 @@ class TokenPump {
  private:
   // 起泵并执行 warmup 预卷；调用方负责设置 config_ 与 next_index_。
   std::size_t begin_session();
-  Token make_token() const;
+  VideoToken make_token() const;
   bool issue_one();
 
   TokenAdmission& admission_;

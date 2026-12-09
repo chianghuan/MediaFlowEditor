@@ -1,0 +1,103 @@
+#pragma once
+
+// 视频图装配单元：按轨道建解码链，末端合成并接预览汇点。
+//
+// 读取策略：每条视频轨独占独立的视频 MultiStreamReader（仅订阅 video 流，音频流在
+// 容器层 AVDISCARD_ALL 丢弃），彻底消除多轨及音视频之间的游标争抢与 seek 读放大。
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "mediaflow/core/runtime/preview_sink_stage.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
+#include "mediaflow/editor/content.hpp"
+#include "mediaflow/editor/editor_runtime.hpp"
+#include "mediaflow/editor/epoch_barrier.hpp"
+#include "mediaflow/pipeline/video_frame.hpp"
+
+namespace mediaflow::ffmpeg {
+class MultiStreamReader;
+}  // namespace mediaflow::ffmpeg
+
+namespace mediaflow::pipeline {
+class DemuxStage;
+class IEncodedPacketSource;
+}  // namespace mediaflow::pipeline
+
+namespace mediaflow::editor {
+
+class VideoSurface;
+class TrackVideoPacketSource;
+
+// 单轨运行时：本链独占的容器读取器、取包器、Demux 与解码探测结果，跨重编译复用。
+// 地址稳定性由 std::map 的节点保证：解码配置持有指向 parameter_sets 的视图。
+struct TrackRuntime {
+  core::SourceId source = 0;
+  // 声明顺序：reader 先构造、后析构，保证 packets / demux 析构期间 reader 仍存活。
+  std::unique_ptr<ffmpeg::MultiStreamReader> reader;
+  std::unique_ptr<TrackVideoPacketSource> packets;
+  std::unique_ptr<pipeline::DemuxStage> demux;
+  std::vector<std::vector<std::uint8_t>> parameter_sets;
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  std::string codec_name;
+  // 探测得到的解码输出布局；decoded_width 为 0 表示尚未准备。
+  std::uint32_t decoded_width = 0;
+  std::uint32_t decoded_height = 0;
+  pipeline::PixelLayout pixel_layout = pipeline::PixelLayout::rgba8;
+
+  TrackRuntime();
+  ~TrackRuntime();
+  TrackRuntime(TrackRuntime&&) noexcept;
+  TrackRuntime& operator=(TrackRuntime&&) noexcept;
+};
+
+class VideoFlow final : public FlowEpochParticipant {
+ public:
+  VideoFlow(EditorRuntime& runtime, VideoSurface& surface);
+  ~VideoFlow() override;
+
+  VideoFlow(const VideoFlow&) = delete;
+  VideoFlow& operator=(const VideoFlow&) = delete;
+
+  // 首次构建或按内容结构增量重建；轨道链按 TrackId 复用。
+  core::VideoFlowUpdateResult compile(const PlayerContent& content);
+
+  // 控制面停止请求后调用；先拆阶段并收束预读 IO，再关闭各轨独占 Reader，可重复调用。
+  void shutdown() noexcept;
+
+  core::VideoFlow& flow() noexcept { return compiler_->flow(); }
+  core::PreviewSinkStage* sink() const noexcept { return sink_; }
+
+  // ---- FlowEpochParticipant -------------------------------------------
+  void quiesce(std::uint64_t epoch, std::chrono::nanoseconds target) override;
+  core::Status reset_local(std::uint64_t epoch, std::chrono::nanoseconds target) override;
+  void resume(std::uint64_t epoch) override;
+
+  // 新代次落点经时间线解析到各活动视频轨，每轨独立打断在途读并定位自己的 Reader。
+  core::Status position_sources(std::uint64_t epoch, std::chrono::nanoseconds target);
+
+ private:
+  core::VideoStage* create_chain(core::VideoFlowBuilder& builder, core::TrackId track);
+  core::VideoStage* create_compositor(core::VideoFlowBuilder& builder,
+                                      const std::vector<core::TrackId>& tracks);
+  core::VideoStage* create_sink(core::VideoFlowBuilder& builder, core::VideoStage& compositor);
+
+  // 为本轨打开独占视频 Reader 并探测解码输出布局；成功后可重复调用。
+  core::Status prepare_track(TrackRuntime& runtime, core::TrackId track, core::SourceId source,
+                             const SourceEntry& entry);
+
+  EditorRuntime& runtime_;
+  VideoSurface& surface_;
+  // 内容快照：编译期建链与运行期 barrier 定位都需要解析轨道时刻。
+  PlayerContent content_snapshot_;
+  // 必须先于 compiler_ 声明：阶段析构时需要读取源仍然存活。
+  std::map<core::TrackId, TrackRuntime> tracks_;
+  std::unique_ptr<core::VideoFlowCompiler> compiler_;
+  core::PreviewSinkStage* sink_ = nullptr;
+};
+
+}  // namespace mediaflow::editor

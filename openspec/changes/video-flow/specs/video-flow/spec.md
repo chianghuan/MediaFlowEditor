@@ -44,11 +44,25 @@
 
 所有读取、定位与刷新 SHALL 经该 Source 的串行门控以事务执行，每次操作 SHALL 携带调用方 epoch 与逻辑游标。门控 MUST 防止并发直调和旧代次操作进入读取器，但 MUST NOT 把互斥锁本身视为代次失效机制。
 
+共享 Source 的缓存 SHALL 有界：门控按 Source 执行预算，压力下 MUST 背压或按声明策略处理，MUST NOT 让未被任何消费者订阅的流无界累积。Source 定位 SHALL 能打断在途阻塞读取，使 barrier 的定位事务有界返回。
+
 #### Scenario: 多轨引用同一素材
 
 - **WHEN** 两条视频轨与一条音频轨引用同一 SourceId
 - **THEN** 该播放器会话只打开一个容器读取器
 - **THEN** 各消费者按流类型取得数据，文件句柄数量不随轨道数增长
+
+#### Scenario: 预算压力
+
+- **WHEN** 某条流的数据持续未被消费者取走并达到该 Source 的预算
+- **THEN** 门控不再前移读取，而是报告暂时不可前进或按声明策略丢弃
+- **THEN** 未被订阅的流不会随播放时长无界占用内存
+
+#### Scenario: 阻塞读取被定位打断
+
+- **WHEN** barrier 需要对正在阻塞读取的 Source 执行定位
+- **THEN** 在途读取在有限时间内返回取消状态
+- **THEN** 定位/刷新随后执行一次，abort 复位后正常读取恢复
 
 #### Scenario: 旧代次读取被拒绝
 
@@ -76,6 +90,14 @@
 Transport SHALL 是播放会话 epoch 的唯一权威。seek 与 speed 突变 SHALL 先递增 epoch，再由跨图 barrier 协调所有已注册参与者：停止发放新请求、取消并收束旧请求、停顿音频预渲染、对每个共享 Source 执行一次定位/刷新事务、清理两图处理历史，全部完成后 MUST 才允许新 epoch 请求恢复。
 
 旧 epoch 的视频帧、音频样本、Source 数据和设备排队样本 MUST NOT 在新 epoch 输出。仅 mute/solo、音量或不改变读取位置与时间映射的参数更新 MUST NOT 伪造 seek epoch 或重建 Source。
+
+播放态视频请求的目标时刻 SHALL 由统一时间线位置解析：播放按单调墙钟推进并在 play/resume/seek 重锚，MUST NOT 以已处理帧数累加时间；位置落后时 SHALL 选择最接近该位置的帧并允许丢弃迟到帧，MUST NOT 因此回退位置、改写时间基准或递增 epoch。导出 SHALL 按时间线映射逐帧产出，不参与迟到丢弃。
+
+#### Scenario: 播放迟到追平
+
+- **WHEN** 播放中某帧处理耗时超过一个帧间隔
+- **THEN** 下一目标时刻仍按墙钟位置确定，跳过的时刻计入丢弃
+- **THEN** 不出现 seek、epoch 变化或时间基准回退
 
 #### Scenario: seek 原子生效
 

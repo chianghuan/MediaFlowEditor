@@ -160,7 +160,9 @@ Task<int> program_with_named_task() {
 
 现在第一次引入 Executor。`ThreadPoolExecutor pool(1)` 表示创建一个只有一条工作线程的线程池。
 
-由于任务会真正跑到另一条线程，不能再用 `sync_wait`。这个入门程序用 C++20 的 `std::latch` 让主线程等到任务通知完成。
+`sync_wait` 现在支持"等任意 Executor 上的任务完成"（语义同 `std::thread::join`），但这个入门程序特意用 C++20 的 `std::latch` 来展示 detached dispatch 和线程池的基本交互。两者都是合法的同步等待手段，区别是：
+- `sync_wait` 阻塞调用线程直到 Task 完成，写起来最简洁，但**如果在单线程池的唯一工作线程上调用 sync_wait 等待本线程应该运行的任务，会死锁**（与 `std::thread::join` 对称）。
+- `std::latch` / `std::future` 是显式的跨线程同步原语，更灵活。
 
 ```cpp
 #include "mediaflow/core/coroutine/detached.hpp"
@@ -353,7 +355,9 @@ const int value = co_await await_on(owner, produce(compute_pool));
 
 ### 0.7 新手最容易写错的五件事
 
-**错误一：用 `sync_wait` 等待真正的线程池任务。**
+**错误一：在 Task 自己运行的线程池上调用 `sync_wait` 等它。**
+
+`sync_wait` 语义等同 `std::thread::join`——能等任何 Executor 上的任务完成，但如果你在该 Executor 的**唯一工作线程**上调用它，就会死锁：
 
 ```cpp
 Task<int> async_work(ThreadPoolExecutor& pool) {
@@ -361,12 +365,21 @@ Task<int> async_work(ThreadPoolExecutor& pool) {
   co_return 42;
 }
 
-// 不要这样做：任务在 schedule_on(pool) 处真正挂起，
-// sync_wait 检测到未完成会 std::terminate()。
-// const int result = sync_wait(async_work(pool));
+// 在主线程调用：合法。sync_wait 阻塞主线程，pool 线程跑完任务后 cv 唤醒主线程。
+const int result = sync_wait(async_work(pool));  // OK
+
+// 在 pool 的唯一工作线程内部调用：死锁。
+// pool 线程阻塞在 sync_wait，没人执行被 sync_wait 阻塞的任务。
+// 和 std::thread::join 完全对称。
+// Task<int> foo() {
+//   co_await schedule_on(pool);
+//   sync_wait(async_work(pool));  // 💀 死锁
+// }
 ```
 
-`sync_wait` 只适合第 0.2、0.3 节那种不需要外部事件就能跑完的任务。
+`sync_wait` 只会在下述情况直接 `std::terminate`：
+- 传入了空 Task（`sync_wait(Task<int>{})`）
+- Task promise 的协程体里 unhandled exception 没捕获（所有 Task 都这样，不是 sync_wait 特有）
 
 **错误二：在普通 `main()` 里直接 `co_await`。**
 

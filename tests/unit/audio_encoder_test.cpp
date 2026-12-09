@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/ffmpeg/audio_encoder.hpp"
 #include "mediaflow/ffmpeg/multi_stream_reader.hpp"
 #include "mediaflow/ffmpeg/muxer.hpp"
@@ -25,7 +25,7 @@ namespace {
 using mediaflow::core::ErrorCode;
 using mediaflow::core::Logger;
 using mediaflow::core::LogLevel;
-using mediaflow::core::Token;
+using mediaflow::core::TokenContext;
 using mediaflow::core::TokenTracer;
 using mediaflow::core::TraceContext;
 using mediaflow::core::error_message;
@@ -84,19 +84,18 @@ class RecordingLogger final : public Logger {
   std::vector<LogEntry> entries;
 };
 
-Token make_token() {
-  Token token;
-  token.id = 73;
-  token.epoch = 9;
-  token.timeline_ts = std::chrono::milliseconds(240);
-  return token;
+TokenContext make_context() {
+  TokenContext context;
+  context.id = 73;
+  context.epoch = 9;
+  return context;
 }
 
-void expect_trace(const LogEntry& entry, const Token& token, std::string_view operation) {
+void expect_trace(const LogEntry& entry, const TokenContext& context, std::string_view operation) {
   EXPECT_EQ(entry.level, LogLevel::error);
-  EXPECT_EQ(entry.trace.token_id, token.id);
-  EXPECT_EQ(entry.trace.epoch, token.epoch);
-  EXPECT_EQ(entry.trace.timeline_ts, token.timeline_ts);
+  EXPECT_EQ(entry.trace.token_id, context.id);
+  EXPECT_EQ(entry.trace.epoch, context.epoch);
+  EXPECT_EQ(entry.trace.timeline_ts, std::chrono::nanoseconds{0});
   EXPECT_TRUE(entry.message.find(operation) != std::string::npos);
   EXPECT_TRUE(entry.message.find("Invalid argument") != std::string::npos);
 }
@@ -147,7 +146,7 @@ TEST(AudioEncoder, EncodesOneSecondSilenceAndDecodes) {
   for (const EncodedPacket& packet : packets) {
     ASSERT_TRUE(decoder.submit_packet(packet).ok());
     for (;;) {
-      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(Token{}));
+      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(TokenContext{}));
       if (!decoded) {
         EXPECT_TRUE(decoded.error() == ErrorCode::not_ready ||
                     decoded.error() == ErrorCode::container_eof);
@@ -257,13 +256,13 @@ TEST(AudioEncoder, UnsupportedSampleRateReportsConfigErrorAndTokenTrace) {
 
   AudioEncoderConfig config;
   config.sample_rate = 12345;  // 不在 FFmpeg AAC 支持的采样率集合中。
-  const Token token = make_token();
-  const auto configured = encoder.configure(config, token);
+  const TokenContext context = make_context();
+  const auto configured = encoder.configure(config, context);
 
   ASSERT_FALSE(configured.ok());
   EXPECT_EQ(configured.error(), ErrorCode::audio_encode_config_unsupported);
   ASSERT_EQ(logger.entries.size(), static_cast<std::size_t>(1));
-  expect_trace(logger.entries.front(), token, "avcodec_open2");
+  expect_trace(logger.entries.front(), context, "avcodec_open2");
 }
 
 TEST(AudioEncoder, CorruptedContextReportsEncodeErrorAndTokenTrace) {
@@ -272,16 +271,16 @@ TEST(AudioEncoder, CorruptedContextReportsEncodeErrorAndTokenTrace) {
   options.tracer = TokenTracer(logger, LogLevel::debug);
   AudioEncoder encoder(options);
 
-  const Token token = make_token();
-  ASSERT_TRUE(encoder.configure(AudioEncoderConfig{}, token).ok());
+  const TokenContext context = make_context();
+  ASSERT_TRUE(encoder.configure(AudioEncoderConfig{}, context).ok());
   ASSERT_TRUE(logger.entries.empty());
   encoder.corrupt_context_for_test();
 
   const std::vector<float> samples(2048, 0.0F);
-  const auto submitted = encoder.submit(samples, 1024, token);
+  const auto submitted = encoder.submit(samples, 1024, context);
 
   ASSERT_FALSE(submitted.ok());
   EXPECT_EQ(submitted.error(), ErrorCode::audio_encode_failed);
   ASSERT_EQ(logger.entries.size(), static_cast<std::size_t>(1));
-  expect_trace(logger.entries.front(), token, "av_frame_get_buffer");
+  expect_trace(logger.entries.front(), context, "av_frame_get_buffer");
 }

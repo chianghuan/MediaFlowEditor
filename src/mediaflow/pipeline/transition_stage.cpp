@@ -11,7 +11,7 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::StageError;
-using core::StageResult;
+using core::VideoResult;
 using core::StageStatus;
 
 constexpr std::uint32_t kChannels = 4;
@@ -46,59 +46,59 @@ double TransitionConfig::progress(std::chrono::nanoseconds timestamp) const noex
 
 TransitionStage::TransitionStage(std::string_view name, core::Executor& executor,
                                  TransitionConfig config)
-    : Stage(name, executor),
+    : core::VideoStage(name, executor),
       config_(config),
       output_pool_(core::byte_buffer_traits(frame_byte_size(config.frame))) {}
 
-core::Task<StageResult> TransitionStage::on_execute(const core::Token& token) {
+core::Task<VideoResult> TransitionStage::on_execute(const core::VideoToken& token) {
   if (inputs().size() != 2) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
-  StageResult a = co_await execute_input(0, token);
+  VideoResult a = co_await execute_input(0, token);
   if (a.status != StageStatus::ok) {
     co_return a;
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
-  StageResult b = co_await execute_input(1, token);
+  VideoResult b = co_await execute_input(1, token);
   if (b.status != StageStatus::ok) {
     co_return b;
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
   if (!a.frame.valid() || !b.frame.valid()) {
-    co_return StageResult::missing();
+    co_return VideoResult::missing();
   }
   if (!config_supported(config_) || a.frame.payload() == nullptr || b.frame.payload() == nullptr ||
       a.frame.size() < frame_byte_size(config_.frame) ||
       b.frame.size() < frame_byte_size(config_.frame)) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   const double progress = config_.progress(token.timeline_ts);
   if (progress <= 0.0) {
-    co_return StageResult::success(std::move(a.frame));
+    co_return VideoResult::success(std::move(a.frame));
   }
   if (progress >= 1.0) {
-    co_return StageResult::success(std::move(b.frame));
+    co_return VideoResult::success(std::move(b.frame));
   }
 
   core::BufferHandle handle = output_pool_.acquire();
   if (!handle.valid()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   const auto* from = static_cast<const std::uint8_t*>(a.frame.payload());
   const auto* to = static_cast<const std::uint8_t*>(b.frame.payload());
   auto* destination = static_cast<std::uint8_t*>(handle.data());
   if (destination == nullptr) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   const std::size_t byte_count = frame_byte_size(config_.frame);
@@ -106,7 +106,7 @@ core::Task<StageResult> TransitionStage::on_execute(const core::Token& token) {
     destination[index] = mix_channel(from[index], to[index], progress);
   }
 
-  co_return StageResult::success(core::FrameRef(std::move(handle)));
+  co_return VideoResult::success(core::FrameRef(std::move(handle)));
 }
 
 }  // namespace mediaflow::pipeline

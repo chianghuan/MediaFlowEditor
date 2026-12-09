@@ -137,11 +137,11 @@ class FFmpegSoftAudioDecoder::Impl {
     return {};
   }
 
-  core::Expected<PcmBlock> retrieve(const core::Token& token) {
+  core::Expected<PcmBlock> retrieve(const core::TokenContext& context) {
     if (!configured_) {
       return core::ErrorCode::not_ready;
     }
-    if (token.cancelled()) {
+    if (context.cancelled()) {
       return core::ErrorCode::cancelled;
     }
 
@@ -309,8 +309,8 @@ core::Status FFmpegSoftAudioDecoder::submit_packet(const EncodedPacket& packet) 
   return impl_->submit(packet);
 }
 
-core::Task<core::Expected<PcmBlock>> FFmpegSoftAudioDecoder::retrieve(const core::Token& token) {
-  co_return impl_->retrieve(token);
+core::Task<core::Expected<PcmBlock>> FFmpegSoftAudioDecoder::retrieve(const core::TokenContext& context) {
+  co_return impl_->retrieve(context);
 }
 
 core::Status FFmpegSoftAudioDecoder::flush() { return impl_->flush(); }

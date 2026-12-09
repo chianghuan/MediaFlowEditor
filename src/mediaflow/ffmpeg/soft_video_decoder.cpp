@@ -308,7 +308,7 @@ class FFmpegSoftVideoDecoder::Impl {
     return {};
   }
 
-  core::Expected<hal::DecodedFrame> retrieve(const core::Token& token) {
+  core::Expected<hal::DecodedFrame> retrieve(const core::VideoToken& token) {
     if (!configured_) {
       return core::ErrorCode::not_ready;
     }
@@ -500,7 +500,7 @@ core::Status FFmpegSoftVideoDecoder::submit_packet(const EncodedPacket& packet) 
 }
 
 core::Task<core::Expected<hal::DecodedFrame>> FFmpegSoftVideoDecoder::retrieve(
-    const core::Token& token) {
+    const core::VideoToken& token) {
   co_return impl_->retrieve(token);
 }
 

@@ -6,7 +6,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/pipeline/video_effect_stage.hpp"
 #include "support/test_framework.hpp"
 
@@ -38,30 +38,30 @@ VideoFrameFormat rgb_frame(std::uint32_t width, std::uint32_t height) {
   return format;
 }
 
-class PixelSourceStage final : public core::Stage {
+class PixelSourceStage final : public core::VideoStage {
  public:
   PixelSourceStage(core::Executor& executor, VideoFrameFormat format, std::vector<std::uint8_t> bytes,
                    bool missing = false)
-      : Stage("pixel-source", executor),
+      : core::VideoStage("pixel-source", executor),
         format_(format),
         bytes_(std::move(bytes)),
         missing_(missing),
         pool_(core::byte_buffer_traits(mediaflow::pipeline::frame_byte_size(format))) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
     if (missing_) {
-      co_return core::StageResult::missing();
+      co_return core::VideoResult::missing();
     }
     core::BufferHandle handle = pool_.acquire();
     if (!handle.valid()) {
-      co_return core::StageResult::failed(core::StageError::execution_failed);
+      co_return core::VideoResult::failed(core::StageError::execution_failed);
     }
     auto* data = static_cast<std::uint8_t*>(handle.data());
     for (std::size_t index = 0; index < bytes_.size(); ++index) {
       data[index] = bytes_[index];
     }
-    co_return core::StageResult::success(core::FrameRef(std::move(handle)));
+    co_return core::VideoResult::success(core::FrameRef(std::move(handle)));
   }
 
  private:
@@ -72,7 +72,7 @@ class PixelSourceStage final : public core::Stage {
 };
 
 struct EffectGraph {
-  core::Flow flow;
+  core::VideoFlow flow;
   VideoEffectStage* stage = nullptr;
   bool built = false;
 };
@@ -80,14 +80,14 @@ struct EffectGraph {
 EffectGraph build_graph(core::InlineExecutor& executor, const VideoEffectConfig& config,
                         const VideoEffectParams& params, std::vector<std::uint8_t> source,
                         bool missing = false) {
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& stage_source = builder.add_stage<PixelSourceStage>(executor, config.frame, std::move(source),
                                                            missing);
   auto& effect = builder.add_stage<VideoEffectStage>("effect", executor, config);
   effect.set_params(params);
   const bool wired = builder.connect(stage_source, effect) == core::FlowError::none &&
                      builder.set_output(effect) == core::FlowError::none;
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
 
   EffectGraph graph;
   graph.built = wired && built.ok();
@@ -104,9 +104,9 @@ struct EffectRun {
 };
 
 EffectRun run_once(EffectGraph& graph, std::uint64_t id) {
-  core::Token token;
-  token.id = id;
-  const core::StageResult result = core::sync_wait(graph.flow.execute(token));
+  core::VideoToken token;
+  token.context.id = id;
+  const core::VideoResult result = core::sync_wait(graph.flow.execute(token));
   EffectRun run;
   run.status = result.status;
   if (result.frame.valid()) {

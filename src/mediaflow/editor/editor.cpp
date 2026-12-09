@@ -69,6 +69,11 @@ Status MediaFlowEditor::load(std::string_view json) {
   PlayerContent next;
   next.timeline = std::move(result.timeline);
   next.sources = opener.take_sources();
+  next.track_kinds.reserve(result.track_kinds.size());
+  for (const auto& [track, kind] : result.track_kinds) {
+    next.track_kinds.emplace(track, kind == draft::TrackKind::audio ? TrackKind::audio
+                                                                    : TrackKind::video);
+  }
   next.canvas_width = result.canvas_width;
   next.canvas_height = result.canvas_height;
   next.duration = next.timeline.duration();
@@ -96,7 +101,11 @@ const core::EffectParamsVersion& MediaFlowEditor::effect_params() const noexcept
   return runtime_->params;
 }
 
-Status MediaFlowEditor::attach_surface(VideoSurface& surface) {
+void MediaFlowEditor::set_metrics(core::Metrics* metrics) noexcept {
+  runtime_->metrics = metrics;
+}
+
+Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
@@ -105,7 +114,7 @@ Status MediaFlowEditor::attach_surface(VideoSurface& surface) {
   }
 
   Expected<std::unique_ptr<MediaFlowPlayer>> created =
-      MediaFlowPlayer::create(*runtime_, surface, content_);
+      MediaFlowPlayer::create(*runtime_, surface, content_, audio_output);
   if (!created) {
     return created.error();
   }

@@ -9,8 +9,11 @@
 
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/editor/editor.hpp"
+#include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/player.hpp"
+#include "mediaflow/editor/source_runtime.hpp"
 #include "mediaflow/editor/surface.hpp"
+#include "mediaflow/editor/video_flow.hpp"
 #include "mediaflow/hal/mock/mock_renderer.hpp"
 #include "support/test_framework.hpp"
 
@@ -87,7 +90,7 @@ class CpuTestRenderer final : public mediaflow::hal::IRenderer {
   // 只产出空的输出纹理：本用例验证运输状态机，不关心像素。
   // 不保留图层帧，避免测试渲染器比图层缓冲池活得更久。
   mediaflow::core::Task<Expected<mediaflow::hal::RenderResult>> render(
-      const mediaflow::hal::RenderRequest&, const mediaflow::core::Token& token) override {
+      const mediaflow::hal::RenderRequest&, const mediaflow::core::VideoToken& token) override {
     if (token.cancelled()) {
       co_return ErrorCode::cancelled;
     }
@@ -120,7 +123,7 @@ class CpuTestRenderer final : public mediaflow::hal::IRenderer {
 
 class FakeSurface final : public VideoSurface {
  public:
-  Status present(const mediaflow::core::Token&, const mediaflow::core::FrameRef&) override {
+  Status present(const mediaflow::core::VideoToken&, const mediaflow::core::FrameRef&) override {
     ++presented_;
     return {};
   }
@@ -175,6 +178,18 @@ constexpr std::string_view kEmptyDraft = R"json({
 constexpr std::string_view kEmptyDraftWide = R"json({
   "canvas": {"width": 800, "height": 450},
   "tracks": []
+})json";
+
+constexpr std::string_view kAudioOnlyDraft = R"json({
+  "canvas": {"width": 640, "height": 360},
+  "assets": [{"id": "a1", "path": "media/audio.mp4"}],
+  "tracks": [
+    {"id": "a1", "kind": "audio", "clips": [
+      {"type": "audio", "asset": "a1",
+       "timeline": {"start": 0, "end": 1000},
+       "source": {"in": 0, "out": 1000}}
+    ]}
+  ]
 })json";
 
 bool has_warning(const MediaFlowEditor& editor, std::string_view needle) {
@@ -268,6 +283,33 @@ TEST(Editor, LoadsDraftAndExposesCanvas) {
   EXPECT_NEAR(transform->translate_y, 360.0, 1e-6);
 }
 
+TEST(Editor, PlayerContentProvidesVideoTrackView) {
+  mediaflow::editor::PlayerContent content;
+  mediaflow::core::Clip video;
+  video.id = 1;
+  video.track = 11;
+  video.source = 7;
+  video.source_out = std::chrono::seconds(1);
+  ASSERT_TRUE(content.timeline.add_clip(video).ok());
+
+  mediaflow::core::Clip audio = video;
+  audio.id = 2;
+  audio.track = 22;
+  ASSERT_TRUE(content.timeline.add_clip(audio).ok());
+  content.track_kinds.emplace(audio.track, mediaflow::editor::TrackKind::audio);
+
+  const mediaflow::core::Timeline video_timeline = content.video_timeline();
+  ASSERT_EQ(video_timeline.clips().size(), std::size_t{1});
+  EXPECT_EQ(video_timeline.clips().front().id, mediaflow::core::ClipId{1});
+  EXPECT_EQ(content.timeline.clips().size(), std::size_t{2});
+  EXPECT_TRUE(content.track_kind(video.track) == mediaflow::editor::TrackKind::video);
+  EXPECT_TRUE(content.track_kind(audio.track) == mediaflow::editor::TrackKind::audio);
+
+  content.timeline = mediaflow::core::Timeline{};
+  ASSERT_TRUE(content.timeline.add_clip(video).ok());
+  EXPECT_EQ(content.video_timeline().clips().size(), std::size_t{1});
+}
+
 TEST(Editor, LoadFailureKeepsPreviousContent) {
   Fixture fixture{"/project"};
   auto created = fixture.make();
@@ -306,6 +348,78 @@ TEST(Editor, MissingAssetKeepsClipOffline) {
   // 素材缺失不影响时间线时长：草稿仍可播放，该段按无素材输出。
   EXPECT_EQ(editor.duration().count(), static_cast<std::int64_t>(1'000'000'000));
   EXPECT_EQ(editor.canvas_width(), std::uint32_t{640});
+
+  // 纯视频输入仍只创建既有视频图和输出面，不额外装配空音频参与者。
+  FakeSurface surface;
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  MediaFlowPlayer& player = editor.player();
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(player.stop().ok());
+  ASSERT_TRUE(player.stop().ok());
+  ASSERT_TRUE(editor.detach_surface().ok());
+  EXPECT_EQ(surface.destroyed(), std::size_t{1});
+}
+
+TEST(EditorVideoFlow, MixedContentDoesNotBuildAudioChain) {
+  mediaflow::editor::EditorRuntime runtime{30};
+  FakeSurface surface;
+  mediaflow::editor::VideoFlow flow(runtime, surface);
+
+  mediaflow::editor::PlayerContent content;
+  content.canvas_width = 640;
+  content.canvas_height = 360;
+  content.sources.emplace(7, mediaflow::editor::SourceEntry{"audio-only.mp4"});
+  mediaflow::core::Clip video;
+  video.id = 1;
+  video.track = 11;
+  video.source = 7;
+  video.source_out = std::chrono::seconds(1);
+  video.offline = true;
+  ASSERT_TRUE(content.timeline.add_clip(video).ok());
+  mediaflow::core::Clip audio = video;
+  audio.id = 2;
+  audio.track = 22;
+  audio.offline = false;
+  ASSERT_TRUE(content.timeline.add_clip(audio).ok());
+  content.track_kinds.emplace(audio.track, mediaflow::editor::TrackKind::audio);
+
+  const mediaflow::core::VideoFlowUpdateResult compiled = flow.compile(content);
+  ASSERT_TRUE(compiled.ok());
+  EXPECT_EQ(compiled.created_tracks, std::size_t{0});
+  EXPECT_TRUE(compiled.tracks.empty());
+  EXPECT_TRUE(flow.sink() != nullptr);
+}
+
+TEST(EditorVideoFlow, RepeatedCompileFailedAssemblyAndShutdownAreSafe) {
+  mediaflow::editor::EditorRuntime runtime{30};
+  FakeSurface surface;
+  mediaflow::editor::VideoFlow flow(runtime, surface);
+
+  mediaflow::editor::PlayerContent empty;
+  empty.canvas_width = 640;
+  empty.canvas_height = 360;
+  ASSERT_TRUE(flow.compile(empty).ok());
+  mediaflow::core::PreviewSinkStage* sink = flow.sink();
+  ASSERT_TRUE(sink != nullptr);
+  ASSERT_TRUE(flow.compile(empty).ok());
+  EXPECT_EQ(flow.sink(), sink);
+
+  mediaflow::editor::PlayerContent invalid = empty;
+  invalid.sources.emplace(7, mediaflow::editor::SourceEntry{"definitely-missing.mp4"});
+  mediaflow::core::Clip clip;
+  clip.id = 1;
+  clip.track = 11;
+  clip.source = 7;
+  clip.source_out = std::chrono::seconds(1);
+  ASSERT_TRUE(invalid.timeline.add_clip(clip).ok());
+  EXPECT_FALSE(flow.compile(invalid).ok());
+
+  // 失败装配不留下半初始化 TrackRuntime，修复输入后可重新编译并安全拆除。
+  ASSERT_TRUE(flow.compile(empty).ok());
+  ASSERT_TRUE(flow.sink() != nullptr);
+  flow.shutdown();
+  flow.shutdown();
+  EXPECT_TRUE(flow.sink() == nullptr);
 }
 
 TEST(EditorPlayer, AttachRequiresLoadedDraft) {
@@ -319,6 +433,21 @@ TEST(EditorPlayer, AttachRequiresLoadedDraft) {
   EXPECT_FALSE(attached.ok());
   EXPECT_EQ(attached.error(), ErrorCode::not_ready);
   EXPECT_FALSE(editor.surface_attached());
+}
+
+TEST(EditorPlayer, AudioOnlyDraftDoesNotBuildVideoSource) {
+  FakeSurface surface;
+  Fixture fixture{"/project"};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(kAudioOnlyDraft).ok());
+
+  // 音频轨被过滤；FakeOpener 的伪路径不会被视频 reader 再次打开。
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  EXPECT_TRUE(editor.surface_attached());
+  ASSERT_TRUE(editor.detach_surface().ok());
+  EXPECT_EQ(surface.destroyed(), std::size_t{1});
 }
 
 TEST(EditorPlayer, SinglePlayerLifecycle) {
@@ -338,12 +467,13 @@ TEST(EditorPlayer, SinglePlayerLifecycle) {
   EXPECT_FALSE(second.ok());
   EXPECT_EQ(second.error(), ErrorCode::invalid_argument);
 
-  // 音频占位：调用成功且不改变播放状态。
+  // 音频占位：调用成功且不改变播放状态与代次（不触发 Source barrier）。
   const TransportSnapshot before = player.snapshot();
   EXPECT_TRUE(player.set_volume(0.5F).ok());
   EXPECT_TRUE(player.set_mute(true).ok());
   const TransportSnapshot after = player.snapshot();
   EXPECT_EQ(after.playhead.count(), before.playhead.count());
+  EXPECT_EQ(after.epoch, before.epoch);
   EXPECT_TRUE(after.state == before.state);
 
   ASSERT_TRUE(editor.detach_surface().ok());
@@ -393,6 +523,11 @@ TEST(EditorPlayer, TransportStateMachine) {
   EXPECT_TRUE(paused.playhead.count() > 0);
   std::this_thread::sleep_for(std::chrono::milliseconds(150));
   EXPECT_EQ(player.snapshot().playhead.count(), paused.playhead.count());
+
+  // 恢复播放不伪造 seek 代次：barrier 与 Source 都不应被重新定位。
+  ASSERT_TRUE(player.play().ok());
+  EXPECT_EQ(player.snapshot().epoch, paused.epoch);
+  ASSERT_TRUE(player.pause().ok());
 
   // 暂停态定位：播放头移动并刷新一帧（呈现计数增长）。
   const std::size_t before_seek = surface.presented();

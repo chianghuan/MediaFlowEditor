@@ -21,7 +21,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/encoded_packet.hpp"
 #include "mediaflow/hal/media_info.hpp"
 
@@ -107,7 +107,7 @@ class IVideoDecoder {
   // 异步取帧：产出 DecodedFrame 或错误。
   // token 携带 epoch 与 CancelView，后端应在每包/每帧边界检查 token.cancelled()，
   // 代次失效时提前返回取消，缩短 seek 后旧解码的收尾延迟。
-  virtual core::Task<core::Expected<DecodedFrame>> retrieve(const core::Token& token) = 0;
+  virtual core::Task<core::Expected<DecodedFrame>> retrieve(const core::VideoToken& token) = 0;
 
   // 重置内部状态，丢弃所有在途包；等待所有尚未完成的 retrieve 结束或被取消。
   virtual core::Status flush() = 0;

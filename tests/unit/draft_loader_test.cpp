@@ -303,7 +303,6 @@ TEST(DraftLoader, PreservesTrackOrderAndAssignsStableIds) {
   EXPECT_EQ(result.track_order[1], result.track_ids.at("t1"));
   EXPECT_EQ(result.track_order[2], result.track_ids.at("t3"));
   EXPECT_EQ(result.track_kinds.at(result.track_ids.at("t3")), TrackKind::audio);
-  EXPECT_TRUE(has_warning(result, "audio pipeline is not connected"));
 
   // 同一份草稿再次加载得到相同 id（与数组顺序无关的确定性映射）。
   const auto again = mediaflow::draft::load_draft(draft, fixture.paths, fixture.opener);
@@ -452,10 +451,9 @@ TEST(DraftLoader, ParsesAudioClipsWithoutAddingThemToTimeline) {
   ASSERT_TRUE(loaded.has_value());
   const LoadResult& result = loaded.value();
 
-  EXPECT_EQ(result.timeline.clips().size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(result.timeline.clips().size(), static_cast<std::size_t>(2));
   ASSERT_EQ(result.track_order.size(), static_cast<std::size_t>(2));
   EXPECT_EQ(result.track_kinds.at(result.track_ids.at("t2")), TrackKind::audio);
-  EXPECT_TRUE(has_warning(result, "audio pipeline is not connected"));
   EXPECT_TRUE(has_warning(result, "transform on audio clip ignored"));
 }
 
@@ -537,10 +535,9 @@ TEST(DraftLoader, SmokeThreeSecondDraftWithTwoVideoTracks) {
   EXPECT_EQ(result.track_order[2], result.track_ids.at("a-music"));
   EXPECT_EQ(result.track_kinds.at(result.track_ids.at("a-music")), TrackKind::audio);
 
-  // 两条视频轨各一个片段，音频片段不进入时间线。
-  ASSERT_EQ(result.timeline.clips().size(), static_cast<std::size_t>(2));
+  // 两条视频轨与一条音频轨各一个片段，全部进入统一时间线并按 track_kinds 分流。
+  ASSERT_EQ(result.timeline.clips().size(), static_cast<std::size_t>(3));
   EXPECT_EQ(result.timeline.duration().count(), static_cast<std::int64_t>(3'000'000'000));
-  EXPECT_TRUE(has_warning(result, "audio pipeline is not connected"));
 
   const auto overlay_track = result.track_ids.at("v-overlay");
   bool found_reversed = false;

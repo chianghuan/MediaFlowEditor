@@ -10,7 +10,7 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/error.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
 #include "support/test_framework.hpp"
 
@@ -27,7 +27,7 @@ using mediaflow::core::ErrorCode;
 using mediaflow::core::Expected;
 using mediaflow::core::FrameRef;
 using mediaflow::core::Status;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::hal::BitDepth;
 using mediaflow::hal::ColorPrimaries;
 using mediaflow::hal::ColorRange;
@@ -39,10 +39,10 @@ using mediaflow::hal::IVideoDecoder;
 using mediaflow::hal::MatrixCoefficients;
 using mediaflow::hal::TransferFunction;
 
-Token make_token(mediaflow::core::TokenId id) {
-  Token token;
-  token.id = id;
-  token.epoch = 1;
+VideoToken make_token(mediaflow::core::TokenId id) {
+  VideoToken token;
+  token.context.id = id;
+  token.context.epoch = 1;
   token.timeline_ts = std::chrono::milliseconds(id * 33);
   return token;
 }

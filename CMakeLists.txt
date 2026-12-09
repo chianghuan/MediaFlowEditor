@@ -20,7 +20,7 @@ add_subdirectory(src/mediaflow)
 
 if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW)
   if(WIN32)
-    add_subdirectory(apps/preview)
+    add_subdirectory(apps/windows_preview)
   else()
     message(STATUS "桌面预览仅支持 Windows，跳过 mediaflow_windows_preview。")
   endif()

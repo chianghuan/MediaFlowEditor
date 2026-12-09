@@ -13,7 +13,7 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::StageError;
-using core::StageResult;
+using core::VideoResult;
 
 // 列主序 4x4：先缩放后平移。
 std::array<float, 16> transform_matrix(const core::LayerTransform& transform) noexcept {
@@ -34,18 +34,21 @@ CompositorStage::CompositorStage(std::string_view name, core::Executor& executor
       renderer_(renderer),
       config_(config) {}
 
-core::Task<StageResult> CompositorStage::on_render(
-    const core::Token& token, const std::vector<core::TrackResult>& /*tracks*/,
+core::Task<VideoResult> CompositorStage::on_render(
+    const core::VideoToken& token, const std::vector<core::TrackResult>& /*tracks*/,
     const core::OrderedLayers& layers, const core::EffectParams* params) {
   if (layers.empty()) {
     // 本拍没有任何图层：不渲染、不呈现。预览侧保留上一帧；导出由汇点填透明帧。
     // 轨道结束与否不再影响渲染决定（整条流的结束由播控按时间线尾判断）。
-    co_return StageResult::missing();
+    co_return VideoResult::missing();
+  }
+  if (token.expired_for_playback()) {
+    co_return VideoResult::skipped();
   }
 
   if (!configured_) {
     if (!renderer_.configure(config_.renderer).ok()) {
-      co_return StageResult::failed(StageError::execution_failed);
+      co_return VideoResult::failed(StageError::execution_failed);
     }
     configured_ = true;
   }
@@ -67,22 +70,22 @@ core::Task<StageResult> CompositorStage::on_render(
   const hal::RenderRequest request{
       .layers = std::span<const hal::RenderLayer>(render_layers.data(), render_layers.size()),
       .pts = token.timeline_ts,
-      .epoch = token.epoch,
+      .epoch = token.context.epoch,
   };
   core::Expected<hal::RenderResult> rendered = co_await renderer_.render(request, token);
   if (!rendered) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
   if (!rendered.value().frame.valid()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   ++renders_;
-  co_return StageResult::success(std::move(rendered.value().frame));
+  co_return VideoResult::success(std::move(rendered.value().frame));
 }
 
 std::optional<core::LayerSample> CompositorStage::on_placeholder(
-    const core::Token& /*token*/, const core::TrackResult& track) {
+    const core::VideoToken& /*token*/, const core::TrackResult& track) {
   core::BufferHandle handle = renderer_.context().texture_pool(config_.renderer.output).acquire();
   if (!handle.valid()) {
     return std::nullopt;

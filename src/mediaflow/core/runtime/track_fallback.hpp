@@ -2,7 +2,7 @@
 
 // 缺失/失败结果语义与占位策略（design D4 / runtime-stream-core 5.7）。
 //
-// StageResult 的 missing / failed 是两种不同语义：
+// VideoResult 的 missing / failed 是两种不同语义：
 // - missing：该轨道在本 token 没有素材（含未激活轨道），不是错误；
 // - failed：该轨道执行失败，必须可被上层观测，但不得导致整帧丢弃。
 //
@@ -12,8 +12,8 @@
 
 #include <cstdint>
 
-#include "mediaflow/core/runtime/stage.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
+#include "mediaflow/core/runtime/video_result.hpp"
 
 namespace mediaflow::core {
 
@@ -32,7 +32,7 @@ class TrackFailureSink {
  public:
   virtual ~TrackFailureSink() = default;
 
-  virtual void on_track_failure(const Token& token, const TrackFailure& failure) = 0;
+  virtual void on_track_failure(const VideoToken& token, const TrackFailure& failure) = 0;
 };
 
 struct TrackFallbackConfig {

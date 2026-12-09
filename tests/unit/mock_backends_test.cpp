@@ -10,7 +10,7 @@
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/encoded_packet.hpp"
 #include "mediaflow/hal/mock/mock_backends.hpp"
 #include "support/test_framework.hpp"
@@ -24,7 +24,7 @@ using mediaflow::core::ErrorCode;
 using mediaflow::core::Expected;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::hal::AudioOutputConfig;
 using mediaflow::hal::EncodedPacket;
 using mediaflow::hal::IAudioOutput;
@@ -43,10 +43,10 @@ using mediaflow::hal::TextureKind;
 using mediaflow::hal::VideoEncoderConfig;
 using mediaflow::hal::register_mock_backends;
 
-Token make_token() {
-  Token token;
-  token.id = 1;
-  token.epoch = 3;
+VideoToken make_token() {
+  VideoToken token;
+  token.context.id = 1;
+  token.context.epoch = 3;
   token.timeline_ts = std::chrono::milliseconds(33);
   return token;
 }

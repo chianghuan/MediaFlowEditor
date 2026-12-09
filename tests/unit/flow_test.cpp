@@ -8,7 +8,7 @@
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/executor/thread_pool_executor.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "support/coroutine_test_support.hpp"
 #include "support/test_framework.hpp"
 
@@ -18,17 +18,17 @@ using mediaflow::core::BufferHandle;
 using mediaflow::core::Executor;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
-using mediaflow::core::FlowBuilder;
+using mediaflow::core::VideoFlowBuilder;
 using mediaflow::core::FlowError;
 using mediaflow::core::InlineExecutor;
-using mediaflow::core::Stage;
+using mediaflow::core::VideoStage;
 using mediaflow::core::StageError;
-using mediaflow::core::StageResult;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::SerialExecutor;
 using mediaflow::core::Task;
 using mediaflow::core::ThreadPoolExecutor;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenId;
 using mediaflow::core::byte_buffer_traits;
 
@@ -43,10 +43,10 @@ FrameRef make_frame(int value) {
   return FrameRef(std::move(handle));
 }
 
-class StubStage final : public Stage {
+class StubStage final : public VideoStage {
  public:
   StubStage(std::string_view name, Executor& executor, FrameRef frame = {})
-      : Stage(name, executor), frame_(std::move(frame)) {}
+      : VideoStage(name, executor), frame_(std::move(frame)) {}
 
   int calls = 0;
   bool entered_on_executor = false;
@@ -54,15 +54,15 @@ class StubStage final : public Stage {
   TokenId observed_token = 0;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     ++calls;
-    observed_token = token.id;
+    observed_token = token.context.id;
     entered_on_executor = executor().is_current();
     if (inputs().empty()) {
-      co_return StageResult::success(frame_);
+      co_return VideoResult::success(frame_);
     }
 
-    StageResult result = co_await execute_input(0, token);
+    VideoResult result = co_await execute_input(0, token);
     returned_on_executor = executor().is_current();
     co_return result;
   }
@@ -71,20 +71,20 @@ class StubStage final : public Stage {
   FrameRef frame_;
 };
 
-class JoinStubStage final : public Stage {
+class JoinStubStage final : public VideoStage {
  public:
   JoinStubStage(std::string_view name, Executor& executor, FrameRef frame)
-      : Stage(name, executor), frame_(std::move(frame)) {}
+      : VideoStage(name, executor), frame_(std::move(frame)) {}
 
   std::vector<const void*> received;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     for (std::size_t index = 0; index < inputs().size(); ++index) {
-      StageResult result = co_await execute_input(index, token);
+      VideoResult result = co_await execute_input(index, token);
       received.push_back(result.frame.payload());
     }
-    co_return StageResult::success(frame_);
+    co_return VideoResult::success(frame_);
   }
 
  private:
@@ -99,7 +99,7 @@ TEST(RuntimeFlow, BuildsAndExecutesPersistentDag) {
   SerialExecutor processing_strand(pool);
   FrameRef frame = make_frame(42);
 
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& source = builder.add_stage<StubStage>("source", source_strand, frame);
   auto& transform = builder.add_stage<StubStage>("transform", processing_strand);
   auto& sink = builder.add_stage<StubStage>("sink", processing_strand);
@@ -116,11 +116,11 @@ TEST(RuntimeFlow, BuildsAndExecutesPersistentDag) {
   ASSERT_EQ(sink.inputs().size(), static_cast<std::size_t>(1));
   EXPECT_EQ(sink.inputs()[0], &transform);
 
-  Token token;
-  token.id = 17;
-  token.epoch = 3;
+  VideoToken token;
+  token.context.id = 17;
+  token.context.epoch = 3;
   token.timeline_ts = std::chrono::milliseconds(40);
-  StageResult result = mediaflow::test::wait_on(processing_strand, built.flow.execute(token));
+  VideoResult result = mediaflow::test::wait_on(processing_strand, built.flow.execute(token));
   EXPECT_EQ(result.status, StageStatus::ok);
   EXPECT_EQ(result.frame.payload(), frame.payload());
   EXPECT_EQ(source.calls, 1);
@@ -134,11 +134,11 @@ TEST(RuntimeFlow, BuildsAndExecutesPersistentDag) {
   EXPECT_TRUE(sink.returned_on_executor);
 }
 
-TEST(RuntimeFlowBuilder, RejectsInvalidTopology) {
+TEST(RuntimeVideoFlowBuilder, RejectsInvalidTopology) {
   InlineExecutor executor;
   StubStage external("external", executor);
 
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& source = builder.add_stage<StubStage>("source", executor);
   auto& transform = builder.add_stage<StubStage>("transform", executor);
   auto& sink = builder.add_stage<StubStage>("sink", executor);
@@ -152,7 +152,7 @@ TEST(RuntimeFlowBuilder, RejectsInvalidTopology) {
 
   auto missing_output = builder.build();
   EXPECT_EQ(missing_output.error, FlowError::no_output);
-  StageResult result = mediaflow::core::sync_wait(missing_output.flow.execute(Token{}));
+  VideoResult result = mediaflow::core::sync_wait(missing_output.flow.execute(VideoToken{}));
   EXPECT_EQ(result.status, StageStatus::failed);
   EXPECT_EQ(result.error, StageError::invalid_flow);
 }
@@ -163,7 +163,7 @@ TEST(RuntimeFlow, PreservesMultiInputConnectionOrder) {
   FrameRef second_frame = make_frame(2);
   FrameRef output_frame = make_frame(3);
 
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& first = builder.add_stage<StubStage>("first", executor, first_frame);
   auto& second = builder.add_stage<StubStage>("second", executor, second_frame);
   auto& join = builder.add_stage<JoinStubStage>("join", executor, output_frame);
@@ -173,7 +173,7 @@ TEST(RuntimeFlow, PreservesMultiInputConnectionOrder) {
 
   auto built = builder.build();
   ASSERT_TRUE(built.ok());
-  StageResult result = mediaflow::core::sync_wait(built.flow.execute(Token{}));
+  VideoResult result = mediaflow::core::sync_wait(built.flow.execute(VideoToken{}));
   EXPECT_EQ(result.status, StageStatus::ok);
   EXPECT_EQ(result.frame.payload(), output_frame.payload());
   ASSERT_EQ(join.received.size(), static_cast<std::size_t>(2));

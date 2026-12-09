@@ -15,7 +15,7 @@
 #include <string_view>
 
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::pipeline {
@@ -34,7 +34,7 @@ struct TransitionConfig {
   double progress(std::chrono::nanoseconds timestamp) const noexcept;
 };
 
-class TransitionStage final : public core::Stage {
+class TransitionStage final : public core::VideoStage {
  public:
   TransitionStage(std::string_view name, core::Executor& executor, TransitionConfig config);
   ~TransitionStage() override = default;
@@ -45,7 +45,7 @@ class TransitionStage final : public core::Stage {
   const TransitionConfig& config() const noexcept { return config_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   TransitionConfig config_;

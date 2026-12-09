@@ -25,7 +25,7 @@
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/media_info.hpp"
 
 namespace mediaflow::hal {
@@ -186,7 +186,7 @@ class IRenderer {
   // token 携带 epoch 与 CancelView，后端应在提交/回读边界检查 token.cancelled()，
   // 代次失效时提前放弃，避免为过期帧提交 GPU 工作。
   virtual core::Task<core::Expected<RenderResult>> render(const RenderRequest& request,
-                                                          const core::Token& token) = 0;
+                                                          const core::VideoToken& token) = 0;
 
   // 当前渲染延迟估计；同步模块在播放期周期性读取。
   virtual std::chrono::nanoseconds latency() const noexcept = 0;

@@ -312,7 +312,7 @@ TEST(MultiStreamReader, PacketsAreSplitByStreamAndKeepFileOrder) {
   EXPECT_EQ(stats.packets_skipped, static_cast<std::uint64_t>(0));
 }
 
-TEST(MultiStreamReader, SmallBudgetKeepsAllPacketsAndReportsPressure) {
+TEST(MultiStreamReader, SmallBudgetBackpressuresInsteadOfGrowingQueues) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -321,26 +321,80 @@ TEST(MultiStreamReader, SmallBudgetKeepsAllPacketsAndReportsPressure) {
   // 参考读数：默认预算下按文件顺序全部读出。
   MultiStreamReader reference;
   ASSERT_TRUE(reference.open(path).has_value());
+  // 背压用例需要另一条已订阅但未被消费的流；纯视频素材不适用。
+  if (find_stream(reference.info(), StreamKind::audio) == nullptr) {
+    return;
+  }
   const DrainResult reference_video = drain(reference, StreamKind::video);
   const DrainResult reference_audio = drain(reference, StreamKind::audio);
   ASSERT_TRUE(reference_video.eof);
   ASSERT_TRUE(reference_audio.eof);
 
-  // 极小预算：先持续消费视频（音频被动积压），再一次性排空音频。
+  // 极小预算：先持续消费视频，音频积压触达硬上限后视频读取必须返回 not_ready。
   ReaderOptions options;
   options.memory_budget = 1;
   MultiStreamReader reader(options);
   ASSERT_TRUE(reader.open(path).has_value());
 
-  const DrainResult video = drain(reader, StreamKind::video);
-  ASSERT_TRUE(video.eof);
-  const DrainResult audio = drain(reader, StreamKind::audio);
-  ASSERT_TRUE(audio.eof);
-
-  // 压力只影响预读，不丢包。
-  EXPECT_EQ(video.packets.size(), reference_video.packets.size());
-  EXPECT_EQ(audio.packets.size(), reference_audio.packets.size());
+  std::vector<EncodedPacket> video;
+  bool stalled = false;
+  for (;;) {
+    auto next = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
+    if (next) {
+      video.push_back(std::move(next).value());
+      continue;
+    }
+    if (next.error() == ErrorCode::not_ready) {
+      stalled = true;
+      break;
+    }
+    ASSERT_EQ(next.error(), ErrorCode::container_eof);
+    break;
+  }
+  EXPECT_TRUE(stalled);
   EXPECT_TRUE(reader.stats().budget_overruns > 0);
+
+  // 消费音频积压后视频恢复；两边都不丢包。
+  std::vector<EncodedPacket> audio;
+  bool video_eof = false;
+  for (;;) {
+    auto audio_next = mediaflow::core::sync_wait(reader.next_packet(StreamKind::audio));
+    bool audio_ended = false;
+    if (audio_next) {
+      audio.push_back(std::move(audio_next).value());
+    } else if (audio_next.error() == ErrorCode::container_eof) {
+      audio_ended = true;
+    } else {
+      // 音频也暂时不可前进：本轮先跳过，下一轮再试。
+      ASSERT_EQ(audio_next.error(), ErrorCode::not_ready);
+    }
+
+    auto video_next = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
+    if (video_next) {
+      video.push_back(std::move(video_next).value());
+      continue;
+    }
+    if (video_next.error() == ErrorCode::container_eof) {
+      video_eof = true;
+      break;
+    }
+    ASSERT_EQ(video_next.error(), ErrorCode::not_ready);
+    // 音频已读完仍无法前进说明预算把两类流互相卡死，属于契约违例。
+    ASSERT_FALSE(audio_ended);
+  }
+
+  for (;;) {
+    auto audio_next = mediaflow::core::sync_wait(reader.next_packet(StreamKind::audio));
+    if (!audio_next) {
+      break;
+    }
+    audio.push_back(std::move(audio_next).value());
+  }
+
+
+  EXPECT_TRUE(video_eof);
+  EXPECT_EQ(video.size(), reference_video.packets.size());
+  EXPECT_EQ(audio.size(), reference_audio.packets.size());
 }
 
 TEST(MultiStreamReader, SeekRewindsBothStreamsAndBumpsEpoch) {

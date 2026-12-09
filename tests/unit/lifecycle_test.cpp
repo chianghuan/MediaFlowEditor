@@ -17,7 +17,7 @@ using mediaflow::core::LifecycleState;
 using mediaflow::core::ModuleLifecycle;
 using mediaflow::core::RecyclePhase;
 using mediaflow::core::Status;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenAdmission;
 
 class RecordingParticipant final : public LifecycleParticipant {
@@ -34,9 +34,9 @@ class RecordingParticipant final : public LifecycleParticipant {
   int shutdown_calls = 0;
 };
 
-Token make_token(mediaflow::core::TokenId id) {
-  Token token;
-  token.id = id;
+VideoToken make_token(mediaflow::core::TokenId id) {
+  VideoToken token;
+  token.context.id = id;
   return token;
 }
 

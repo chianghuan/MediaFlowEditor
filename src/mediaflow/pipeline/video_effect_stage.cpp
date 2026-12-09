@@ -11,7 +11,7 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::StageError;
-using core::StageResult;
+using core::VideoResult;
 
 constexpr std::uint32_t kChannels = 4;
 constexpr std::uint32_t kMaxLutSize = 256;
@@ -51,45 +51,45 @@ bool Lut3D::valid() const noexcept {
 
 VideoEffectStage::VideoEffectStage(std::string_view name, core::Executor& executor,
                                    VideoEffectConfig config)
-    : Stage(name, executor),
+    : core::VideoStage(name, executor),
       config_(config),
       output_pool_(core::byte_buffer_traits(frame_byte_size(config.frame))) {}
 
 void VideoEffectStage::set_params(VideoEffectParams params) { params_ = std::move(params); }
 
-core::Task<StageResult> VideoEffectStage::on_execute(const core::Token& token) {
+core::Task<VideoResult> VideoEffectStage::on_execute(const core::VideoToken& token) {
   if (inputs().size() != 1) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
-  StageResult upstream = co_await execute_input(0, token);
+  VideoResult upstream = co_await execute_input(0, token);
   if (upstream.status != core::StageStatus::ok) {
     co_return upstream;
   }
   if (!upstream.frame.valid()) {
-    co_return StageResult::missing();
+    co_return VideoResult::missing();
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
   if (!config_supported(config_) || !params_supported(params_) ||
       upstream.frame.payload() == nullptr ||
       upstream.frame.size() < frame_byte_size(config_.frame)) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   core::BufferHandle handle = output_pool_.acquire();
   if (!handle.valid()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   const auto* source = static_cast<const std::uint8_t*>(upstream.frame.payload());
   auto* destination = static_cast<std::uint8_t*>(handle.data());
   if (destination == nullptr) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   const Lut3D* lut = params_.lut.get();
@@ -118,7 +118,7 @@ core::Task<StageResult> VideoEffectStage::on_execute(const core::Token& token) {
     destination[index + 3] = scale_alpha(source[index + 3], params_.opacity);
   }
 
-  co_return StageResult::success(core::FrameRef(std::move(handle)));
+  co_return VideoResult::success(core::FrameRef(std::move(handle)));
 }
 
 }  // namespace mediaflow::pipeline

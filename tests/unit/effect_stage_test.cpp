@@ -12,7 +12,7 @@
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/executor/thread_pool_executor.hpp"
 #include "mediaflow/core/runtime/effect_stage.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "support/coroutine_test_support.hpp"
 #include "support/test_framework.hpp"
 
@@ -22,20 +22,20 @@ using mediaflow::core::BufferHandle;
 using mediaflow::core::ClipId;
 using mediaflow::core::EffectStage;
 using mediaflow::core::Executor;
-using mediaflow::core::FlowBuilder;
+using mediaflow::core::VideoFlowBuilder;
 using mediaflow::core::FlowError;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::LayerSample;
 using mediaflow::core::OrderedLayers;
 using mediaflow::core::SerialExecutor;
-using mediaflow::core::Stage;
+using mediaflow::core::VideoStage;
 using mediaflow::core::StageError;
-using mediaflow::core::StageResult;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::Task;
 using mediaflow::core::ThreadPoolExecutor;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TrackId;
 using mediaflow::core::TrackResult;
 using mediaflow::core::byte_buffer_traits;
@@ -109,16 +109,16 @@ class CompletionGate {
   std::vector<TrackId> order_;
 };
 
-class GatedTrackStage final : public Stage {
+class GatedTrackStage final : public VideoStage {
  public:
   GatedTrackStage(std::string_view name, Executor& executor, TrackId track,
                   std::vector<SampleSpec> specs, CompletionGate& gate)
-      : Stage(name, executor), track_(track), specs_(std::move(specs)), gate_(gate) {}
+      : VideoStage(name, executor), track_(track), specs_(std::move(specs)), gate_(gate) {}
 
  protected:
-  Task<StageResult> on_execute(const Token&) override {
+  Task<VideoResult> on_execute(const VideoToken&) override {
     if (!gate_.wait_turn(track_)) {
-      co_return StageResult::failed(StageError::invalid_flow);
+      co_return VideoResult::failed(StageError::invalid_flow);
     }
 
     std::vector<LayerSample> samples;
@@ -133,7 +133,7 @@ class GatedTrackStage final : public Stage {
     }
 
     gate_.finish(track_);
-    co_return StageResult::success(std::move(samples));
+    co_return VideoResult::success(std::move(samples));
   }
 
  private:
@@ -151,7 +151,7 @@ class RecordingEffectStage final : public EffectStage {
   std::vector<RenderedLayer> rendered;
 
  protected:
-  Task<StageResult> on_render(const Token&, const std::vector<TrackResult>& tracks,
+  Task<VideoResult> on_render(const VideoToken&, const std::vector<TrackResult>& tracks,
                               const OrderedLayers& layers,
                               const mediaflow::core::EffectParams*) override {
     ++render_calls;
@@ -168,7 +168,7 @@ class RecordingEffectStage final : public EffectStage {
       rendered.push_back(entry);
     }
 
-    co_return StageResult::success(make_frame(999));
+    co_return VideoResult::success(make_frame(999));
   }
 };
 
@@ -191,7 +191,7 @@ FlowRun run_once(const std::array<TrackId, 3>& release_order) {
   SerialExecutor track_strand2(pool);
   CompletionGate gate;
 
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& track0 = builder.add_stage<GatedTrackStage>(
       "track-0", track_strand0, 0, std::vector<SampleSpec>{{900, 7, 900}, {800, 7, 800}}, gate);
   auto& track1 = builder.add_stage<GatedTrackStage>(
@@ -222,9 +222,9 @@ FlowRun run_once(const std::array<TrackId, 3>& release_order) {
     }
   });
 
-  Token token;
+  VideoToken token;
   token.active_tracks = tracks;
-  const StageResult result = wait_on(effect_strand, built.flow.execute(token));
+  const VideoResult result = wait_on(effect_strand, built.flow.execute(token));
   releaser.join();
 
   run.completion = gate.order();

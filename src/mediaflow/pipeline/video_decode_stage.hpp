@@ -23,8 +23,7 @@
 #include <string_view>
 
 #include "mediaflow/core/executor/executor.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
 #include "mediaflow/pipeline/demux_stage.hpp"
 #include "mediaflow/pipeline/frame_reorder.hpp"
@@ -38,7 +37,7 @@ struct VideoDecodeConfig {
   std::size_t max_packets_per_token = 4096;
 };
 
-class VideoDecodeStage final : public core::Stage {
+class VideoDecodeStage final : public core::VideoStage {
  public:
   VideoDecodeStage(std::string_view name, core::Executor& executor,
                    std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
@@ -52,7 +51,7 @@ class VideoDecodeStage final : public core::Stage {
   hal::IVideoDecoder& decoder() noexcept { return *decoder_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   std::unique_ptr<hal::IVideoDecoder> decoder_;
@@ -70,6 +69,9 @@ class VideoDecodeStage final : public core::Stage {
   std::optional<std::chrono::nanoseconds> segment_start_pts_;
   // 当前段已经解出的最大呈现时刻；倒放据此判断需要回退到前一 GOP。
   std::optional<std::chrono::nanoseconds> last_decoded_pts_;
+  // 倒放 GOP 回退的 seek 许可：每次成功产出帧后重新允许，防止落点异常时
+  // （seek 后段起点仍晚于目标）无限重试。
+  bool gop_seek_armed_ = true;
 
   // 同一时刻只允许一个 token 在解码器内推进：stage 的 epoch/重排缓冲/取包都不
   // 支持重入，而 strand 在协程挂起时会让出，其它 token 会落在同一段代码上。

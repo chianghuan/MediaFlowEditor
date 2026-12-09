@@ -8,7 +8,7 @@ Metrics::Metrics(MetricsSink& sink, NowFunction now_fn) noexcept : sink_(&sink),
   }
 }
 
-void Metrics::phase(WaitPhase phase, std::string_view stage, const Token& token,
+void Metrics::phase(WaitPhase phase, std::string_view stage, const TokenContext& context,
                     std::chrono::nanoseconds duration) const {
   if (sink_ == nullptr) {
     return;
@@ -17,8 +17,8 @@ void Metrics::phase(WaitPhase phase, std::string_view stage, const Token& token,
   PhaseSample sample;
   sample.phase = phase;
   sample.stage = stage;
-  sample.token_id = token.id;
-  sample.epoch = token.epoch;
+  sample.token_id = context.id;
+  sample.epoch = context.epoch;
   sample.duration = duration;
   sink_->on_phase(sample);
 }
@@ -36,11 +36,12 @@ std::chrono::nanoseconds PhaseTimer::elapsed() const noexcept {
   return metrics_->now() - start_;
 }
 
-void PhaseTimer::record(WaitPhase phase, std::string_view stage, const Token& token) const {
+void PhaseTimer::record(WaitPhase phase, std::string_view stage,
+                        const TokenContext& context) const {
   if (metrics_ == nullptr || !metrics_->enabled()) {
     return;
   }
-  metrics_->phase(phase, stage, token, elapsed());
+  metrics_->phase(phase, stage, context, elapsed());
 }
 
 }  // namespace mediaflow::core

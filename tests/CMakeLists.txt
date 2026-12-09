@@ -26,6 +26,7 @@ add_executable(mediaflow_unit_tests
   unit/epoch_cancel_test.cpp
   unit/error_trace_test.cpp
   unit/output_sink_test.cpp
+  unit/paced_pipeline_test.cpp
   unit/executor_test.cpp
   unit/serial_executor_test.cpp
   unit/frame_allocator_test.cpp
@@ -61,12 +62,16 @@ add_executable(mediaflow_unit_tests
 target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow::pipeline mediaflow_hal_mock)
 mediaflow_set_project_options(mediaflow_unit_tests)
 
+target_sources(mediaflow_unit_tests PRIVATE
+  unit/desktop_renderer_test.cpp
+)
+target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_common)
+
 if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
   target_sources(mediaflow_unit_tests PRIVATE
-    unit/desktop_renderer_test.cpp
     unit/desktop_window_test.cpp
   )
-  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_desktop_preview)
+  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_windows)
 endif()
 
 # 容器与软解码用例只在检测到 FFmpeg 时注册；无 FFmpeg 环境下核心模块测试照常运行。
@@ -88,8 +93,12 @@ if(MEDIAFLOW_FFMPEG_FOUND)
 
   # 编辑器层依赖 ffmpeg 读取/解码，其用例随 ffmpeg 一起注册。
   target_sources(mediaflow_unit_tests PRIVATE
+    unit/audio_flow_test.cpp
     unit/editor_test.cpp
     unit/present_geometry_test.cpp
+    unit/source_gate_test.cpp
+    unit/source_runtime_test.cpp
+    unit/epoch_barrier_test.cpp
     unit/video_surface_test.cpp
   )
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::editor)

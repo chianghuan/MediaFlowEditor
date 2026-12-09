@@ -28,8 +28,10 @@
 - [ ] 5.1 实现有界 SpscAudioRingBuffer 与 AudioOutputStage：预渲染侧写 interleaved float32，回调侧只读、部分拷贝、欠载填静音和原子统计；用分配/锁计数与并发测试验证回调无分配、无锁、无等待、无容器访问
 - [ ] 5.2 实现实时预渲染 Sink 的水位驱动、10–20ms 分块、部分写余量和 epoch 原子发布；用可控 Mock 设备验证预填、欠载、代次变化填静音以及 reset 均在回调外完成
 - [ ] 5.3 实现离线 AudioSink 的样本区间推进、效果预卷与尾部裁剪；用带 20ms 延迟效果和非整帧区间验证未就绪不以静音冒充、输出严格对齐且总长度不变
-- [ ] 5.4 实现 AudioLatencyAggregator 聚合设备、效果和呈现延迟；用 mock 延迟源验证呈现时刻排期及 TimeStretch 延迟被纳入，不向 playback-sync 引入修正调度职责
+- [ ] 5.4 实现 AudioLatencyAggregator 聚合设备、效果和呈现延迟；用 mock 延迟源验证呈现时刻排期及 TimeStretch 延迟被纳入，不引入主从修正调度职责
 - [ ] 5.5 用同一时间线和参数轨迹分别跑实时预渲染与离线 Sink，覆盖 0.5x/2x、reverse、效果和全静音；逐样本验证除设备欠载填充外一致，节点中无 Sink 类型分支
+- [ ] 5.6 实现统一时间线时钟接入与漂移补偿：实时预渲染按墙钟时间线位置计算目标样本区间，以 ring 水位长期趋势估计 ppm 偏差并经 swr 动态比率补偿（上限 ±0.3%）；用注入 ±100ppm 偏差的 Mock 时钟验证不触发 seek/epoch、补偿比率有界、无爆音与样本重复
+- [ ] 5.7 离线 Sink 以名义时钟（样本序号 × 1/采样率）推进，不读墙钟；验证重复导出逐样本一致、样本数与时间线严格相等
 
 ## 6. 有界 PCM 缓存准备
 
@@ -40,7 +42,7 @@
 ## 7. PlayerGraph 与播放生命周期
 
 - [ ] 7.1 扩展 MediaFlowEditor/player 的可选 IAudioOutput 注入并装配 AudioFlow；用 Mock 设备验证无设备时纯视频兼容、无音频 clip 不打开设备、声明音频后的设备/缓存失败显式返回错误
-- [ ] 7.2 在 driver 接通 play/tick/pause/resume/seek/speed/stop/shutdown：resume 重锚预填但不伪造 epoch，seek/speed 走统一 barrier，自然结束 drain 尾音；用可控 Mock 验证旧样本不输出且析构后无回调
+- [ ] 7.2 在 driver 接通 play/tick/pause/resume/seek/speed/stop/shutdown，tick 按统一时间线位置推进：resume 重锚预填但不伪造 epoch，seek/speed 走统一 barrier，自然结束 drain 尾音；用可控 Mock 验证旧样本不输出且析构后无回调
 - [ ] 7.3 将 set_volume/set_mute 作为 driver command 作用于后续 AudioRequest；验证 0.5 增益和等长静音生效、视频与播放头继续推进，reader、图和 PCM 缓存均不重建
 - [ ] 7.4 暴露缓存字节、decoded/push/nonzero/reverse、播放期容器读取、underrun 和最后 epoch 统计；用单视频+单音频、前正后倒真实 MP4/Mock 验证统计与实际提交一致且无错误
 

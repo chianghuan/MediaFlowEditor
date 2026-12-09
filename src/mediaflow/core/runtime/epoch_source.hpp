@@ -24,7 +24,7 @@
 #include <cstdint>
 
 #include "mediaflow/core/runtime/cancel_view.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 
 namespace mediaflow::core {
 
@@ -56,14 +56,14 @@ class EpochSource {
   std::size_t cancel_before(std::uint64_t epoch, TokenAdmission& admission) noexcept;
 
   // token 的代次是否已落后于当前目标（软过期）。
-  bool stale(const Token& token) const noexcept;
+  bool stale(const TokenContext& context) const noexcept;
   bool stale(std::uint64_t epoch) const noexcept;
 
-  // token 是否已被硬取消。
-  bool cancelled(const Token& token) const noexcept;
+  // 请求是否已被硬取消。
+  bool cancelled(const TokenContext& context) const noexcept;
   bool cancelled(std::uint64_t epoch) const noexcept;
 
-  // 交给 TokenPump / Token 的取消视图；生命周期与 *this 相同。
+  // 交给 TokenPump / TokenContext 的取消视图；生命周期与 *this 相同。
   CancelView view() const noexcept;
 
  private:

@@ -18,7 +18,7 @@
 #include <vector>
 
 #include "mediaflow/core/error.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 
 namespace mediaflow::core {
@@ -79,10 +79,10 @@ class TokenAdmission {
   std::size_t available() const noexcept;
 
   // 非阻塞取槽：关闭时返回 shutting_down，无空槽时返回 no_slot。
-  Expected<Slot> try_acquire(const Token& token);
+  Expected<Slot> try_acquire(const VideoToken& token);
 
   // 阻塞取槽直到有空槽；关闭或超时返回错误。默认无限等待。
-  Expected<Slot> acquire(const Token& token,
+  Expected<Slot> acquire(const VideoToken& token,
                          std::chrono::milliseconds timeout = std::chrono::milliseconds::max());
 
   // 拒绝新 token 并唤醒等待者；已发放的槽位仍由持有者决定何时归还（关停时由排空等待）。

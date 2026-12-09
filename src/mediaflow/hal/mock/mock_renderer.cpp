@@ -145,7 +145,7 @@ core::Status MockRenderer::configure(const RendererConfig& config) {
 }
 
 core::Task<core::Expected<RenderResult>> MockRenderer::render(const RenderRequest& request,
-                                                              const core::Token& /*token*/) {
+                                                              const core::VideoToken& /*token*/) {
   if (!configured_) {
     co_return core::Expected<RenderResult>(core::ErrorCode::not_ready);
   }

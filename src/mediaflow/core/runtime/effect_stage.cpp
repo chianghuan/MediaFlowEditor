@@ -22,7 +22,7 @@ bool layer_before(const LayerSample& lhs, const LayerSample& rhs) {
 
 // 本拍片段计划里该轨道的请求；没有计划或轨道无素材时返回 nullptr。
 // 转场重叠时同一轨道会有两个请求，物化只服务「一轨一帧」，取第一个即可。
-const ClipRequest* find_clip(const Token& token, TrackId track) noexcept {
+const ClipRequest* find_clip(const VideoToken& token, TrackId track) noexcept {
   for (const ClipRequest& request : token.clips) {
     if (request.track == track) {
       return &request;
@@ -35,18 +35,18 @@ const ClipRequest* find_clip(const Token& token, TrackId track) noexcept {
 
 EffectStage::EffectStage(std::string_view name, Executor& executor, std::vector<TrackId> tracks,
                          TrackFallbackConfig fallback, const EffectParamsVersion* params)
-    : Stage(name, executor),
+    : VideoStage(name, executor),
       tracks_(std::move(tracks)),
       fallback_(fallback),
       params_version_(params) {}
 
-std::optional<LayerSample> EffectStage::on_placeholder(const Token&, const TrackResult&) {
+std::optional<LayerSample> EffectStage::on_placeholder(const VideoToken&, const TrackResult&) {
   return std::nullopt;
 }
 
-Task<StageResult> EffectStage::on_execute(const Token& token) {
+Task<VideoResult> EffectStage::on_execute(const VideoToken& token) {
   if (inputs().size() != tracks_.size()) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
 
   // 全链唯一的参数读取点：本拍所有图层共用这一份快照，后续不再回读版本源。
@@ -56,7 +56,23 @@ Task<StageResult> EffectStage::on_execute(const Token& token) {
   const std::vector<TrackResult> tracks = co_await join_tracks(*this, tracks_, token);
   // 等齐轨道期间可能被 seek 作废：直接放弃排序与合成，避免为过期帧消耗算力。
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
+  }
+  // 播放态严重迟到或所有活动轨道已早停跳过：省去多轨合成算力，尽快归还槽位。
+  if (token.expired_for_playback()) {
+    co_return VideoResult::skipped();
+  }
+  bool any_skipped = false;
+  bool any_non_skipped_active = false;
+  for (const TrackResult& track : tracks) {
+    if (track.result.status == StageStatus::skipped) {
+      any_skipped = true;
+    } else if (track.result.status != StageStatus::no_material) {
+      any_non_skipped_active = true;
+    }
+  }
+  if (any_skipped && !any_non_skipped_active) {
+    co_return VideoResult::skipped();
   }
 
   std::size_t sample_count = 0;

@@ -8,7 +8,7 @@ ExportSinkStage::ExportSinkStage(std::string_view name, Executor& executor,
                                  IFrameCommitter& committer, TokenId first_token_id,
                                  std::chrono::nanoseconds last_committed_ts, bool has_committed,
                                  TransparentFrameFactory transparent_frame)
-    : Stage(name, executor),
+    : VideoStage(name, executor),
       committer_(committer),
       transparent_frame_(std::move(transparent_frame)),
       next_id_(first_token_id),
@@ -33,16 +33,16 @@ void ExportSinkStage::resume(TokenId next_token_id,
   committed_ = 0;
 }
 
-Task<StageResult> ExportSinkStage::on_execute(const Token& token) {
+Task<VideoResult> ExportSinkStage::on_execute(const VideoToken& token) {
   if (inputs().size() != 1) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
 
   if (aborted_ || token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
-  StageResult upstream = co_await execute_input(0, token);
+  VideoResult upstream = co_await execute_input(0, token);
   if (upstream.status == StageStatus::failed || upstream.status == StageStatus::cancelled ||
       upstream.status == StageStatus::skipped) {
     co_return upstream;
@@ -56,35 +56,35 @@ Task<StageResult> ExportSinkStage::on_execute(const Token& token) {
     }
     frame = transparent_frame_();
     if (!frame.valid()) {
-      co_return StageResult::missing();
+      co_return VideoResult::missing();
     }
   }
 
   // 等上游期间被取消：不进入待提交队列。
   if (aborted_ || token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
   if (!epoch_initialized_) {
     epoch_initialized_ = true;
-    epoch_ = token.epoch;
-  } else if (token.epoch != epoch_) {
+    epoch_ = token.context.epoch;
+  } else if (token.context.epoch != epoch_) {
     // 单次导出行内 epoch 必须恒定；不同代次属于另一次运行（或旧运行迟到帧），
     // 直接丢弃，不清空当前 pending、也不重置序号。
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
-  if (token.id < next_id_) {
-    co_return StageResult::failed(StageError::invalid_flow);
+  if (token.context.id < next_id_) {
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
 
-  const auto inserted = pending_.try_emplace(token.id, PendingFrame{token, frame});
+  const auto inserted = pending_.try_emplace(token.context.id, PendingFrame{token, frame});
   if (!inserted.second) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
 
   const Status status = commit_ready();
   if (!status.ok()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   co_return upstream;
@@ -97,7 +97,7 @@ Status ExportSinkStage::commit_ready() {
       break;
     }
 
-    const Token& token = front->second.token;
+    const VideoToken& token = front->second.token;
     if (has_committed_ && token.timeline_ts <= last_committed_ts_) {
       pending_.erase(front);
       return ErrorCode::invalid_argument;
@@ -105,7 +105,7 @@ Status ExportSinkStage::commit_ready() {
 
     PhaseTimer present(metrics());
     const Status status = committer_.commit(token, front->second.frame);
-    present.record(WaitPhase::present, name(), token);
+    present.record(WaitPhase::present, name(), token.context);
     if (!status.ok()) {
       pending_.erase(front);
       return status;

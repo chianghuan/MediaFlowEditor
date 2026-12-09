@@ -8,7 +8,7 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::StageError;
-using core::StageResult;
+using core::VideoResult;
 using core::StageStatus;
 
 // 压缩包载荷的自有分配：data/owner 由 EncodedPacket 内部管理，结构体本身很小。
@@ -29,7 +29,10 @@ bool not_ready(core::ErrorCode error) noexcept {
 
 VideoEncodeStage::VideoEncodeStage(std::string_view name, core::Executor& executor,
                                    hal::IVideoEncoder& encoder, VideoEncodeConfig config)
-    : Stage(name, executor), encoder_(encoder), config_(config), packet_pool_(packet_traits()) {}
+    : core::VideoStage(name, executor),
+      encoder_(encoder),
+      config_(config),
+      packet_pool_(packet_traits()) {}
 
 core::Status VideoEncodeStage::prepare() {
   const core::Status configured = encoder_.configure(config_.encoder);
@@ -42,52 +45,52 @@ core::Status VideoEncodeStage::prepare() {
   return {};
 }
 
-core::Task<StageResult> VideoEncodeStage::on_execute(const core::Token& token) {
+core::Task<VideoResult> VideoEncodeStage::on_execute(const core::VideoToken& token) {
   if (inputs().size() != 1) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
-  StageResult upstream = co_await execute_input(0, token);
+  VideoResult upstream = co_await execute_input(0, token);
   if (upstream.status != StageStatus::ok) {
     co_return upstream;
   }
   if (!upstream.frame.valid()) {
-    co_return StageResult::missing();
+    co_return VideoResult::missing();
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
   if (!prepared_ && !prepare().ok()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   if (!encoder_.submit_frame(upstream.frame, token.timeline_ts).ok()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
   ++submitted_;
 
   core::Expected<hal::EncodedPacket> packet = co_await encoder_.retrieve_packet();
   if (!packet) {
-    co_return not_ready(packet.error()) ? StageResult::missing()
-                                        : StageResult::failed(StageError::execution_failed);
+    co_return not_ready(packet.error()) ? VideoResult::missing()
+                                        : VideoResult::failed(StageError::execution_failed);
   }
 
   core::BufferHandle handle = packet_pool_.acquire();
   if (!handle.valid()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
   auto* payload = handle.as<EncodedPacketFrame>();
   if (payload == nullptr) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
   payload->packet = std::move(packet.value());
   ++emitted_;
 
-  co_return StageResult::success(core::FrameRef(std::move(handle)));
+  co_return VideoResult::success(core::FrameRef(std::move(handle)));
 }
 
 }  // namespace mediaflow::pipeline

@@ -6,7 +6,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/pipeline/transform_stage.hpp"
 #include "support/test_framework.hpp"
 
@@ -37,18 +37,18 @@ VideoFrameFormat rgb_frame(std::uint32_t width, std::uint32_t height) {
 }
 
 // 源帧：逐像素的红色分量作为编号，其余通道写入可区分的值。
-class PatternSourceStage final : public core::Stage {
+class PatternSourceStage final : public core::VideoStage {
  public:
   PatternSourceStage(core::Executor& executor, VideoFrameFormat format)
-      : Stage("pattern-source", executor),
+      : core::VideoStage("pattern-source", executor),
         format_(format),
         pool_(core::byte_buffer_traits(mediaflow::pipeline::frame_byte_size(format))) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
     core::BufferHandle handle = pool_.acquire();
     if (!handle.valid()) {
-      co_return core::StageResult::failed(core::StageError::execution_failed);
+      co_return core::VideoResult::failed(core::StageError::execution_failed);
     }
     auto* data = static_cast<std::uint8_t*>(handle.data());
     for (std::uint32_t y = 0; y < format_.height; ++y) {
@@ -61,7 +61,7 @@ class PatternSourceStage final : public core::Stage {
         data[index + 3] = 255;
       }
     }
-    co_return core::StageResult::success(core::FrameRef(std::move(handle)));
+    co_return core::VideoResult::success(core::FrameRef(std::move(handle)));
   }
 
  private:
@@ -78,13 +78,13 @@ struct TransformRun {
 
 TransformRun run_transform(const TransformConfig& config) {
   core::InlineExecutor executor;
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& stage_source = builder.add_stage<PatternSourceStage>(executor, config.frame);
   auto& transform = builder.add_stage<TransformStage>("transform", executor, config);
   EXPECT_EQ(builder.connect(stage_source, transform), core::FlowError::none);
   EXPECT_EQ(builder.set_output(transform), core::FlowError::none);
 
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
   TransformRun run;
   run.width = config.output_width();
   run.height = config.output_height();
@@ -92,9 +92,9 @@ TransformRun run_transform(const TransformConfig& config) {
     return run;
   }
 
-  core::Token token;
-  token.epoch = 1;
-  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  core::VideoToken token;
+  token.context.epoch = 1;
+  const core::VideoResult result = core::sync_wait(built.flow.execute(token));
   run.status = result.status;
   if (result.frame.valid()) {
     const auto* bytes = static_cast<const std::uint8_t*>(result.frame.payload());

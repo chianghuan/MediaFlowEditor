@@ -8,8 +8,9 @@
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/renderer.hpp"
-#include "mediaflow/platform/desktop_preview/desktop_renderer.hpp"
+#include "mediaflow/platform/common/cpu_renderer.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -18,7 +19,7 @@ using mediaflow::core::BufferHandle;
 using mediaflow::core::ErrorCode;
 using mediaflow::core::Expected;
 using mediaflow::core::FrameRef;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::hal::BlendMode;
 using mediaflow::hal::ExternalTexture;
 using mediaflow::hal::GpuTexture;
@@ -31,8 +32,8 @@ using mediaflow::hal::RenderResult;
 using mediaflow::hal::RendererConfig;
 using mediaflow::hal::TextureDescriptor;
 using mediaflow::hal::TextureKind;
-using mediaflow::platform::desktop_preview::DesktopCpuRenderer;
-using mediaflow::platform::desktop_preview::DesktopGpuContext;
+using mediaflow::platform::common::DesktopCpuRenderer;
+using mediaflow::platform::common::DesktopGpuContext;
 
 FrameRef make_solid_frame(IGpuContext& context, std::uint32_t width,
                           std::uint32_t height, PixelFormat format,
@@ -72,8 +73,8 @@ Expected<RenderResult> render_layers(DesktopCpuRenderer& renderer,
   RenderRequest request;
   request.layers = layers;
   request.pts = std::chrono::milliseconds(33);
-  Token token;
-  token.epoch = 1;
+  VideoToken token;
+  token.context.epoch = 1;
   return mediaflow::core::sync_wait(renderer.render(request, token));
 }
 

@@ -31,6 +31,7 @@ struct PacketPrefetcher::State {
   core::Executor* consumer_executor = nullptr;
   hal::StreamKind kind = hal::StreamKind::video;
   std::size_t capacity = 8;
+  SourceReadContext context{};
 };
 
 PacketPrefetcher::PacketPrefetcher(IEncodedPacketSource& source, core::Executor& io_executor,
@@ -40,8 +41,33 @@ PacketPrefetcher::PacketPrefetcher(IEncodedPacketSource& source, core::Executor&
   state_->io_executor = &io_executor;
   state_->consumer_executor = &consumer_executor;
   state_->kind = config.kind;
+  state_->context = config.context;
   // 容量 0 等价于 1：至少要有一路在途读，否则无法前进。
   state_->capacity = config.capacity == 0 ? 1 : config.capacity;
+}
+
+void PacketPrefetcher::set_epoch(std::uint64_t epoch) {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (state_->context.epoch == epoch) {
+    return;
+  }
+  state_->context.epoch = epoch;
+  // 旧代次的在途读与缓存全部作废；等待者由 seek 重新补充。
+  ++state_->generation;
+  state_->cache.clear();
+}
+
+void PacketPrefetcher::restart() {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    // 旧代次的在途读与缓存全部作废；新代次从 barrier 落点重新填充。
+    ++state_->generation;
+    state_->cache.clear();
+    state_->eof = false;
+    state_->error = ErrorCode::none;
+    state_->seeking = false;
+  }
+  arm(state_);
 }
 
 PacketPrefetcher::~PacketPrefetcher() {
@@ -55,6 +81,7 @@ PacketPrefetcher::~PacketPrefetcher() {
 void PacketPrefetcher::arm(const std::shared_ptr<State>& state) {
   std::size_t start = 0;
   std::uint64_t generation = 0;
+  SourceReadContext context{};
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     if (state->stopped || state->seeking || state->eof || state->error != ErrorCode::none) {
@@ -66,19 +93,21 @@ void PacketPrefetcher::arm(const std::shared_ptr<State>& state) {
     }
     start = state->capacity - queued;
     generation = state->generation;
+    context = state->context;
     state->in_flight += start;
   }
 
   // 不能在持锁时投递：InlineExecutor 会同步执行 read_once，造成自锁。
   for (std::size_t index = 0; index < start; ++index) {
-    core::dispatch_on(*state->io_executor, read_once(state, generation));
+    core::dispatch_on(*state->io_executor, read_once(state, generation, context));
   }
 }
 
 core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
-                                             std::uint64_t generation) {
+                                             std::uint64_t generation,
+                                             SourceReadContext context) {
   // 只碰容器的地方：必须运行在 IO 执行器上。
-  core::Expected<SourcePacket> result = state->source->next(state->kind);
+  core::Expected<SourcePacket> result = state->source->next(context, state->kind);
 
   std::shared_ptr<core::CallbackAwaiter> waiter;
   bool refill = false;
@@ -87,21 +116,29 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
     if (state->in_flight > 0) {
       --state->in_flight;
     }
-    if (state->stopped || generation != state->generation) {
-      // seek/flush 已作废这一代读：丢弃结果，不污染新代次的缓存。
-      co_return;
-    }
-    if (!result) {
-      if (result.error() == ErrorCode::container_eof) {
-        state->eof = true;
+    // 完成时双重校验：代次或读取代次变化都说明结果属于旧事务。
+    // 旧事务只丢弃结果，不污染新代次缓存；下面仍会唤醒等待者，
+    // 让它按新代次重新补位，避免容量 1 时单在途读永久挂起。
+    const bool stale = state->stopped || generation != state->generation ||
+                       context.epoch != state->context.epoch;
+    // cancelled 表示 barrier 主动打断在途读：不是错误，也不能写入 eof/error；
+    // 后续 seek/flush 会重新补位，因此这里不唤醒等待者，避免立刻空转重读。
+    const bool aborted = !result && result.error() == ErrorCode::cancelled;
+    if (!stale && !aborted) {
+      if (!result) {
+        if (result.error() == ErrorCode::container_eof) {
+          state->eof = true;
+        } else {
+          state->error = result.error();
+        }
       } else {
-        state->error = result.error();
+        state->cache.push_back(std::move(result.value()));
+        refill = true;
       }
-    } else {
-      state->cache.push_back(std::move(result.value()));
-      refill = true;
     }
-    waiter = std::move(state->waiter);
+    if (!aborted) {
+      waiter = std::move(state->waiter);
+    }
   }
 
   if (waiter) {
@@ -150,6 +187,7 @@ core::Task<core::Expected<SourcePacket>> PacketPrefetcher::next() {
 }
 
 core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timeline_ts) {
+  SourceReadContext context{};
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     ++state_->generation;
@@ -157,10 +195,11 @@ core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timelin
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;
+    context = state_->context;
   }
 
   co_await core::schedule_on(*state_->io_executor);
-  const core::Status status = state_->source->seek(timeline_ts);
+  const core::Status status = state_->source->seek(context, timeline_ts);
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->seeking = false;
@@ -176,6 +215,7 @@ core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timelin
 }
 
 core::Task<core::Status> PacketPrefetcher::flush() {
+  SourceReadContext context{};
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     ++state_->generation;
@@ -183,10 +223,11 @@ core::Task<core::Status> PacketPrefetcher::flush() {
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;
+    context = state_->context;
   }
 
   co_await core::schedule_on(*state_->io_executor);
-  const core::Status status = state_->source->flush();
+  const core::Status status = state_->source->flush(context);
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->seeking = false;

@@ -41,12 +41,14 @@ std::size_t EpochSource::cancel_before(std::uint64_t epoch,
   return admission.invalidate_epochs_before(epoch);
 }
 
-bool EpochSource::stale(const Token& token) const noexcept { return stale(token.epoch); }
+bool EpochSource::stale(const TokenContext& context) const noexcept {
+  return stale(context.epoch);
+}
 
 bool EpochSource::stale(std::uint64_t epoch) const noexcept { return epoch < current(); }
 
-bool EpochSource::cancelled(const Token& token) const noexcept {
-  return cancelled(token.epoch);
+bool EpochSource::cancelled(const TokenContext& context) const noexcept {
+  return cancelled(context.epoch);
 }
 
 bool EpochSource::cancelled(std::uint64_t epoch) const noexcept { return epoch < floor(); }

@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -9,7 +11,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/core/runtime/token_pump.hpp"
 #include "mediaflow/core/timeline/frame_table.hpp"
 #include "support/test_framework.hpp"
@@ -17,36 +19,71 @@
 namespace {
 
 using mediaflow::core::byte_buffer_traits;
+using mediaflow::core::CancelView;
+using mediaflow::core::ClipRequest;
 using mediaflow::core::Executor;
 using mediaflow::core::FixedIntervalClock;
-using mediaflow::core::FlowBuilder;
-using mediaflow::core::FlowBuildResult;
+using mediaflow::core::VideoFlowBuilder;
+using mediaflow::core::VideoFlowBuildResult;
 using mediaflow::core::FlowError;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::InlineExecutor;
-using mediaflow::core::Stage;
-using mediaflow::core::StageResult;
+using mediaflow::core::LayerSample;
+using mediaflow::core::OutputKind;
+using mediaflow::core::TokenContext;
+using mediaflow::core::VideoStage;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::Task;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenAdmission;
 using mediaflow::core::TokenId;
 using mediaflow::core::TokenPump;
 using mediaflow::core::TokenPumpConfig;
 using mediaflow::core::TrackId;
 
+template <class T>
+concept HasFrameMember = requires(const T& value) { value.frame; };
+
+template <class T>
+concept HasSamplesMember = requires(const T& value) { value.samples; };
+
+template <class T>
+concept HasTimelineTsMember = requires(const T& value) { value.timeline_ts; };
+
+template <class T>
+concept HasClipsMember = requires(const T& value) { value.clips; };
+
+template <class T>
+concept HasVideoRequestMembers = requires(const T& value) {
+  value.timeline_ts;
+  value.active_tracks;
+  value.clip_plan;
+  value.clips;
+  value.scrub;
+};
+
+static_assert(std::same_as<decltype(VideoToken::context), TokenContext>);
+static_assert(std::same_as<decltype(VideoResult::frame), FrameRef>);
+static_assert(std::same_as<decltype(VideoResult::samples), std::vector<LayerSample>>);
+static_assert(!HasFrameMember<TokenContext> && !HasSamplesMember<TokenContext>);
+static_assert(!HasFrameMember<VideoToken> && !HasSamplesMember<VideoToken>);
+static_assert(HasFrameMember<VideoResult> && HasSamplesMember<VideoResult>);
+static_assert(HasVideoRequestMembers<VideoToken>);
+static_assert(!HasTimelineTsMember<TokenContext> && !HasClipsMember<TokenContext>);
+
 // 每次执行取一个池化帧，用于验证在途帧数受槽位容量约束。
-class FrameSourceStage final : public Stage {
+class FrameSourceStage final : public VideoStage {
  public:
   FrameSourceStage(std::string_view name, Executor& executor, FrameBufferPool& pool, int value)
-      : Stage(name, executor), pool_(pool), value_(value) {}
+      : VideoStage(name, executor), pool_(pool), value_(value) {}
 
  protected:
-  Task<StageResult> on_execute(const Token&) override {
+  Task<VideoResult> on_execute(const VideoToken&) override {
     auto handle = pool_.acquire();
     *handle.as<int>() = value_;
-    co_return StageResult::success(FrameRef(std::move(handle)));
+    co_return VideoResult::success(FrameRef(std::move(handle)));
   }
 
  private:
@@ -56,13 +93,59 @@ class FrameSourceStage final : public Stage {
 
 }  // namespace
 
+TEST(VideoToken, SeparatesSharedContextFromVideoPayload) {
+  VideoToken request;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+  std::atomic<std::uint64_t> current{8};
+  std::atomic<std::uint64_t> floor{8};
+
+  request.context.id = TokenId{17};
+  request.context.epoch = 7;
+  request.context.speed = 1.25;
+  request.context.output_kind = OutputKind::export_;
+  request.context.deadline = deadline;
+  request.context.cancel = CancelView(&current, &floor);
+
+  request.timeline_ts = std::chrono::milliseconds(120);
+  request.active_tracks = {2};
+  request.clip_plan = true;
+  ClipRequest clip;
+  clip.track = 2;
+  clip.clip_id = 19;
+  clip.source_ts = std::chrono::milliseconds(80);
+  request.clips = {clip};
+  request.scrub.active = true;
+
+  EXPECT_EQ(request.context.id, TokenId{17});
+  EXPECT_EQ(request.context.epoch, std::uint64_t{7});
+  EXPECT_NEAR(request.context.speed, 1.25, 1e-9);
+  EXPECT_EQ(request.context.output_kind, OutputKind::export_);
+  EXPECT_EQ(request.context.deadline, deadline);
+  EXPECT_TRUE(request.context.cancel.active());
+  EXPECT_TRUE(request.cancelled());
+  EXPECT_TRUE(request.stale());
+
+  EXPECT_EQ(request.timeline_ts, std::chrono::milliseconds(120));
+  EXPECT_EQ(request.active_tracks, (std::vector<TrackId>{2}));
+  EXPECT_TRUE(request.clip_plan);
+  ASSERT_EQ(request.clips.size(), static_cast<std::size_t>(1));
+  EXPECT_EQ(request.clips[0].track, TrackId{2});
+  EXPECT_EQ(request.clips[0].clip_id, std::uint64_t{19});
+  EXPECT_EQ(request.clips[0].source_ts, std::chrono::milliseconds(80));
+  EXPECT_TRUE(request.scrub.active);
+
+  request.context.epoch = 8;
+  EXPECT_FALSE(request.cancelled());
+  EXPECT_FALSE(request.stale());
+}
+
 TEST(TokenPump, WarmupPreRollsCapacityMinusOne) {
   TokenAdmission admission(3);
   FixedIntervalClock clock(25);
 
-  std::vector<Token> tokens;
+  std::vector<VideoToken> tokens;
   std::vector<TokenAdmission::Slot> slots;
-  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
     tokens.push_back(std::move(token));
     slots.push_back(std::move(slot));
   });
@@ -79,16 +162,57 @@ TEST(TokenPump, WarmupPreRollsCapacityMinusOne) {
   EXPECT_EQ(pump.next_index(), TokenId{2});
 
   ASSERT_EQ(tokens.size(), static_cast<std::size_t>(2));
-  EXPECT_EQ(tokens[0].id, TokenId{0});
+  EXPECT_EQ(tokens[0].context.id, TokenId{0});
   EXPECT_EQ(tokens[0].timeline_ts, std::chrono::nanoseconds::zero());
-  EXPECT_EQ(tokens[1].id, TokenId{1});
+  EXPECT_EQ(tokens[1].context.id, TokenId{1});
   EXPECT_EQ(tokens[1].timeline_ts, std::chrono::milliseconds(40));
-  EXPECT_EQ(tokens[1].epoch, std::uint64_t{7});
-  EXPECT_NEAR(tokens[1].speed, 1.5, 1e-9);
+  EXPECT_EQ(tokens[1].context.epoch, std::uint64_t{7});
+  EXPECT_NEAR(tokens[1].context.speed, 1.5, 1e-9);
   EXPECT_EQ(tokens[1].active_tracks, (std::vector<TrackId>{0, 2}));
 
   // warmup 不等待完成；重复 start 不再发放。
   EXPECT_EQ(pump.start(config), static_cast<std::size_t>(0));
+}
+
+TEST(TokenPump, SkipToJumpsFrameIndexAndCountsDropped) {
+  TokenAdmission admission(2);
+  FixedIntervalClock clock(25);
+  std::vector<TokenId> ids;
+  std::vector<std::uint64_t> epochs;
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
+    ids.push_back(token.context.id);
+    epochs.push_back(token.context.epoch);
+    slot.release();
+  });
+
+  TokenPumpConfig config;
+  config.epoch = 5;
+  pump.start(config);
+  ASSERT_EQ(pump.next_index(), TokenId{1});
+  const std::size_t dropped_before = pump.dropped();
+
+  // 墙钟反演发现落后：直接跳到当前帧号，越过的帧计入 dropped。
+  pump.skip_to(10);
+  EXPECT_EQ(pump.next_index(), TokenId{10});
+  EXPECT_EQ(pump.dropped(), dropped_before + 9);
+  ASSERT_TRUE(pump.pump());
+  EXPECT_EQ(ids.back(), TokenId{10});
+  EXPECT_EQ(pump.next_index(), TokenId{11});
+
+  // 丢帧不改变代次：追帧只影响帧号，不触发 seek/barrier。
+  EXPECT_EQ(epochs.back(), std::uint64_t{5});
+
+  // 目标不大于当前帧号时是空操作，不会重复发帧。
+  pump.skip_to(11);
+  EXPECT_EQ(pump.dropped(), dropped_before + 9);
+  pump.skip_to(3);
+  EXPECT_EQ(pump.next_index(), TokenId{11});
+
+  // 连续落后两次：跳帧量只按最终目标计，不重复累加。
+  pump.skip_to(20);
+  pump.skip_to(20);
+  EXPECT_EQ(pump.next_index(), TokenId{20});
+  EXPECT_EQ(pump.dropped(), dropped_before + 9 + 9);
 }
 
 TEST(TokenPump, SlotBackpressureDropsFramesWithoutBlocking) {
@@ -96,9 +220,9 @@ TEST(TokenPump, SlotBackpressureDropsFramesWithoutBlocking) {
   FixedIntervalClock clock(20);  // 20fps = 50ms
 
   std::size_t peak_in_flight = 0;
-  std::vector<Token> tokens;
+  std::vector<VideoToken> tokens;
   std::vector<TokenAdmission::Slot> slots;
-  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
     peak_in_flight = std::max(peak_in_flight, admission.in_flight());
     tokens.push_back(std::move(token));
     slots.push_back(std::move(slot));
@@ -119,7 +243,7 @@ TEST(TokenPump, SlotBackpressureDropsFramesWithoutBlocking) {
   EXPECT_EQ(admission.in_flight(), static_cast<std::size_t>(1));
   EXPECT_TRUE(pump.pump());
   ASSERT_EQ(tokens.size(), static_cast<std::size_t>(3));
-  EXPECT_EQ(tokens.back().id, TokenId{3});
+  EXPECT_EQ(tokens.back().context.id, TokenId{3});
   EXPECT_EQ(tokens.back().timeline_ts, std::chrono::milliseconds(150));
   EXPECT_TRUE(peak_in_flight <= admission.capacity());
 }
@@ -128,7 +252,7 @@ TEST(TokenPump, SingleSlotSkipsWarmup) {
   TokenAdmission admission(1);
   FixedIntervalClock clock(25);
   std::vector<TokenAdmission::Slot> slots;
-  TokenPump pump(admission, clock, [&](Token, TokenAdmission::Slot slot) {
+  TokenPump pump(admission, clock, [&](VideoToken, TokenAdmission::Slot slot) {
     slots.push_back(std::move(slot));
   });
 
@@ -144,7 +268,7 @@ TEST(TokenPump, ClosedAdmissionStopsPumping) {
   FixedIntervalClock clock(25);
   std::size_t issued = 0;
   TokenPump pump(admission, clock,
-                 [&](Token, TokenAdmission::Slot) { ++issued; });
+                 [&](VideoToken, TokenAdmission::Slot) { ++issued; });
 
   admission.close();
   EXPECT_EQ(pump.start(TokenPumpConfig{}), static_cast<std::size_t>(0));
@@ -159,7 +283,7 @@ TEST(TokenPump, StopHaltsFurtherTokens) {
   FixedIntervalClock clock(25);
   std::size_t issued = 0;
   TokenPump pump(admission, clock,
-                 [&](Token, TokenAdmission::Slot) { ++issued; });
+                 [&](VideoToken, TokenAdmission::Slot) { ++issued; });
 
   EXPECT_EQ(pump.start(TokenPumpConfig{}), static_cast<std::size_t>(1));
   pump.stop();
@@ -174,9 +298,9 @@ TEST(TokenPump, RestartRebasesFrameIndexAndKeepsCadence) {
   TokenAdmission admission(3);
   FixedIntervalClock clock(25);  // 40ms/帧
 
-  std::vector<Token> tokens;
+  std::vector<VideoToken> tokens;
   std::vector<TokenAdmission::Slot> slots;
-  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
     tokens.push_back(std::move(token));
     slots.push_back(std::move(slot));
   });
@@ -201,17 +325,17 @@ TEST(TokenPump, RestartRebasesFrameIndexAndKeepsCadence) {
   EXPECT_EQ(pump.issued(), static_cast<std::size_t>(5));
 
   ASSERT_EQ(tokens.size(), static_cast<std::size_t>(5));
-  EXPECT_EQ(tokens[2].id, TokenId{10});
+  EXPECT_EQ(tokens[2].context.id, TokenId{10});
   EXPECT_EQ(tokens[2].timeline_ts, milliseconds(400));
-  EXPECT_EQ(tokens[3].id, TokenId{11});
+  EXPECT_EQ(tokens[3].context.id, TokenId{11});
   EXPECT_EQ(tokens[3].timeline_ts, milliseconds(440));
-  EXPECT_EQ(tokens[4].id, TokenId{12});
+  EXPECT_EQ(tokens[4].context.id, TokenId{12});
   EXPECT_EQ(tokens[4].timeline_ts, milliseconds(480));
-  EXPECT_EQ(tokens[4].epoch, std::uint64_t{2});
+  EXPECT_EQ(tokens[4].context.epoch, std::uint64_t{2});
 
   // 帧号严格递增无重复；会话内时间戳按同一帧间隔连续。
   for (std::size_t index = 1; index < tokens.size(); ++index) {
-    EXPECT_TRUE(tokens[index].id > tokens[index - 1].id);
+    EXPECT_TRUE(tokens[index].context.id > tokens[index - 1].context.id);
   }
   EXPECT_EQ(tokens[1].timeline_ts - tokens[0].timeline_ts, clock.frame_interval());
   EXPECT_EQ(tokens[3].timeline_ts - tokens[2].timeline_ts, clock.frame_interval());
@@ -221,9 +345,9 @@ TEST(TokenPump, RestartRebasesFrameIndexAndKeepsCadence) {
 TEST(TokenPump, RestartFromSameIndexStartsNewSession) {
   TokenAdmission admission(1);
   FixedIntervalClock clock(25);
-  std::vector<Token> tokens;
+  std::vector<VideoToken> tokens;
   std::vector<TokenAdmission::Slot> slots;
-  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
     tokens.push_back(std::move(token));
     slots.push_back(std::move(slot));
   });
@@ -237,7 +361,7 @@ TEST(TokenPump, RestartFromSameIndexStartsNewSession) {
   EXPECT_EQ(pump.restart(TokenPumpConfig{}, TokenId{0}), static_cast<std::size_t>(0));
   EXPECT_TRUE(pump.pump());
   ASSERT_EQ(tokens.size(), static_cast<std::size_t>(2));
-  EXPECT_EQ(tokens[1].id, TokenId{0});
+  EXPECT_EQ(tokens[1].context.id, TokenId{0});
   EXPECT_EQ(tokens[1].timeline_ts, std::chrono::nanoseconds::zero());
 }
 
@@ -300,12 +424,12 @@ TEST(FixedIntervalClock, BoundarySelectsNewFrame) {
 TEST(TokenPump, InFlightFramesBoundedBySlotCapacity) {
   InlineExecutor executor;
   FrameBufferPool pool(byte_buffer_traits(sizeof(int)), 8);
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& source = builder.add_stage<FrameSourceStage>("source", executor, pool, 1);
   EXPECT_EQ(builder.set_output(source), FlowError::none);
-  FlowBuildResult built = builder.build();
+  VideoFlowBuildResult built = builder.build();
   EXPECT_TRUE(built.ok());
-  mediaflow::core::Flow flow = std::move(built.flow);
+  mediaflow::core::VideoFlow flow = std::move(built.flow);
 
   TokenAdmission admission(3);
   FixedIntervalClock clock(25);
@@ -313,8 +437,8 @@ TEST(TokenPump, InFlightFramesBoundedBySlotCapacity) {
   std::vector<FrameRef> frames;
   std::vector<TokenAdmission::Slot> slots;
   std::size_t peak_live = 0;
-  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
-    const StageResult result = mediaflow::core::sync_wait(flow.execute(token));
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
+    const VideoResult result = mediaflow::core::sync_wait(flow.execute(token));
     EXPECT_EQ(result.status, StageStatus::ok);
     frames.push_back(result.frame);
     slots.push_back(std::move(slot));

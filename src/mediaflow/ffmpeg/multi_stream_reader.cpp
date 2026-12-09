@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cstdio>
+#include <atomic>
 #include <deque>
 #include <utility>
 
@@ -57,6 +57,9 @@ class MultiStreamReader::Impl {
       return core::ErrorCode::container_open_failed;
     }
     format_ = format;
+    // 安装打断回调：barrier 定位前可打断阻塞在 IO 上的 av_read_frame。
+    format_->interrupt_callback.callback = &Impl::interrupt_callback;
+    format_->interrupt_callback.opaque = &abort_;
 
     result = avformat_find_stream_info(format_, nullptr);
     if (result < 0) {
@@ -89,6 +92,16 @@ class MultiStreamReader::Impl {
 
     std::fill(std::begin(has_kind_), std::end(has_kind_), false);
     for (const auto& state : streams_) {
+      const bool subscribed =
+          (options_.subscribed_kinds & (1U << static_cast<unsigned>(state.kind))) != 0;
+      if (!subscribed) {
+        // 未订阅的流不产生包：既避免无界积压，也避免误以为存在可用包。
+        if (format_->streams != nullptr &&
+            static_cast<unsigned>(state.index) < format_->nb_streams) {
+          format_->streams[state.index]->discard = AVDISCARD_ALL;
+        }
+        continue;
+      }
       has_kind_[static_cast<std::size_t>(state.kind)] = true;
     }
     return info_;
@@ -165,7 +178,6 @@ class MultiStreamReader::Impl {
       return core::ErrorCode::container_eof;
     }
 
-    bool pressure_reported = false;
     while (true) {
       if (!queues_[index].empty()) {
         return pop(kind);
@@ -173,14 +185,11 @@ class MultiStreamReader::Impl {
       if (eof_) {
         return core::ErrorCode::container_eof;
       }
-      // 拉取模型：读取只为满足当前请求，不额外预读；预算只是压力信号，
-      // 超限时记录一次并继续，因为此刻停止读取会让该类别永远拿不到包（无丢包优先）。
-      if (!pressure_reported && queued_bytes() >= options_.memory_budget) {
+      // 硬预算：本类别已空但其它已订阅类别的积压达到上限，停止读取并让上游
+      // 背压等待（消费掉积压后才能继续），不再「告警后继续」造成无界内存。
+      if (queued_bytes() >= options_.memory_budget) {
         ++stats_.budget_overruns;
-        pressure_reported = true;
-        options_.tracer.logf(core::LogLevel::warn, core::TraceContext{},
-                             "container: queue bytes %llu exceed pressure threshold, continue (no drop)",
-                             static_cast<unsigned long long>(options_.memory_budget));
+        return core::ErrorCode::not_ready;
       }
 
       AVPacket* native = av_packet_alloc();
@@ -193,6 +202,10 @@ class MultiStreamReader::Impl {
         if (result == AVERROR_EOF) {
           eof_ = true;
           return core::ErrorCode::container_eof;
+        }
+        if (result == AVERROR_EXIT) {
+          // barrier 主动打断：不是 EOF，也不是硬错误，交给上游按取消收束。
+          return core::ErrorCode::cancelled;
         }
         log_error("av_read_frame", result);
         return core::ErrorCode::container_read_failed;
@@ -224,7 +237,16 @@ class MultiStreamReader::Impl {
   const ReaderStats& stats() const noexcept { return stats_; }
   std::uint64_t epoch() const noexcept { return epoch_; }
 
+  void set_abort(bool abort) noexcept { abort_.store(abort, std::memory_order_relaxed); }
+  bool aborting() const noexcept { return abort_.load(std::memory_order_relaxed); }
+
  private:
+  // libav 的打断回调：返回非 0 让阻塞中的容器 IO 立即返回 AVERROR_EXIT。
+  static int interrupt_callback(void* opaque) noexcept {
+    const auto* flag = static_cast<std::atomic<bool>*>(opaque);
+    return flag->load(std::memory_order_relaxed) ? 1 : 0;
+  }
+
   struct StreamState {
     int index = -1;
     StreamKind kind = StreamKind::video;
@@ -491,13 +513,12 @@ class MultiStreamReader::Impl {
                                              AV_TIME_BASE_Q);
     const int result = av_seek_frame(format_, -1, target, AVSEEK_FLAG_BACKWARD);
     if (result < 0) {
+      if (result == AVERROR_EXIT) {
+        return core::ErrorCode::cancelled;
+      }
       log_error("av_seek_frame", result);
       return core::ErrorCode::container_seek_failed;
     }
-    std::fprintf(stderr, "[dbg] reposition target=%lld origin=%lld pos=%lld\n",
-                 static_cast<long long>(target),
-                 static_cast<long long>(origin_.count() / 1000),
-                 static_cast<long long>(format_->pb ? avio_tell(format_->pb) : -1));
     clear_queues();
     eof_ = false;
     ++epoch_;
@@ -542,6 +563,8 @@ class MultiStreamReader::Impl {
   std::uint64_t epoch_ = 0;
   // 素材时间轴零点在容器时间轴上的位置（ns）；对外包时间戳统一减去该值。
   std::chrono::nanoseconds origin_{0};
+  // 打断标志：由 SourceGate 在 barrier 定位前置位，可跨线程读写。
+  std::atomic<bool> abort_{false};
 };
 
 MultiStreamReader::MultiStreamReader(ReaderOptions options)
@@ -567,6 +590,10 @@ core::Task<core::Expected<EncodedPacket>> MultiStreamReader::next_packet(StreamK
 }
 
 core::Status MultiStreamReader::flush() { return impl_->flush(); }
+
+void MultiStreamReader::set_abort(bool abort) noexcept { impl_->set_abort(abort); }
+
+bool MultiStreamReader::aborting() const noexcept { return impl_->aborting(); }
 
 void MultiStreamReader::close() noexcept { impl_->close(); }
 

@@ -1,8 +1,8 @@
-{
+﻿{
   "version": 1,
-  "canvas": {"width": 1280, "height": 720},
+  "canvas": {"width": 1920, "height": 1080},
   "assets": [
-    {"id": "a", "path": "../media/clip-a.mp4"}
+    {"id": "bbb", "path": "../media/BigBuckBunny.mp4"}
   ],
   "tracks": [
     {
@@ -11,10 +11,10 @@
       "clips": [
         {
           "type": "video",
-          "asset": "a",
+          "asset": "bbb",
           "layer": 0,
-          "timeline": {"start": 0, "end": 5000},
-          "source": {"in": 0, "out": 5000}
+          "timeline": {"start": 0, "end": 9000},
+          "source": {"in": 0, "out": 9000}
         }
       ]
     }

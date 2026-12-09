@@ -12,8 +12,8 @@ namespace {
 
 // 子 token 共享父 token 的 id / epoch / 时间 / 速率 / 模式 / deadline，
 // 只把活动轨道与素材请求收窄为本轨道，使各链仍按同一帧推进。
-Token sub_token_for(const Token& token, TrackId track) {
-  Token sub = token;
+VideoToken sub_token_for(const VideoToken& token, TrackId track) {
+  VideoToken sub = token;
   sub.active_tracks.assign(1, track);
   if (token.clip_plan) {
     sub.clips.clear();
@@ -28,29 +28,29 @@ Token sub_token_for(const Token& token, TrackId track) {
 
 }  // namespace
 
-Task<std::vector<TrackResult>> join_tracks(Stage& owner, const std::vector<TrackId>& tracks,
-                                           const Token& token) {
+Task<std::vector<TrackResult>> join_tracks(VideoStage& owner, const std::vector<TrackId>& tracks,
+                                           const VideoToken& token) {
   std::vector<TrackResult> results;
   results.reserve(tracks.size());
   // 控制面已解析过素材：未列出的轨道是「编辑语义无素材」，不是「暂时缺帧」。
-  const StageResult inactive =
-      token.clip_plan ? StageResult::no_material() : StageResult::missing();
+  const VideoResult inactive =
+      token.clip_plan ? VideoResult::no_material() : VideoResult::missing();
   for (TrackId track : tracks) {
     results.push_back(TrackResult{track, inactive});
   }
 
-  const std::vector<Stage*>& inputs = owner.inputs();
+  const std::vector<VideoStage*>& inputs = owner.inputs();
   if (inputs.size() != tracks.size()) {
     for (TrackResult& result : results) {
-      result.result = StageResult::failed(StageError::invalid_flow);
+      result.result = VideoResult::failed(StageError::invalid_flow);
     }
     co_return results;
   }
 
   // 扇出：只为活动轨道派生任务；未活动轨道保持 missing，不触碰其链。
-  // 子 token 必须存活到 when_all 返回：Stage::execute 以 const Token& 持有引用。
-  std::vector<Token> sub_tokens;
-  std::vector<Task<StageResult>> tasks;
+  // 子 token 必须存活到 when_all 返回：Stage::execute 以 const VideoToken& 持有引用。
+  std::vector<VideoToken> sub_tokens;
+  std::vector<Task<VideoResult>> tasks;
   std::vector<std::size_t> task_slots;
   sub_tokens.reserve(tracks.size());
   tasks.reserve(tracks.size());
@@ -65,7 +65,7 @@ Task<std::vector<TrackResult>> join_tracks(Stage& owner, const std::vector<Track
   }
 
   if (!tasks.empty()) {
-    std::vector<StageResult> joined = co_await when_all_on(owner.executor(), std::move(tasks));
+    std::vector<VideoResult> joined = co_await when_all_on(owner.executor(), std::move(tasks));
     for (std::size_t index = 0; index < joined.size(); ++index) {
       results[task_slots[index]].result = std::move(joined[index]);
     }

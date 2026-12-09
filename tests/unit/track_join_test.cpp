@@ -13,7 +13,7 @@
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/executor/thread_pool_executor.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/core/runtime/track_join.hpp"
 #include "support/coroutine_test_support.hpp"
 #include "support/test_framework.hpp"
@@ -23,20 +23,20 @@ namespace {
 using mediaflow::core::BufferHandle;
 using mediaflow::core::ClipId;
 using mediaflow::core::Executor;
-using mediaflow::core::FlowBuilder;
+using mediaflow::core::VideoFlowBuilder;
 using mediaflow::core::FlowError;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::InlineExecutor;
 using mediaflow::core::LayerSample;
 using mediaflow::core::SerialExecutor;
-using mediaflow::core::Stage;
+using mediaflow::core::VideoStage;
 using mediaflow::core::StageError;
-using mediaflow::core::StageResult;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::Task;
 using mediaflow::core::ThreadPoolExecutor;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TrackId;
 using mediaflow::core::TrackResult;
 using mediaflow::core::byte_buffer_traits;
@@ -67,17 +67,17 @@ LayerSample make_sample(TrackId track, ClipId clip, std::uint32_t layer, double 
 }
 
 // 轨道末端阶段：产出 sample_count 个图层样本（2 个代表转场 A/B）。
-class TrackStage final : public Stage {
+class TrackStage final : public VideoStage {
  public:
   TrackStage(std::string_view name, Executor& executor, TrackId track, std::uint32_t layer,
              std::size_t sample_count)
-      : Stage(name, executor), track_(track), layer_(layer), sample_count_(sample_count) {}
+      : VideoStage(name, executor), track_(track), layer_(layer), sample_count_(sample_count) {}
 
   int calls = 0;
-  std::vector<Token> tokens;
+  std::vector<VideoToken> tokens;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     ++calls;
     tokens.push_back(token);
 
@@ -89,7 +89,7 @@ class TrackStage final : public Stage {
                                     1.0 - 0.25 * static_cast<double>(index),
                                     static_cast<int>(track_ * 10 + index)));
     }
-    co_return StageResult::success(std::move(samples));
+    co_return VideoResult::success(std::move(samples));
   }
 
  private:
@@ -99,17 +99,17 @@ class TrackStage final : public Stage {
 };
 
 // 汇合阶段：调用 join_tracks 并把结果留给测试检查。
-class JoinProbeStage final : public Stage {
+class JoinProbeStage final : public VideoStage {
  public:
   JoinProbeStage(std::string_view name, Executor& executor, std::vector<TrackId> tracks)
-      : Stage(name, executor), tracks_(std::move(tracks)) {}
+      : VideoStage(name, executor), tracks_(std::move(tracks)) {}
 
   std::vector<TrackResult> results;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     results = co_await join_tracks(*this, tracks_, token);
-    co_return StageResult::success(make_frame(999));
+    co_return VideoResult::success(make_frame(999));
   }
 
  private:
@@ -139,22 +139,22 @@ class StartBarrier {
   std::size_t arrived_ = 0;
 };
 
-class BarrierTrackStage final : public Stage {
+class BarrierTrackStage final : public VideoStage {
  public:
   BarrierTrackStage(std::string_view name, Executor& executor, TrackId track, StartBarrier& barrier)
-      : Stage(name, executor), track_(track), barrier_(barrier) {}
+      : VideoStage(name, executor), track_(track), barrier_(barrier) {}
 
   int calls = 0;
   bool barrier_ok = false;
 
  protected:
-  Task<StageResult> on_execute(const Token&) override {
+  Task<VideoResult> on_execute(const VideoToken&) override {
     ++calls;
     barrier_ok = barrier_.arrive_and_wait(std::chrono::seconds(5));
     if (!barrier_ok) {
-      co_return StageResult::failed(StageError::invalid_flow);
+      co_return VideoResult::failed(StageError::invalid_flow);
     }
-    co_return StageResult::success(
+    co_return VideoResult::success(
         std::vector<LayerSample>{make_sample(track_, 200 + track_, 20 + track_, 1.0,
                                              static_cast<int>(track_))});
   }
@@ -168,7 +168,7 @@ class BarrierTrackStage final : public Stage {
 
 TEST(TrackJoin, FansOutActiveTracksAndPreservesLayerMetadata) {
   InlineExecutor executor;
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& track0 = builder.add_stage<TrackStage>("track-0", executor, 0, 10, 2);  // 转场 A/B
   auto& track1 = builder.add_stage<TrackStage>("track-1", executor, 1, 11, 1);
   auto& track2 = builder.add_stage<TrackStage>("track-2", executor, 2, 12, 1);
@@ -183,15 +183,15 @@ TEST(TrackJoin, FansOutActiveTracksAndPreservesLayerMetadata) {
   auto built = builder.build();
   ASSERT_TRUE(built.ok());
 
-  Token token;
-  token.id = 7;
-  token.epoch = 3;
+  VideoToken token;
+  token.context.id = 7;
+  token.context.epoch = 3;
   token.timeline_ts = std::chrono::milliseconds(40);
-  token.speed = 2.0;
-  token.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+  token.context.speed = 2.0;
+  token.context.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
   token.active_tracks = {0, 2};
 
-  const StageResult output = mediaflow::core::sync_wait(built.flow.execute(token));
+  const VideoResult output = mediaflow::core::sync_wait(built.flow.execute(token));
   EXPECT_EQ(output.status, StageStatus::ok);
 
   // 结果顺序始终等于连接顺序（tracks），与完成顺序无关。
@@ -238,11 +238,11 @@ TEST(TrackJoin, FansOutActiveTracksAndPreservesLayerMetadata) {
 
   // 子 token 共享父 token 的身份与时间，只收窄活动轨道。
   ASSERT_EQ(track0.tokens.size(), static_cast<std::size_t>(1));
-  EXPECT_EQ(track0.tokens[0].id, static_cast<mediaflow::core::TokenId>(7));
-  EXPECT_EQ(track0.tokens[0].epoch, static_cast<std::uint64_t>(3));
+  EXPECT_EQ(track0.tokens[0].context.id, static_cast<mediaflow::core::TokenId>(7));
+  EXPECT_EQ(track0.tokens[0].context.epoch, static_cast<std::uint64_t>(3));
   EXPECT_EQ(track0.tokens[0].timeline_ts, std::chrono::milliseconds(40));
-  EXPECT_NEAR(track0.tokens[0].speed, 2.0, 1e-9);
-  EXPECT_EQ(track0.tokens[0].deadline, token.deadline);
+  EXPECT_NEAR(track0.tokens[0].context.speed, 2.0, 1e-9);
+  EXPECT_EQ(track0.tokens[0].context.deadline, token.context.deadline);
   ASSERT_EQ(track0.tokens[0].active_tracks.size(), static_cast<std::size_t>(1));
   EXPECT_EQ(track0.tokens[0].active_tracks[0], static_cast<TrackId>(0));
 }
@@ -259,7 +259,7 @@ TEST(TrackJoin, ExecutesAllActiveTracksInParallel) {
   }
 
   StartBarrier barrier(kTracks);
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   std::vector<BarrierTrackStage*> stages;
   stages.reserve(kTracks);
   for (std::size_t index = 0; index < kTracks; ++index) {
@@ -277,9 +277,9 @@ TEST(TrackJoin, ExecutesAllActiveTracksInParallel) {
   auto built = builder.build();
   ASSERT_TRUE(built.ok());
 
-  Token token;
+  VideoToken token;
   token.active_tracks = tracks;
-  const StageResult output = wait_on(join_strand, built.flow.execute(token));
+  const VideoResult output = wait_on(join_strand, built.flow.execute(token));
   EXPECT_EQ(output.status, StageStatus::ok);
 
   // 三条轨道都先到达屏障再产出：串行执行会让屏障超时。
@@ -302,7 +302,7 @@ TEST(TrackJoin, ExecutesAllActiveTracksInParallel) {
 
 TEST(TrackJoin, RejectsMoreThanTwoLayerSamples) {
   std::vector<LayerSample> samples(3);
-  const StageResult result = StageResult::success(std::move(samples));
+  const VideoResult result = VideoResult::success(std::move(samples));
   EXPECT_EQ(result.status, StageStatus::failed);
   EXPECT_EQ(result.error, StageError::too_many_samples);
 }

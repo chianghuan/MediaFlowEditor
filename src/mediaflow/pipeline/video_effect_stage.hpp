@@ -16,7 +16,7 @@
 #include <vector>
 
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::pipeline {
@@ -39,7 +39,7 @@ struct VideoEffectConfig {
   VideoFrameFormat frame;  // layout 必须为 rgba8
 };
 
-class VideoEffectStage final : public core::Stage {
+class VideoEffectStage final : public core::VideoStage {
  public:
   VideoEffectStage(std::string_view name, core::Executor& executor, VideoEffectConfig config);
   ~VideoEffectStage() override = default;
@@ -51,7 +51,7 @@ class VideoEffectStage final : public core::Stage {
   const VideoEffectParams& params() const noexcept { return params_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   VideoEffectConfig config_;

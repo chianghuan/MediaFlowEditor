@@ -14,11 +14,10 @@
 #include <vector>
 
 #include "mediaflow/core/error.hpp"
-#include "mediaflow/core/runtime/token.hpp"  // TrackId
+#include "mediaflow/core/runtime/request.hpp"  // TrackId
 
 namespace mediaflow::core {
 
-using SourceId = std::uint64_t;
 using Timestamp = std::chrono::nanoseconds;
 
 // 时间线上的一个片段。
@@ -38,6 +37,11 @@ struct Clip {
   Timestamp source_out{0};
   double speed = 1.0;  // 播放速率，必须 > 0
   bool reversed = false;
+  // 音频增益：默认 1.0（视频轨默认随视频变速/倒放产出伴随音频）；设为 0 表示静音且不构建音频轨。
+  float volume = 1.0F;
+  // 音频淡入/淡出时长（时间线时长，0 表示无淡入淡出）。
+  Timestamp fade_in{0};
+  Timestamp fade_out{0};
   // 素材在本机不可用（草稿加载期打开失败）。片段保留在时间线上以维持总时长与
   // 后续片段位置，但不产生素材请求、不参与轨道链装配，按「编辑语义无素材」处理。
   bool offline = false;

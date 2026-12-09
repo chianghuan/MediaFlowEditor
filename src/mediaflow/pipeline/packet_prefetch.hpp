@@ -36,6 +36,8 @@ class PacketPrefetcher {
     hal::StreamKind kind = hal::StreamKind::video;
     // 缓存包数上界；同时也是预读深度与内存上界。
     std::size_t capacity = 8;
+    // 读取事务上下文（消费者 + 代次）；代次由 set_epoch 更新。
+    SourceReadContext context{};
   };
 
   PacketPrefetcher(IEncodedPacketSource& source, core::Executor& io_executor,
@@ -54,6 +56,13 @@ class PacketPrefetcher {
   // 作废在途读、清空缓存，并在 IO 执行器上丢弃源侧未消费的包。
   core::Task<core::Status> flush();
 
+  // 更新读取代次：旧代次的在途读与缓存一律作废（design D4 双重校验）。
+  void set_epoch(std::uint64_t epoch);
+
+  // barrier 已物理定位后重新武装：清掉旧代次的耗尽/错误状态并补位，
+  // 不调用 source（定位由 SourceGate 完成）。
+  void restart();
+
   std::size_t cached() const noexcept;
   std::size_t in_flight() const noexcept;
 
@@ -64,7 +73,9 @@ class PacketPrefetcher {
   static void arm(const std::shared_ptr<State>& state);
 
   // 一次容器读；在 IO 执行器上运行，完成后写入缓存并唤醒等待者。
-  static core::Task<void> read_once(std::shared_ptr<State> state, std::uint64_t generation);
+  // 请求时捕获 generation/context，完成时再次校验代次，旧事务不得重新入队。
+  static core::Task<void> read_once(std::shared_ptr<State> state, std::uint64_t generation,
+                                    SourceReadContext context);
 
   std::shared_ptr<State> state_;
 };

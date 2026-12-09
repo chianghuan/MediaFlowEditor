@@ -25,7 +25,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
 
@@ -81,7 +81,7 @@ class FFmpegSoftVideoDecoder final : public hal::IVideoDecoder {
   hal::DecoderCapabilities query_capabilities() const noexcept override;
   core::Status configure(const hal::DecoderConfig& config) override;
   core::Status submit_packet(const EncodedPacket& packet) override;
-  core::Task<core::Expected<hal::DecodedFrame>> retrieve(const core::Token& token) override;
+  core::Task<core::Expected<hal::DecodedFrame>> retrieve(const core::VideoToken& token) override;
   core::Status flush() override;
   std::chrono::nanoseconds latency() const noexcept override;
 

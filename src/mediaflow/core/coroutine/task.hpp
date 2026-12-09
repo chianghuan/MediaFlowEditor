@@ -10,8 +10,10 @@
 // 4. 不允许异常穿越协程边界：unhandled_exception 直接 terminate，
 //    失败通过错误码/expected 返回值表达。
 
+#include <condition_variable>
 #include <coroutine>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -24,6 +26,21 @@ namespace detail {
 
 struct DetachedDispatch;
 
+// sync_wait 等待者的同步原语；栈上构造，设入 promise，final_suspend 时 notify。
+struct SyncWaiterBase {
+  std::mutex mtx;
+  std::condition_variable cv;
+  bool done = false;
+
+  void notify() noexcept {
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      done = true;
+    }
+    cv.notify_all();
+  }
+};
+
 // 完成时把控制权交还给等待者；等待者为空时用 noop_coroutine 收尾。
 template <class Promise>
 struct TaskFinalAwaiter {
@@ -31,6 +48,13 @@ struct TaskFinalAwaiter {
 
   std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) const noexcept {
     Promise& promise = handle.promise();
+
+    // 先通知同步等待者（sync_wait）：它可能在另一个线程上阻塞等 cv。
+    if (promise.sync_waiter_ != nullptr) {
+      promise.sync_waiter_->notify();
+    }
+
+    // 再处理协程等待者（co_await）
     std::coroutine_handle<> continuation = promise.continuation();
     if (!continuation) {
       return std::noop_coroutine();
@@ -88,6 +112,9 @@ class Task {
       continuation_executor_ = executor;
     }
 
+    // sync_wait 专用：在 resume 之前设入，final_suspend 时 notify。
+    void set_sync_waiter(detail::SyncWaiterBase* waiter) noexcept { sync_waiter_ = waiter; }
+
     // 取走结果；调用后协程帧仍由调用方负责销毁。
     T result() {
       T value = std::move(*value_);
@@ -95,10 +122,12 @@ class Task {
       return value;
     }
 
-   private:
-    std::optional<T> value_{};
     std::coroutine_handle<> continuation_{};
     Executor* continuation_executor_ = nullptr;
+    detail::SyncWaiterBase* sync_waiter_ = nullptr;
+
+   private:
+    std::optional<T> value_{};
   };
 
   using handle_type = std::coroutine_handle<promise_type>;
@@ -217,9 +246,12 @@ class Task<void> {
       continuation_executor_ = executor;
     }
 
-   private:
+    // sync_wait 专用：在 resume 之前设入，final_suspend 时 notify。
+    void set_sync_waiter(detail::SyncWaiterBase* waiter) noexcept { sync_waiter_ = waiter; }
+
     std::coroutine_handle<> continuation_{};
     Executor* continuation_executor_ = nullptr;
+    detail::SyncWaiterBase* sync_waiter_ = nullptr;
   };
 
   using handle_type = std::coroutine_handle<promise_type>;

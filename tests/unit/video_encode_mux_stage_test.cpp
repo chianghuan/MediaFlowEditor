@@ -9,7 +9,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/hal/mock/mock_muxer.hpp"
 #include "mediaflow/hal/mock/mock_video_encoder.hpp"
 #include "mediaflow/pipeline/muxer_stage.hpp"
@@ -27,18 +27,18 @@ using mediaflow::pipeline::VideoEncodeConfig;
 using mediaflow::pipeline::VideoEncodeStage;
 
 // 编码器只要求帧有效；这里用最小的自有缓冲充当「已合成帧」。
-class FrameSourceStage final : public core::Stage {
+class FrameSourceStage final : public core::VideoStage {
  public:
   explicit FrameSourceStage(core::Executor& executor)
-      : Stage("frame-source", executor), pool_(core::byte_buffer_traits(4)) {}
+      : core::VideoStage("frame-source", executor), pool_(core::byte_buffer_traits(4)) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
     core::BufferHandle handle = pool_.acquire();
     if (!handle.valid()) {
-      co_return core::StageResult::failed(core::StageError::execution_failed);
+      co_return core::VideoResult::failed(core::StageError::execution_failed);
     }
-    co_return core::StageResult::success(core::FrameRef(std::move(handle)));
+    co_return core::VideoResult::success(core::FrameRef(std::move(handle)));
   }
 
  private:
@@ -56,7 +56,7 @@ VideoEncodeConfig encoder_config(std::uint32_t width, std::uint32_t height) {
 }
 
 struct ExportGraph {
-  core::Flow flow;
+  core::VideoFlow flow;
   VideoEncodeStage* encode = nullptr;
   MuxerStage* mux_stage = nullptr;
   bool built = false;
@@ -64,14 +64,14 @@ struct ExportGraph {
 
 ExportGraph build_export_graph(core::InlineExecutor& executor, hal::IVideoEncoder& encoder,
                                hal::IMuxer& muxer, VideoEncodeConfig config) {
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& source = builder.add_stage<FrameSourceStage>(executor);
   auto& encode = builder.add_stage<VideoEncodeStage>("encode", executor, encoder, config);
   auto& mux_stage = builder.add_stage<MuxerStage>("mux", executor, muxer);
   const bool wired = builder.connect(source, encode) == core::FlowError::none &&
                      builder.connect(encode, mux_stage) == core::FlowError::none &&
                      builder.set_output(mux_stage) == core::FlowError::none;
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
 
   ExportGraph graph;
   graph.built = wired && built.ok();
@@ -108,9 +108,9 @@ TEST(VideoEncodeStage, RejectsUnsupportedConfiguration) {
   EXPECT_FALSE(graph.encode->prepare().ok());
   EXPECT_FALSE(graph.encode->prepared());
 
-  core::Token token;
-  token.id = 1;
-  const core::StageResult result = core::sync_wait(graph.flow.execute(token));
+  core::VideoToken token;
+  token.context.id = 1;
+  const core::VideoResult result = core::sync_wait(graph.flow.execute(token));
   EXPECT_EQ(result.status, core::StageStatus::failed);
 }
 
@@ -131,11 +131,11 @@ TEST(MuxerStage, SubmitsPacketsInOrderWithCorrectDuration) {
 
   const std::size_t frame_count = 5;
   for (std::size_t index = 0; index < frame_count; ++index) {
-    core::Token token;
-    token.id = index;
+    core::VideoToken token;
+    token.context.id = index;
     token.timeline_ts = stream.frame_duration * static_cast<std::int64_t>(index);
 
-    const core::StageResult result = core::sync_wait(graph.flow.execute(token));
+    const core::VideoResult result = core::sync_wait(graph.flow.execute(token));
     ASSERT_EQ(result.status, core::StageStatus::ok);
     ASSERT_TRUE(result.frame.valid());
     const auto* payload = result.frame.as<EncodedPacketFrame>();
@@ -177,15 +177,15 @@ TEST(MuxerStage, FailsWhenPacketTimestampsAreNotIncreasing) {
   ASSERT_TRUE(muxer.open("out.mp4", "mp4", streams).ok());
   ASSERT_TRUE(muxer.write_header().ok());
 
-  core::Token first;
-  first.id = 1;
+  core::VideoToken first;
+  first.context.id = 1;
   first.timeline_ts = std::chrono::nanoseconds::zero();
   ASSERT_EQ(core::sync_wait(graph.flow.execute(first)).status, core::StageStatus::ok);
 
   // 重复时间戳违反每流严格递增，封装器结构性拒绝。
-  core::Token duplicate = first;
-  duplicate.id = 2;
-  const core::StageResult result = core::sync_wait(graph.flow.execute(duplicate));
+  core::VideoToken duplicate = first;
+  duplicate.context.id = 2;
+  const core::VideoResult result = core::sync_wait(graph.flow.execute(duplicate));
   EXPECT_EQ(result.status, core::StageStatus::failed);
   EXPECT_EQ(muxer.packet_count(0), static_cast<std::size_t>(1));
 }

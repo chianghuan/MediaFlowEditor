@@ -5,10 +5,10 @@
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/renderer.hpp"
-#include "mediaflow/platform/desktop_preview/desktop_renderer.hpp"
-#include "mediaflow/platform/desktop_preview/desktop_window.hpp"
+#include "mediaflow/platform/common/cpu_renderer.hpp"
+#include "mediaflow/platform/windows/win32_window.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -16,15 +16,15 @@ namespace {
 using mediaflow::core::BufferHandle;
 using mediaflow::core::ErrorCode;
 using mediaflow::core::FrameRef;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::hal::GpuTexture;
 using mediaflow::hal::PixelFormat;
 using mediaflow::hal::TextureDescriptor;
 using mediaflow::hal::TextureKind;
-using mediaflow::platform::desktop_preview::DesktopGpuContext;
-using mediaflow::platform::desktop_preview::DesktopPresenter;
-using mediaflow::platform::desktop_preview::DesktopWindow;
-using mediaflow::platform::desktop_preview::DesktopWindowConfig;
+using mediaflow::platform::common::DesktopGpuContext;
+using mediaflow::platform::windows::DesktopPresenter;
+using mediaflow::platform::windows::DesktopWindow;
+using mediaflow::platform::windows::DesktopWindowConfig;
 
 FrameRef make_frame(DesktopGpuContext& context, TextureKind kind,
                     const std::array<std::uint8_t, 4>& bgra) {
@@ -59,7 +59,7 @@ TEST(DesktopPresenter, TwoBufferSwapPublishesFramesInOrder) {
   ASSERT_TRUE(window.create().ok());
   DesktopPresenter presenter(window);
   DesktopGpuContext context;
-  Token token;
+  VideoToken token;
 
   FrameRef first = make_frame(context, TextureKind::cpu_buffer, {1, 2, 3, 255});
   FrameRef second = make_frame(context, TextureKind::cpu_buffer, {11, 12, 13, 255});
@@ -90,7 +90,7 @@ TEST(DesktopPresenter, NonCpuPayloadIsRejected) {
   DesktopWindow window(DesktopWindowConfig{64, 64, L"MediaFlow Presenter Reject Test"});
   DesktopPresenter presenter(window);
   DesktopGpuContext context;
-  Token token;
+  VideoToken token;
   FrameRef native = make_frame(context, TextureKind::native_texture, {1, 2, 3, 255});
   ASSERT_TRUE(native.valid());
 

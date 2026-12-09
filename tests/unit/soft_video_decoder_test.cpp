@@ -11,7 +11,7 @@
 #include <vector>
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/ffmpeg/multi_stream_reader.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 #include "support/test_framework.hpp"
@@ -19,7 +19,7 @@
 namespace {
 
 using mediaflow::core::ErrorCode;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::ffmpeg::BitstreamFormat;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftVideoDecoder;
@@ -137,7 +137,7 @@ DecodeRun decode_sequence(const std::vector<EncodedPacket>& packets, const Decod
       return run;
     }
     for (;;) {
-      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(Token{}));
+      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(VideoToken{}));
       if (!decoded) {
         break;
       }
@@ -332,7 +332,7 @@ TEST(SoftVideoDecoder, DecodesContainerToRawYuvFiles) {
 
   auto drain_frames = [&]() {
     while (frames < kFrameLimit) {
-      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(Token{}));
+      auto decoded = mediaflow::core::sync_wait(decoder.retrieve(VideoToken{}));
       if (!decoded) {
         EXPECT_TRUE(decoded.error() == ErrorCode::not_ready ||
                     decoded.error() == ErrorCode::container_eof);

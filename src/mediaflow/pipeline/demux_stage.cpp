@@ -7,8 +7,30 @@ namespace mediaflow::pipeline {
 DemuxStage::DemuxStage(IEncodedPacketSource& source, core::Executor& io_executor,
                        core::Executor& consumer_executor, Config config)
     : prefetch_(source, io_executor, consumer_executor,
-                PacketPrefetcher::Config{config.kind, config.prefetch_capacity}),
+                PacketPrefetcher::Config{config.kind, config.prefetch_capacity,
+                                         SourceReadContext{config.consumer, 0}}),
       config_(config) {}
+
+void DemuxStage::set_epoch(std::uint64_t epoch) noexcept {
+  // 代次只影响读取事务归属；DemuxStage 本身不保存，预读器负责作废旧代次。
+  prefetch_.set_epoch(epoch);
+}
+
+void DemuxStage::reset_after_reposition(std::uint64_t epoch,
+                                        std::chrono::nanoseconds source_target) noexcept {
+  prefetch_.set_epoch(epoch);
+  reset();
+  // 上一代次可能在旧位置读到 EOF：清掉耗尽状态并从新落点重新补位。
+  prefetch_.restart();
+  positioned_epoch_ = epoch;
+  positioned_target_ = source_target;
+  positioned_ = true;
+}
+
+bool DemuxStage::positioned_for(std::uint64_t epoch,
+                                std::chrono::nanoseconds source_target) const noexcept {
+  return positioned_ && positioned_epoch_ == epoch && positioned_target_ == source_target;
+}
 
 core::Task<core::Status> DemuxStage::fill() {
   const std::size_t depth = config_.lookahead == 0 ? 1 : config_.lookahead;
@@ -75,6 +97,8 @@ core::Task<core::Expected<SourcePacket>> DemuxStage::next() {
 
 core::Task<core::Status> DemuxStage::seek(std::chrono::nanoseconds timeline_ts) {
   reset();
+  // 主动 seek 会移动 reader，此前的 barrier 定位记录随即失效。
+  positioned_ = false;
   const core::Status status = co_await prefetch_.seek(timeline_ts);
   if (!status.ok()) {
     co_return status;

@@ -9,10 +9,15 @@ if(NOT MEDIAFLOW_FFMPEG_FOUND)
 endif()
 
 add_library(mediaflow_editor STATIC
+  audio_flow.cpp
   editor.cpp
   media_probe.cpp
   player.cpp
   player_graph.cpp
+  source_gate.cpp
+  source_runtime.cpp
+  epoch_barrier.cpp
+  video_flow.cpp
   present_geometry.cpp
 )
 

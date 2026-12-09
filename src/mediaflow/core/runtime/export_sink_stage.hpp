@@ -3,7 +3,7 @@
 // 导出输出阶段（design D5/D13）。
 //
 // 导出窗口由准入容量决定：同一窗口内的 token 完成顺序可能乱序。汇点按
-// token.id 递增提交，只有连续前缀全部到齐才写出，因此对提交端可见的时间戳
+// token.context.id 递增提交，只有连续前缀全部到齐才写出，因此对提交端可见的时间戳
 // 严格递增；未提交帧的数量不超过窗口深度 D，不需要额外的全帧重排缓冲。
 //
 // epoch 在单次导出行内必须保持不变：任何不同的 epoch 都视为另一次运行的
@@ -23,11 +23,11 @@
 
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/runtime/frame_output.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 
 namespace mediaflow::core {
 
-class ExportSinkStage final : public Stage {
+class ExportSinkStage final : public VideoStage {
  public:
   // CFR 导出时，无帧的 token（missing / no_material / end_of_stream）用它合成一张
   // 透明帧，保证输出帧数与时间线时长严格一致。未设置时无帧 token 原样返回。
@@ -58,11 +58,11 @@ class ExportSinkStage final : public Stage {
               bool has_committed = true) noexcept;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override;
+  Task<VideoResult> on_execute(const VideoToken& token) override;
 
  private:
   struct PendingFrame {
-    Token token;
+    VideoToken token;
     FrameRef frame;
   };
 

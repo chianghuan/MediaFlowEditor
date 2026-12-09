@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 
 namespace mediaflow::core {
 
@@ -23,15 +23,22 @@ enum class LogLevel : std::uint8_t {
   error = 3,
 };
 
-// token 级追踪上下文：字段与 Token 的控制面信息一一对应。
+// token 级追踪上下文：字段与 TokenContext 的控制面信息一一对应。
 struct TraceContext {
   TokenId token_id = 0;
   std::uint64_t epoch = 0;
   TrackId track = 0;
   std::chrono::nanoseconds timeline_ts{0};
 
-  static TraceContext from_token(const Token& token, TrackId track = 0) noexcept {
-    return TraceContext{token.id, token.epoch, track, token.timeline_ts};
+  static TraceContext from_context(
+      const TokenContext& context, TrackId track = 0,
+      std::chrono::nanoseconds timeline_ts = std::chrono::nanoseconds{0}) noexcept {
+    return TraceContext{context.id, context.epoch, track, timeline_ts};
+  }
+
+  template <class TokenT>
+  static TraceContext from_token(const TokenT& token, TrackId track = 0) noexcept {
+    return from_context(token.context, track, token.timeline_ts);
   }
 };
 

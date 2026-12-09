@@ -190,9 +190,9 @@ std::optional<LayerTransform> read_transform_attachment(
 // ---------- 片段翻译 ----------
 
 void load_clip(const json& clip_object, std::size_t index, TrackId track,
-               std::string_view track_id, TrackKind kind, const Canvas& canvas,
-               const std::unordered_map<std::string, SourceId>& assets, LoadResult& result,
-               ClipId& next_clip_id) {
+               std::string_view track_id, TrackKind kind, float track_volume, bool track_muted,
+               const Canvas& canvas, const std::unordered_map<std::string, SourceId>& assets,
+               LoadResult& result, ClipId& next_clip_id) {
   const std::string label =
       "track '" + std::string(track_id) + "' clip #" + std::to_string(index);
 
@@ -302,11 +302,6 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
   const auto transform =
       read_transform_attachment(clip_object, kind, canvas, label, result.warnings);
 
-  // 音频尚无管线：片段只被解析与校验，不进入时间线。
-  if (kind == TrackKind::audio) {
-    return;
-  }
-
   // 速度优先：草稿 speed 原样保留；片段时长取时间线窗口，源区间另一端按
   // 「窗口 × 速度」推导。窗口与源区间不一致时，实际播多播少由解码层按素材边界收敛。
   const Timestamp window_ns = ms_to_ns(*end - *start);
@@ -323,6 +318,54 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
   const Timestamp source_out =
       Timestamp{source_start.count() + (reversed ? -span_ns : span_ns)};
 
+  float volume = 1.0F;
+  if (const json* vol_field = find_field(clip_object, "volume"); vol_field != nullptr) {
+    if (vol_field->is_number()) {
+      const double raw = vol_field->get<double>();
+      if (!std::isfinite(raw) || raw <= 0.0) {
+        volume = 0.0F;
+      } else {
+        volume = static_cast<float>(raw);
+      }
+    } else {
+      result.warnings.push_back(label + ": volume must be a number; using default 1.0");
+    }
+  }
+  if (const json* mute_field = find_field(clip_object, "mute"); mute_field != nullptr) {
+    if (mute_field->is_boolean()) {
+      if (mute_field->get<bool>()) {
+        volume = 0.0F;
+      }
+    } else {
+      result.warnings.push_back(label + ": mute must be a boolean; ignored");
+    }
+  }
+
+  if (track_muted) {
+    volume = 0.0F;
+  } else {
+    volume *= track_volume;
+  }
+
+  Timestamp fade_in{0};
+  if (const json* field = find_field(clip_object, "fade_in"); field != nullptr) {
+    const auto ms = read_int(clip_object, "fade_in");
+    if (ms && *ms >= 0) {
+      fade_in = ms_to_ns(*ms);
+    } else {
+      result.warnings.push_back(label + ": fade_in must be a non-negative integer; ignored");
+    }
+  }
+  Timestamp fade_out{0};
+  if (const json* field = find_field(clip_object, "fade_out"); field != nullptr) {
+    const auto ms = read_int(clip_object, "fade_out");
+    if (ms && *ms >= 0) {
+      fade_out = ms_to_ns(*ms);
+    } else {
+      result.warnings.push_back(label + ": fade_out must be a non-negative integer; ignored");
+    }
+  }
+
   Clip clip;
   clip.id = next_clip_id;
   clip.track = track;
@@ -333,6 +376,9 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
   clip.source_out = source_out;
   clip.speed = speed;
   clip.reversed = reversed;
+  clip.volume = volume;
+  clip.fade_in = fade_in;
+  clip.fade_out = fade_out;
   clip.offline = offline;
 
   const core::Status added = result.timeline.add_clip(clip);
@@ -399,6 +445,8 @@ void load_assets(const json& root, const PathResolver& paths, AssetOpener& opene
 struct TrackSpec {
   std::string id;
   TrackKind kind = TrackKind::video;
+  float volume = 1.0F;
+  bool muted = false;
   const json* clips = nullptr;
 };
 
@@ -463,6 +511,21 @@ void load_tracks(const json& root, const Canvas& canvas, LoadResult& result) {
       result.warnings.push_back("track '" + *id + "': unknown kind; skipped");
       continue;
     }
+    if (const json* vol_field = find_field(track, "volume"); vol_field != nullptr) {
+      if (vol_field->is_number()) {
+        const double raw = vol_field->get<double>();
+        spec.volume = (!std::isfinite(raw) || raw <= 0.0) ? 0.0F : static_cast<float>(raw);
+      } else {
+        result.warnings.push_back("track '" + *id + "': volume must be a number; using 1.0");
+      }
+    }
+    if (const json* mute_field = find_field(track, "mute"); mute_field != nullptr) {
+      if (mute_field->is_boolean()) {
+        spec.muted = mute_field->get<bool>();
+      } else {
+        result.warnings.push_back("track '" + *id + "': mute must be a boolean; ignored");
+      }
+    }
     spec.clips = find_field(track, "clips");
     specs.push_back(std::move(spec));
   }
@@ -477,12 +540,6 @@ void load_tracks(const json& root, const Canvas& canvas, LoadResult& result) {
     // tracks[] 原顺序即界面回显顺序，不排序。
     result.track_order.push_back(track);
 
-    if (spec.kind == TrackKind::audio) {
-      result.warnings.push_back("track '" + spec.id +
-                                "': audio pipeline is not connected; clips are parsed but not "
-                                "added to the timeline");
-    }
-
     if (spec.clips == nullptr) {
       continue;
     }
@@ -491,8 +548,8 @@ void load_tracks(const json& root, const Canvas& canvas, LoadResult& result) {
       continue;
     }
     for (std::size_t index = 0; index < spec.clips->size(); ++index) {
-      load_clip((*spec.clips)[index], index, track, spec.id, spec.kind, canvas, result.assets,
-                result, next_clip_id);
+      load_clip((*spec.clips)[index], index, track, spec.id, spec.kind, spec.volume, spec.muted,
+                canvas, result.assets, result, next_clip_id);
     }
   }
 }

@@ -10,7 +10,7 @@
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/effect_params.hpp"
 #include "mediaflow/core/runtime/effect_stage.hpp"
-#include "mediaflow/core/runtime/flow_compiler.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -19,19 +19,19 @@ using mediaflow::core::BufferHandle;
 using mediaflow::core::Clip;
 using mediaflow::core::ClipId;
 using mediaflow::core::Executor;
-using mediaflow::core::FlowBuilder;
-using mediaflow::core::FlowCompiler;
+using mediaflow::core::VideoFlowBuilder;
+using mediaflow::core::VideoFlowCompiler;
 using mediaflow::core::FlowError;
-using mediaflow::core::FlowUpdateResult;
+using mediaflow::core::VideoFlowUpdateResult;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::InlineExecutor;
-using mediaflow::core::Stage;
-using mediaflow::core::StageResult;
+using mediaflow::core::VideoStage;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::Task;
 using mediaflow::core::Timeline;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TrackId;
 using mediaflow::core::byte_buffer_traits;
 using mediaflow::core::EffectParams;
@@ -64,18 +64,18 @@ Clip make_clip(ClipId id, TrackId track, int start_ms) {
 
 // 链上的占位阶段：无上游时产出携带轨道值的帧，有上游时透传上游结果。
 // 阶段与持有它的解码资源实例同寿命，指针不变即资源复用。
-class ChainStage final : public Stage {
+class ChainStage final : public VideoStage {
  public:
   ChainStage(std::string_view name, Executor& executor, int value)
-      : Stage(name, executor), value_(value) {}
+      : VideoStage(name, executor), value_(value) {}
 
   int calls = 0;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     ++calls;
     if (inputs().empty()) {
-      co_return StageResult::success(make_frame(value_));
+      co_return VideoResult::success(make_frame(value_));
     }
     co_return co_await execute_input(0, token);
   }
@@ -85,24 +85,24 @@ class ChainStage final : public Stage {
 };
 
 // 记录拉取顺序的合成阶段。
-class RecordingCompositor final : public Stage {
+class RecordingCompositor final : public VideoStage {
  public:
-  RecordingCompositor(std::string_view name, Executor& executor) : Stage(name, executor) {}
+  RecordingCompositor(std::string_view name, Executor& executor) : VideoStage(name, executor) {}
 
   std::vector<int> received_values;
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     received_values.clear();
     for (std::size_t index = 0; index < inputs().size(); ++index) {
-      const StageResult result = co_await execute_input(index, token);
+      const VideoResult result = co_await execute_input(index, token);
       if (result.status == StageStatus::ok && result.frame.valid()) {
         received_values.push_back(*result.frame.as<int>());
       } else {
         received_values.push_back(-1);
       }
     }
-    co_return StageResult::success(make_frame(1000));
+    co_return VideoResult::success(make_frame(1000));
   }
 };
 
@@ -117,7 +117,7 @@ class ParamsRecordingEffect final : public EffectStage {
   double scale_seen = -1.0;
 
  protected:
-  Task<StageResult> on_render(const Token&, const std::vector<TrackResult>&,
+  Task<VideoResult> on_render(const VideoToken&, const std::vector<TrackResult>&,
                               const OrderedLayers& layers, const EffectParams* params) override {
     layers_seen = layers.size();
     scale_seen = -1.0;
@@ -126,21 +126,21 @@ class ParamsRecordingEffect final : public EffectStage {
         scale_seen = transform->scale_x;
       }
     }
-    co_return StageResult::success(make_frame(2000));
+    co_return VideoResult::success(make_frame(2000));
   }
 };
 
 struct FactoryLog {
   std::vector<TrackId> created_tracks;
-  std::vector<Stage*> terminals;
+  std::vector<VideoStage*> terminals;
   std::vector<TrackId> compositor_tracks;
 };
 
 // 驱动一个 token，返回合成阶段按输入顺序看到的结果值。
-std::vector<int> execute_once(FlowCompiler& compiler) {
-  Token token;
+std::vector<int> execute_once(VideoFlowCompiler& compiler) {
+  VideoToken token;
   token.timeline_ts = std::chrono::milliseconds(10);
-  const StageResult result = mediaflow::core::sync_wait(compiler.flow().execute(token));
+  const VideoResult result = mediaflow::core::sync_wait(compiler.flow().execute(token));
   EXPECT_EQ(result.status, StageStatus::ok);
   const auto* compositor = static_cast<const RecordingCompositor*>(compiler.compositor());
   return compositor != nullptr ? compositor->received_values : std::vector<int>{};
@@ -148,7 +148,7 @@ std::vector<int> execute_once(FlowCompiler& compiler) {
 
 }  // namespace
 
-TEST(FlowCompiler, BuildsOneChainPerTrackFeedingCompositor) {
+TEST(VideoFlowCompiler, BuildsOneChainPerTrackFeedingCompositor) {
   InlineExecutor executor;
   Timeline timeline;
   // 乱序添加：轨道 2 先出现，轨道 0 有两个片段（跨越不同时间段）。
@@ -158,8 +158,8 @@ TEST(FlowCompiler, BuildsOneChainPerTrackFeedingCompositor) {
   ASSERT_TRUE(timeline.add_clip(make_clip(4, 0, 1000)).ok());
 
   FactoryLog log;
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         const int value = static_cast<int>(track);
         auto& source = builder.add_stage<ChainStage>("track-source", executor, value);
         auto& output = builder.add_stage<ChainStage>("track-output", executor, value);
@@ -170,12 +170,12 @@ TEST(FlowCompiler, BuildsOneChainPerTrackFeedingCompositor) {
         log.terminals.push_back(&output);
         return &output;
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         log.compositor_tracks = tracks;
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
 
-  FlowUpdateResult compiled = compiler.compile(timeline);
+  VideoFlowUpdateResult compiled = compiler.compile(timeline);
   ASSERT_TRUE(compiled.ok());
 
   // 每条轨道只编译一次，即使它包含多个片段；顺序为 TrackId 升序。
@@ -207,32 +207,32 @@ TEST(FlowCompiler, BuildsOneChainPerTrackFeedingCompositor) {
   EXPECT_EQ(values, (std::vector<int>{0, 1, 2}));
 }
 
-TEST(FlowCompiler, EmptyTimelineProducesCompositorOnly) {
+TEST(VideoFlowCompiler, EmptyTimelineProducesCompositorOnly) {
   InlineExecutor executor;
   Timeline timeline;
 
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         EXPECT_EQ(tracks.size(), static_cast<std::size_t>(0));
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
 
-  const FlowUpdateResult compiled = compiler.compile(timeline);
+  const VideoFlowUpdateResult compiled = compiler.compile(timeline);
   ASSERT_TRUE(compiled.ok());
   EXPECT_EQ(compiled.tracks.size(), static_cast<std::size_t>(0));
   EXPECT_EQ(compiler.flow().stage_count(), static_cast<std::size_t>(1));
   EXPECT_EQ(compiler.flow().output(), compiler.compositor());
   EXPECT_TRUE(compiler.compositor()->inputs().empty());
 
-  Token token;
-  const StageResult result = mediaflow::core::sync_wait(compiler.flow().execute(token));
+  VideoToken token;
+  const VideoResult result = mediaflow::core::sync_wait(compiler.flow().execute(token));
   EXPECT_EQ(result.status, StageStatus::ok);
 }
 
-TEST(FlowCompiler, IgnoresTracksWhoseClipsAreAllOffline) {
+TEST(VideoFlowCompiler, IgnoresTracksWhoseClipsAreAllOffline) {
   InlineExecutor executor;
   Timeline timeline;
   Clip offline = make_clip(1, 4, 0);
@@ -241,17 +241,17 @@ TEST(FlowCompiler, IgnoresTracksWhoseClipsAreAllOffline) {
   ASSERT_TRUE(timeline.add_clip(make_clip(2, 2, 0)).ok());
 
   FactoryLog log;
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         log.created_tracks.push_back(track);
         return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         log.compositor_tracks = tracks;
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
 
-  const FlowUpdateResult compiled = compiler.compile(timeline);
+  const VideoFlowUpdateResult compiled = compiler.compile(timeline);
   ASSERT_TRUE(compiled.ok());
   // 离线轨道不建链，也不进入合成输入；在线轨道保持原样。
   EXPECT_EQ(compiled.tracks, (std::vector<TrackId>{2}));
@@ -260,29 +260,29 @@ TEST(FlowCompiler, IgnoresTracksWhoseClipsAreAllOffline) {
   EXPECT_EQ(compiler.compositor()->inputs().size(), static_cast<std::size_t>(1));
 }
 
-TEST(FlowCompiler, ReportsTrackFactoryFailure) {
+TEST(VideoFlowCompiler, ReportsTrackFactoryFailure) {
   InlineExecutor executor;
   Timeline timeline;
   ASSERT_TRUE(timeline.add_clip(make_clip(1, 4, 0)).ok());
 
-  FlowCompiler compiler(
-      [](FlowBuilder&, TrackId) -> Stage* { return nullptr; },
-      [&](FlowBuilder& builder, const std::vector<TrackId>&) -> Stage* {
+  VideoFlowCompiler compiler(
+      [](VideoFlowBuilder&, TrackId) -> VideoStage* { return nullptr; },
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>&) -> VideoStage* {
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
 
-  const FlowUpdateResult compiled = compiler.compile(timeline);
+  const VideoFlowUpdateResult compiled = compiler.compile(timeline);
   EXPECT_FALSE(compiled.ok());
   EXPECT_EQ(compiled.error, FlowError::unknown_stage);
   EXPECT_TRUE(compiled.compositor == nullptr);
   EXPECT_TRUE(compiler.flow().empty());
 }
 
-TEST(FlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
+TEST(VideoFlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
   InlineExecutor executor;
   FactoryLog log;
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         const int value = static_cast<int>(track);
         auto& source = builder.add_stage<ChainStage>("track-source", executor, value);
         auto& output = builder.add_stage<ChainStage>("track-output", executor, value);
@@ -293,7 +293,7 @@ TEST(FlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
         log.terminals.push_back(&output);
         return &output;
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         log.compositor_tracks = tracks;
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
@@ -304,7 +304,7 @@ TEST(FlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
   ASSERT_TRUE(initial.add_clip(make_clip(3, 2, 0)).ok());
   ASSERT_TRUE(compiler.compile(initial).ok());
 
-  const std::vector<Stage*> original_terminals = log.terminals;
+  const std::vector<VideoStage*> original_terminals = log.terminals;
   const std::size_t original_stage_count = compiler.flow().stage_count();
 
   // 无关编辑：只移动轨道 0 的片段起点，轨道集合不变。
@@ -313,7 +313,7 @@ TEST(FlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
   ASSERT_TRUE(edited.add_clip(make_clip(2, 1, 0)).ok());
   ASSERT_TRUE(edited.add_clip(make_clip(3, 2, 0)).ok());
 
-  const FlowUpdateResult rebuilt = compiler.compile(edited);
+  const VideoFlowUpdateResult rebuilt = compiler.compile(edited);
   ASSERT_TRUE(rebuilt.ok());
   EXPECT_EQ(rebuilt.created_tracks, static_cast<std::size_t>(0));
   EXPECT_EQ(rebuilt.reused_tracks, static_cast<std::size_t>(3));
@@ -332,11 +332,11 @@ TEST(FlowCompiler, ReusesChainsWhenEditsDoNotChangeTracks) {
   EXPECT_EQ(values, (std::vector<int>{0, 1, 2}));
 }
 
-TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
+TEST(VideoFlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   InlineExecutor executor;
   FactoryLog log;
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         const int value = static_cast<int>(track);
         auto& source = builder.add_stage<ChainStage>("track-source", executor, value);
         auto& output = builder.add_stage<ChainStage>("track-output", executor, value);
@@ -347,7 +347,7 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
         log.terminals.push_back(&output);
         return &output;
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         log.compositor_tracks = tracks;
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
@@ -357,7 +357,7 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   ASSERT_TRUE(initial.add_clip(make_clip(2, 1, 0)).ok());
   ASSERT_TRUE(initial.add_clip(make_clip(3, 2, 0)).ok());
   ASSERT_TRUE(compiler.compile(initial).ok());
-  const std::vector<Stage*> original_terminals = log.terminals;
+  const std::vector<VideoStage*> original_terminals = log.terminals;
 
   // 新增轨道 3：只新建这一条链，原有三条链的阶段指针不变。
   Timeline added;
@@ -365,7 +365,7 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   ASSERT_TRUE(added.add_clip(make_clip(2, 1, 0)).ok());
   ASSERT_TRUE(added.add_clip(make_clip(3, 2, 0)).ok());
   ASSERT_TRUE(added.add_clip(make_clip(4, 3, 0)).ok());
-  const FlowUpdateResult add_result = compiler.compile(added);
+  const VideoFlowUpdateResult add_result = compiler.compile(added);
   ASSERT_TRUE(add_result.ok());
   EXPECT_EQ(add_result.created_tracks, static_cast<std::size_t>(1));
   EXPECT_EQ(add_result.reused_tracks, static_cast<std::size_t>(3));
@@ -384,7 +384,7 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   ASSERT_TRUE(removed.add_clip(make_clip(1, 0, 0)).ok());
   ASSERT_TRUE(removed.add_clip(make_clip(3, 2, 0)).ok());
   ASSERT_TRUE(removed.add_clip(make_clip(4, 3, 0)).ok());
-  const FlowUpdateResult remove_result = compiler.compile(removed);
+  const VideoFlowUpdateResult remove_result = compiler.compile(removed);
   ASSERT_TRUE(remove_result.ok());
   EXPECT_EQ(remove_result.created_tracks, static_cast<std::size_t>(0));
   EXPECT_EQ(remove_result.reused_tracks, static_cast<std::size_t>(3));
@@ -403,7 +403,7 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   ASSERT_TRUE(restored.add_clip(make_clip(2, 1, 0)).ok());
   ASSERT_TRUE(restored.add_clip(make_clip(3, 2, 0)).ok());
   ASSERT_TRUE(restored.add_clip(make_clip(4, 3, 0)).ok());
-  const FlowUpdateResult restore_result = compiler.compile(restored);
+  const VideoFlowUpdateResult restore_result = compiler.compile(restored);
   ASSERT_TRUE(restore_result.ok());
   EXPECT_EQ(restore_result.created_tracks, static_cast<std::size_t>(1));
   EXPECT_EQ(restore_result.reused_tracks, static_cast<std::size_t>(3));
@@ -417,25 +417,25 @@ TEST(FlowCompiler, AddsAndRemovesOnlyAffectedChains) {
   EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2, 3}));
 }
 
-TEST(FlowCompiler, SinkBecomesFlowOutput) {
+TEST(VideoFlowCompiler, SinkBecomesFlowOutput) {
   InlineExecutor executor;
   Timeline timeline;
   ASSERT_TRUE(timeline.add_clip(make_clip(1, 0, 0)).ok());
 
   std::size_t sink_created = 0;
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId) -> VideoStage* {
         return &builder.add_stage<ChainStage>("track", executor, 1);
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>&) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>&) -> VideoStage* {
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       },
-      [&](FlowBuilder& builder, Stage&) -> Stage* {
+      [&](VideoFlowBuilder& builder, VideoStage&) -> VideoStage* {
         ++sink_created;
         return &builder.add_stage<RecordingCompositor>("sink", executor);
       });
 
-  const FlowUpdateResult compiled = compiler.compile(timeline);
+  const VideoFlowUpdateResult compiled = compiler.compile(timeline);
   ASSERT_TRUE(compiled.ok());
   ASSERT_TRUE(compiler.sink() != nullptr);
   EXPECT_EQ(compiled.sink, compiler.sink());
@@ -451,14 +451,14 @@ TEST(FlowCompiler, SinkBecomesFlowOutput) {
   EXPECT_EQ(compiler.flow().output(), compiler.sink());
 }
 
-TEST(FlowCompiler, RecreatesCompositorWhenTrackSetChanges) {
+TEST(VideoFlowCompiler, RecreatesCompositorWhenTrackSetChanges) {
   InlineExecutor executor;
   std::vector<std::vector<TrackId>> compositor_tracks;
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         compositor_tracks.push_back(tracks);
         return &builder.add_stage<RecordingCompositor>("compositor", executor);
       });
@@ -471,7 +471,7 @@ TEST(FlowCompiler, RecreatesCompositorWhenTrackSetChanges) {
   Timeline added;
   added = initial;
   ASSERT_TRUE(added.add_clip(make_clip(3, 2, 0)).ok());
-  const FlowUpdateResult rebuilt = compiler.compile(added);
+  const VideoFlowUpdateResult rebuilt = compiler.compile(added);
   ASSERT_TRUE(rebuilt.ok());
 
   // 轨道集合变化：合成阶段按新轨道列表重建，轨道链仍然复用。
@@ -484,7 +484,7 @@ TEST(FlowCompiler, RecreatesCompositorWhenTrackSetChanges) {
   EXPECT_EQ(execute_once(compiler), (std::vector<int>{0, 1, 2}));
 }
 
-TEST(FlowCompiler, ParamVersionSwapTakesEffectWithoutRebuild) {
+TEST(VideoFlowCompiler, ParamVersionSwapTakesEffectWithoutRebuild) {
   InlineExecutor executor;
   Timeline timeline;
   ASSERT_TRUE(timeline.add_clip(make_clip(7, 1, 0)).ok());
@@ -494,22 +494,22 @@ TEST(FlowCompiler, ParamVersionSwapTakesEffectWithoutRebuild) {
   first->set(1, 7, LayerTransform{2.0, 2.0, 10.0, 20.0});
   version.publish(first);
 
-  FlowCompiler compiler(
-      [&](FlowBuilder& builder, TrackId track) -> Stage* {
+  VideoFlowCompiler compiler(
+      [&](VideoFlowBuilder& builder, TrackId track) -> VideoStage* {
         return &builder.add_stage<ChainStage>("track", executor, static_cast<int>(track));
       },
-      [&](FlowBuilder& builder, const std::vector<TrackId>& tracks) -> Stage* {
+      [&](VideoFlowBuilder& builder, const std::vector<TrackId>& tracks) -> VideoStage* {
         return &builder.add_stage<ParamsRecordingEffect>("effect", executor, tracks, &version);
       });
 
-  const FlowUpdateResult compiled = compiler.compile(timeline);
+  const VideoFlowUpdateResult compiled = compiler.compile(timeline);
   ASSERT_TRUE(compiled.ok());
   EXPECT_EQ(compiled.created_tracks, static_cast<std::size_t>(1));
   auto* effect = static_cast<ParamsRecordingEffect*>(compiler.compositor());
   ASSERT_TRUE(effect != nullptr);
   const std::size_t stage_count = compiler.flow().stage_count();
 
-  Token token;
+  VideoToken token;
   token.clip_plan = true;
   token.active_tracks = {1};
   mediaflow::core::ClipRequest request;
@@ -535,10 +535,10 @@ TEST(FlowCompiler, ParamVersionSwapTakesEffectWithoutRebuild) {
   ASSERT_EQ(mediaflow::core::sync_wait(compiler.flow().execute(token)).status, StageStatus::ok);
   EXPECT_NEAR(effect->scale_seen, 0.5, 1e-9);
   EXPECT_EQ(compiler.flow().stage_count(), stage_count);
-  EXPECT_EQ(compiler.compositor(), static_cast<Stage*>(effect));
+  EXPECT_EQ(compiler.compositor(), static_cast<VideoStage*>(effect));
 
   // 结构未变：再次编译也只复用，不新建/移除。
-  const FlowUpdateResult rebuilt = compiler.compile(timeline);
+  const VideoFlowUpdateResult rebuilt = compiler.compile(timeline);
   ASSERT_TRUE(rebuilt.ok());
   EXPECT_EQ(rebuilt.created_tracks, static_cast<std::size_t>(0));
   EXPECT_EQ(rebuilt.reused_tracks, static_cast<std::size_t>(1));

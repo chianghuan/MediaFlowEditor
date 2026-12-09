@@ -13,7 +13,7 @@
 #include <string_view>
 
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/hal/encoded_packet.hpp"
 #include "mediaflow/hal/video_encoder.hpp"
 
@@ -28,7 +28,7 @@ struct VideoEncodeConfig {
   hal::VideoEncoderConfig encoder;
 };
 
-class VideoEncodeStage final : public core::Stage {
+class VideoEncodeStage final : public core::VideoStage {
  public:
   VideoEncodeStage(std::string_view name, core::Executor& executor, hal::IVideoEncoder& encoder,
                    VideoEncodeConfig config);
@@ -46,7 +46,7 @@ class VideoEncodeStage final : public core::Stage {
   std::size_t emitted() const noexcept { return emitted_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   hal::IVideoEncoder& encoder_;

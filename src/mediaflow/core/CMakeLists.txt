@@ -7,17 +7,19 @@ add_library(mediaflow_core STATIC
   executor/serial_executor.cpp
   executor/thread_pool_executor.cpp
   executor/timer_executor.cpp
+  runtime/audio_media_clock.cpp
+  runtime/audio_mix_stage.cpp
+  runtime/audio_request.cpp
+  runtime/audio_sink_stage.cpp
   runtime/buffer_pool.cpp
   runtime/effect_stage.cpp
   runtime/epoch_source.cpp
   runtime/export_sink_stage.cpp
   runtime/preview_sink_stage.cpp
-  runtime/flow.cpp
-  runtime/flow_builder.cpp
-  runtime/flow_compiler.cpp
   runtime/keyframe_index.cpp
   runtime/lifecycle.cpp
-  runtime/stage.cpp
+  runtime/media_clock.cpp
+  runtime/spsc_audio_ring.cpp
   runtime/token_admission.cpp
   runtime/token_pump.cpp
   runtime/track_join.cpp
@@ -32,13 +34,13 @@ add_library(mediaflow_core STATIC
 )
 
 if(WIN32)
-  target_sources(mediaflow_core PRIVATE executor/thread_name_windows.cpp)
+  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_windows.cpp)
 elseif(APPLE)
-  target_sources(mediaflow_core PRIVATE executor/thread_name_apple.cpp)
+  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_apple.cpp)
 elseif(UNIX)
-  target_sources(mediaflow_core PRIVATE executor/thread_name_linux.cpp)
+  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_linux.cpp)
 else()
-  target_sources(mediaflow_core PRIVATE executor/thread_name_stub.cpp)
+  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_stub.cpp)
 endif()
 
 add_library(mediaflow::core ALIAS mediaflow_core)

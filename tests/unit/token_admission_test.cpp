@@ -10,13 +10,13 @@ namespace {
 
 using mediaflow::core::ErrorCode;
 using mediaflow::core::Expected;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenAdmission;
 
-Token make_token(mediaflow::core::TokenId id, std::uint64_t epoch) {
-  Token token;
-  token.id = id;
-  token.epoch = epoch;
+VideoToken make_token(mediaflow::core::TokenId id, std::uint64_t epoch) {
+  VideoToken token;
+  token.context.id = id;
+  token.context.epoch = epoch;
   return token;
 }
 

@@ -11,7 +11,7 @@
 //    不参与本阶段决策（整条流何时结束由播控按时间线尾判断）。
 // 2. 失败轨道的占位帧从渲染器输出纹理池取得，占位策略由装配期显式声明。
 // 3. 图层几何优先取本拍参数快照；快照未覆盖时回落到样本自带变换。
-// 4. 不读 token.output_kind；质量/格式差异只体现在 RendererConfig 与图组成。
+// 4. 不读 token.context.output_kind；质量/格式差异只体现在 RendererConfig 与图组成。
 
 #include <optional>
 #include <string_view>
@@ -45,11 +45,11 @@ class CompositorStage final : public core::EffectStage {
   std::size_t renders() const noexcept { return renders_; }
 
  protected:
-  core::Task<core::StageResult> on_render(const core::Token& token,
+  core::Task<core::VideoResult> on_render(const core::VideoToken& token,
                                           const std::vector<core::TrackResult>& tracks,
                                           const core::OrderedLayers& layers,
                                           const core::EffectParams* params) override;
-  std::optional<core::LayerSample> on_placeholder(const core::Token& token,
+  std::optional<core::LayerSample> on_placeholder(const core::VideoToken& token,
                                                   const core::TrackResult& track) override;
 
  private:

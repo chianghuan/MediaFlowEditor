@@ -6,7 +6,7 @@
 
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/epoch_source.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/runtime/token_admission.hpp"
 #include "mediaflow/core/runtime/token_pump.hpp"
 #include "mediaflow/core/runtime/clock_source.hpp"
@@ -17,7 +17,7 @@ namespace {
 using mediaflow::core::EpochSource;
 using mediaflow::core::Expected;
 using mediaflow::core::FixedIntervalClock;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenAdmission;
 using mediaflow::core::TokenPump;
 using mediaflow::core::TokenPumpConfig;
@@ -30,22 +30,22 @@ TEST(EpochSource, SeekAdvancesAndMarksOldTokensStale) {
 
   EXPECT_EQ(epochs.current(), std::uint64_t{7});
 
-  Token old_token;
-  old_token.id = 1;
-  old_token.epoch = 7;
-  EXPECT_FALSE(epochs.stale(old_token));
+  VideoToken old_token;
+  old_token.context.id = 1;
+  old_token.context.epoch = 7;
+  EXPECT_FALSE(epochs.stale(old_token.context));
 
   EXPECT_EQ(epochs.advance(), std::uint64_t{8});
   EXPECT_EQ(epochs.current(), std::uint64_t{8});
-  EXPECT_TRUE(epochs.stale(old_token));
+  EXPECT_TRUE(epochs.stale(old_token.context));
   EXPECT_FALSE(epochs.stale(std::uint64_t{8}));
 
   Expected<TokenAdmission::Slot> old_slot = admission.try_acquire(old_token);
   ASSERT_TRUE(old_slot.has_value());
 
-  Token current_token;
-  current_token.id = 2;
-  current_token.epoch = epochs.current();
+  VideoToken current_token;
+  current_token.context.id = 2;
+  current_token.context.epoch = epochs.current();
   Expected<TokenAdmission::Slot> current_slot = admission.try_acquire(current_token);
   ASSERT_TRUE(current_slot.has_value());
   EXPECT_EQ(admission.in_flight(), static_cast<std::size_t>(2));
@@ -62,9 +62,9 @@ TEST(EpochCancel, HundredSeeksReleaseSlotsWithoutDeadlock) {
   EpochSource epochs;
   FixedIntervalClock clock(30);
 
-  std::vector<Token> tokens;
+  std::vector<VideoToken> tokens;
   std::vector<TokenAdmission::Slot> slots;
-  TokenPump pump(admission, clock, [&](Token token, TokenAdmission::Slot slot) {
+  TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
     tokens.push_back(std::move(token));
     slots.push_back(std::move(slot));
   });
@@ -107,16 +107,16 @@ TEST(EpochCancel, HundredSeeksReleaseSlotsWithoutDeadlock) {
 
   EXPECT_EQ(epochs.current(), std::uint64_t{100});
   ASSERT_FALSE(tokens.empty());
-  EXPECT_EQ(tokens.back().epoch, epochs.current());
+  EXPECT_EQ(tokens.back().context.epoch, epochs.current());
 
   // 最终释放全部 guard：无泄漏，且仍可继续取槽。
   slots.clear();
   EXPECT_EQ(admission.in_flight(), static_cast<std::size_t>(0));
   EXPECT_EQ(admission.available(), admission.capacity());
 
-  Token fresh;
-  fresh.id = 1000;
-  fresh.epoch = epochs.current() + 1;
+  VideoToken fresh;
+  fresh.context.id = 1000;
+  fresh.context.epoch = epochs.current() + 1;
   EXPECT_TRUE(admission.try_acquire(fresh).has_value());
 }
 
@@ -124,17 +124,17 @@ TEST(EpochSource, SoftAdvanceKeepsInFlightTokensAliveButStale) {
   TokenAdmission admission(2);
   EpochSource epochs(3);
 
-  Token token;
-  token.id = 1;
-  token.epoch = 3;
-  token.cancel = epochs.view();
+  VideoToken token;
+  token.context.id = 1;
+  token.context.epoch = 3;
+  token.context.cancel = epochs.view();
   Expected<TokenAdmission::Slot> slot = admission.try_acquire(token);
   ASSERT_TRUE(slot.has_value());
 
   // scrub 事件只推进 current：旧 token 软过期，但未被硬取消。
   EXPECT_EQ(epochs.advance(), std::uint64_t{4});
-  EXPECT_TRUE(epochs.stale(token));
-  EXPECT_FALSE(epochs.cancelled(token));
+  EXPECT_TRUE(epochs.stale(token.context));
+  EXPECT_FALSE(epochs.cancelled(token.context));
   EXPECT_TRUE(token.stale());
   EXPECT_FALSE(token.cancelled());
   EXPECT_FALSE(slot.value().cancelled());
@@ -145,23 +145,23 @@ TEST(EpochSource, SettleCancelsIntermediateButKeepsFinalTarget) {
   TokenAdmission admission(4);
   EpochSource epochs(3);
 
-  Token first;
-  first.epoch = 3;
-  first.cancel = epochs.view();
+  VideoToken first;
+  first.context.epoch = 3;
+  first.context.cancel = epochs.view();
   Expected<TokenAdmission::Slot> first_slot = admission.try_acquire(first);
   ASSERT_TRUE(first_slot.has_value());
 
   epochs.advance();
-  Token middle;
-  middle.epoch = 4;
-  middle.cancel = epochs.view();
+  VideoToken middle;
+  middle.context.epoch = 4;
+  middle.context.cancel = epochs.view();
   Expected<TokenAdmission::Slot> middle_slot = admission.try_acquire(middle);
   ASSERT_TRUE(middle_slot.has_value());
 
   epochs.advance();
-  Token final_token;
-  final_token.epoch = 5;
-  final_token.cancel = epochs.view();
+  VideoToken final_token;
+  final_token.context.epoch = 5;
+  final_token.context.cancel = epochs.view();
   Expected<TokenAdmission::Slot> final_slot = admission.try_acquire(final_token);
   ASSERT_TRUE(final_slot.has_value());
 
@@ -182,12 +182,12 @@ TEST(EpochSource, CancelBeforeEvictsOnlyOlderEpochs) {
   TokenAdmission admission(4);
   EpochSource epochs(2);
 
-  Token old_token;
-  old_token.epoch = 2;
-  old_token.cancel = epochs.view();
-  Token kept_token;
-  kept_token.epoch = 3;
-  kept_token.cancel = epochs.view();
+  VideoToken old_token;
+  old_token.context.epoch = 2;
+  old_token.context.cancel = epochs.view();
+  VideoToken kept_token;
+  kept_token.context.epoch = 3;
+  kept_token.context.cancel = epochs.view();
   auto old_slot = admission.try_acquire(old_token);
   auto kept_slot = admission.try_acquire(kept_token);
   ASSERT_TRUE(old_slot.has_value());

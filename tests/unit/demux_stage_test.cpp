@@ -24,6 +24,7 @@ using mediaflow::pipeline::DemuxStage;
 using mediaflow::pipeline::FrameReorderBuffer;
 using mediaflow::pipeline::IEncodedPacketSource;
 using mediaflow::pipeline::SourcePacket;
+using mediaflow::pipeline::SourceReadContext;
 
 std::chrono::nanoseconds ms(std::int64_t value) {
   return std::chrono::milliseconds(value);
@@ -45,14 +46,16 @@ class FakeSource final : public IEncodedPacketSource {
   int flush_calls = 0;
   std::chrono::nanoseconds last_seek{0};
 
-  core::Expected<SourcePacket> next(StreamKind /*kind*/) override {
+  core::Expected<SourcePacket> next(const SourceReadContext& /*context*/,
+                                    StreamKind /*kind*/) override {
     if (index_ >= packets.size()) {
       return ErrorCode::container_eof;
     }
     return packets[index_++];
   }
 
-  core::Status seek(std::chrono::nanoseconds timeline_ts) override {
+  core::Status seek(const SourceReadContext& /*context*/,
+                    std::chrono::nanoseconds timeline_ts) override {
     ++seek_calls;
     last_seek = timeline_ts;
     index_ = 0;
@@ -62,7 +65,7 @@ class FakeSource final : public IEncodedPacketSource {
     return {};
   }
 
-  core::Status flush() override {
+  core::Status flush(const SourceReadContext& /*context*/) override {
     ++flush_calls;
     return {};
   }
@@ -79,6 +82,34 @@ hal::DecodedFrame decoded_at(std::int64_t pts_ms) {
 
 }  // namespace
 
+TEST(DemuxStage, PositionedForResetsLocallyWithoutSeekingSource) {
+  FakeSource source;
+  source.packets = {make_packet(0), make_packet(100), make_packet(200)};
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 4});
+
+  // 模拟 barrier：Source 已物理定位到落点，Demux 只登记本代次的定位目标。
+  ASSERT_TRUE(source.seek(SourceReadContext{1, 4}, ms(100)).ok());
+  const int seeks_after_position = source.seek_calls;
+  demux.reset_after_reposition(4, ms(100));
+
+  EXPECT_TRUE(demux.positioned_for(4, ms(100)));
+  EXPECT_FALSE(demux.positioned_for(3, ms(100)));
+  EXPECT_FALSE(demux.positioned_for(4, ms(0)));
+
+  const auto packet = core::sync_wait(demux.next());
+  ASSERT_TRUE(packet.has_value());
+  EXPECT_EQ(packet.value().packet.pts, ms(100));
+  EXPECT_EQ(source.seek_calls, seeks_after_position);
+
+  // 主动 seek 使定位记录失效，之后必须重新定位 reader。
+  ASSERT_TRUE(core::sync_wait(demux.seek(ms(0))).ok());
+  EXPECT_FALSE(demux.positioned_for(4, ms(100)));
+}
+
 TEST(DemuxStage, OutputsOnlyConfiguredRange) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(100), make_packet(200), make_packet(300),
@@ -87,7 +118,7 @@ TEST(DemuxStage, OutputsOnlyConfiguredRange) {
   core::InlineExecutor io;
   core::InlineExecutor consumer;
   DemuxStage demux(source, io, consumer,
-                   DemuxStage::Config{StreamKind::video, DemuxRange{ms(100), ms(300)}, 4});
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{ms(100), ms(300)}, 4});
 
   const auto first = core::sync_wait(demux.next());
   ASSERT_TRUE(first.has_value());
@@ -111,7 +142,7 @@ TEST(DemuxStage, KeepsReorderedPacketsInsideRangeTail) {
   core::InlineExecutor io;
   core::InlineExecutor consumer;
   DemuxStage demux(source, io, consumer,
-                   DemuxStage::Config{StreamKind::video, DemuxRange{ms(0), ms(150)}, 2});
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{ms(0), ms(150)}, 2});
 
   const auto first = core::sync_wait(demux.next());
   ASSERT_TRUE(first.has_value());
@@ -136,7 +167,7 @@ TEST(DemuxStage, DiscontinuityClearsLookaheadAndRebuildsSegment) {
   core::InlineExecutor io;
   core::InlineExecutor consumer;
   DemuxStage demux(source, io, consumer,
-                   DemuxStage::Config{StreamKind::video, DemuxRange{}, 4});
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 4});
 
   const auto before = core::sync_wait(demux.next());
   ASSERT_TRUE(before.has_value());
@@ -165,7 +196,7 @@ TEST(DemuxStage, SeekResetsLookaheadAndIncrementsSegment) {
   core::InlineExecutor io;
   core::InlineExecutor consumer;
   DemuxStage demux(source, io, consumer,
-                   DemuxStage::Config{StreamKind::video, DemuxRange{}, 2});
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 2});
 
   ASSERT_TRUE(core::sync_wait(demux.next()).has_value());
   ASSERT_TRUE(core::sync_wait(demux.seek(ms(150))).ok());

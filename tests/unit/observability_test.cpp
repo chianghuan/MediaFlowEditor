@@ -8,11 +8,9 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/core/runtime/frame_output.hpp"
 #include "mediaflow/core/runtime/preview_sink_stage.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
-#include "mediaflow/core/runtime/token.hpp"
 #include "mediaflow/core/trace/metrics.hpp"
 #include "support/test_framework.hpp"
 
@@ -22,9 +20,9 @@ using namespace std::chrono_literals;
 
 using mediaflow::core::byte_buffer_traits;
 using mediaflow::core::Executor;
-using mediaflow::core::Flow;
-using mediaflow::core::FlowBuilder;
-using mediaflow::core::FlowBuildResult;
+using mediaflow::core::VideoFlow;
+using mediaflow::core::VideoFlowBuilder;
+using mediaflow::core::VideoFlowBuildResult;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::IFramePresenter;
@@ -34,13 +32,13 @@ using mediaflow::core::Metrics;
 using mediaflow::core::MetricsSink;
 using mediaflow::core::PhaseSample;
 using mediaflow::core::PreviewSinkStage;
-using mediaflow::core::Stage;
-using mediaflow::core::StageResult;
+using mediaflow::core::VideoStage;
+using mediaflow::core::VideoResult;
 using mediaflow::core::StageStatus;
 using mediaflow::core::Status;
 using mediaflow::core::sync_wait;
 using mediaflow::core::Task;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenId;
 using mediaflow::core::WaitPhase;
 
@@ -65,25 +63,25 @@ class RecordingSink final : public MetricsSink {
 };
 
 // 固定延迟阶段：延迟通过推进手动时钟表达，用于模拟慢节点。
-class DelayStage final : public Stage {
+class DelayStage final : public VideoStage {
  public:
   DelayStage(std::string_view name, Executor& executor, std::chrono::nanoseconds delay,
              std::vector<TokenId>* seen = nullptr)
-      : Stage(name, executor), delay_(delay), seen_(seen) {}
+      : VideoStage(name, executor), delay_(delay), seen_(seen) {}
 
  protected:
-  Task<StageResult> on_execute(const Token& token) override {
+  Task<VideoResult> on_execute(const VideoToken& token) override {
     if (!inputs().empty()) {
-      StageResult upstream = co_await execute_input(0, token);
+      VideoResult upstream = co_await execute_input(0, token);
       if (upstream.status != StageStatus::ok) {
         co_return upstream;
       }
     }
     if (seen_ != nullptr) {
-      seen_->push_back(token.id);
+      seen_->push_back(token.context.id);
     }
     ManualClock::advance(delay_);
-    co_return StageResult::success(std::vector<LayerSample>{});
+    co_return VideoResult::success(std::vector<LayerSample>{});
   }
 
  private:
@@ -91,16 +89,16 @@ class DelayStage final : public Stage {
   std::vector<TokenId>* seen_;
 };
 
-class FrameSourceStage final : public Stage {
+class FrameSourceStage final : public VideoStage {
  public:
   FrameSourceStage(std::string_view name, Executor& executor, FrameBufferPool& pool)
-      : Stage(name, executor), pool_(pool) {}
+      : VideoStage(name, executor), pool_(pool) {}
 
  protected:
-  Task<StageResult> on_execute(const Token&) override {
+  Task<VideoResult> on_execute(const VideoToken&) override {
     auto handle = pool_.acquire();
     *handle.as<int>() = 1;
-    co_return StageResult::success(FrameRef(std::move(handle)));
+    co_return VideoResult::success(FrameRef(std::move(handle)));
   }
 
  private:
@@ -111,7 +109,7 @@ class ClockAdvancingPresenter final : public IFramePresenter {
  public:
   explicit ClockAdvancingPresenter(std::chrono::nanoseconds cost) : cost_(cost) {}
 
-  Status present(const Token&, const FrameRef&) override {
+  Status present(const VideoToken&, const FrameRef&) override {
     ManualClock::advance(cost_);
     return {};
   }
@@ -124,7 +122,7 @@ class ClockAdvancingPresenter final : public IFramePresenter {
 struct Chain {
   Chain(InlineExecutor& executor, std::chrono::nanoseconds slow_delay,
         std::vector<TokenId>* seen) {
-    FlowBuilder builder;
+    VideoFlowBuilder builder;
     auto& source =
         builder.add_stage<DelayStage>("source", executor, std::chrono::nanoseconds::zero());
     auto& slow = builder.add_stage<DelayStage>("slow", executor, slow_delay);
@@ -134,18 +132,18 @@ struct Chain {
     builder.connect(slow, tap);
     builder.set_output(tap);
 
-    FlowBuildResult built = builder.build();
+    VideoFlowBuildResult built = builder.build();
     EXPECT_TRUE(built.ok());
     flow = std::move(built.flow);
   }
 
-  Flow flow;
+  VideoFlow flow;
 };
 
-Token make_token(TokenId id, std::chrono::nanoseconds timeline_ts = std::chrono::nanoseconds::zero()) {
-  Token token;
-  token.id = id;
-  token.epoch = 3;
+VideoToken make_token(TokenId id, std::chrono::nanoseconds timeline_ts = std::chrono::nanoseconds::zero()) {
+  VideoToken token;
+  token.context.id = id;
+  token.context.epoch = 3;
   token.timeline_ts = timeline_ts;
   return token;
 }
@@ -171,7 +169,7 @@ TEST(Observability, WallAndUpstreamAreAttributedToStages) {
   Metrics metrics(sink, &ManualClock::now);
   chain.flow.set_metrics(&metrics);
 
-  const StageResult result = sync_wait(chain.flow.execute(make_token(7)));
+  const VideoResult result = sync_wait(chain.flow.execute(make_token(7)));
   EXPECT_EQ(result.status, StageStatus::ok);
 
   const PhaseSample* source_wall = find_phase(sink, WaitPhase::wall, "source");
@@ -231,20 +229,20 @@ TEST(Observability, PresentPhaseIsAttributedToSink) {
   FrameBufferPool pool(byte_buffer_traits(sizeof(int)), 4);
   ClockAdvancingPresenter presenter(5ms);
 
-  FlowBuilder builder;
+  VideoFlowBuilder builder;
   auto& source = builder.add_stage<FrameSourceStage>("source", executor, pool);
   auto& sink_stage = builder.add_stage<PreviewSinkStage>("preview", executor, presenter);
   builder.connect(source, sink_stage);
   builder.set_output(sink_stage);
-  FlowBuildResult built = builder.build();
+  VideoFlowBuildResult built = builder.build();
   ASSERT_TRUE(built.ok());
-  Flow flow = std::move(built.flow);
+  VideoFlow flow = std::move(built.flow);
 
   RecordingSink sink;
   Metrics metrics(sink, &ManualClock::now);
   flow.set_metrics(&metrics);
 
-  const StageResult result = sync_wait(flow.execute(make_token(1)));
+  const VideoResult result = sync_wait(flow.execute(make_token(1)));
   EXPECT_EQ(result.status, StageStatus::ok);
 
   const PhaseSample* present = find_phase(sink, WaitPhase::present, "preview");

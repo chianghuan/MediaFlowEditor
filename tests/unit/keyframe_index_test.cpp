@@ -4,7 +4,7 @@
 #include <vector>
 
 #include "mediaflow/core/runtime/keyframe_index.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -12,7 +12,7 @@ namespace {
 using mediaflow::core::Keyframe;
 using mediaflow::core::KeyframeIndex;
 using mediaflow::core::SeekAccuracy;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 
 constexpr std::chrono::nanoseconds ms(std::int64_t value) {
   return std::chrono::milliseconds(value);
@@ -116,7 +116,7 @@ TEST(KeyframeIndex, LookupScalesToDenseIndex) {
 }
 
 TEST(ScrubHint, DefaultsDescribeExactPlaybackRequest) {
-  Token token;
+  VideoToken token;
 
   EXPECT_FALSE(token.scrub.active);
   EXPECT_EQ(token.scrub.accuracy, SeekAccuracy::exact);
@@ -126,7 +126,7 @@ TEST(ScrubHint, DefaultsDescribeExactPlaybackRequest) {
 }
 
 TEST(ScrubHint, ToleranceHasOneMillisecondFloor) {
-  Token token;
+  VideoToken token;
   // 低于下限的取值（含 0 与负数）按 1ms 处理，避免零窗口把落点全部拒掉。
   token.scrub.tolerance = std::chrono::nanoseconds::zero();
   EXPECT_EQ(token.scrub.effective_tolerance(), std::chrono::milliseconds{1});
@@ -140,13 +140,13 @@ TEST(ScrubHint, ToleranceHasOneMillisecondFloor) {
 }
 
 TEST(ScrubHint, PropagatesOnTokenCopy) {
-  Token token;
+  VideoToken token;
   token.scrub.active = true;
   token.scrub.accuracy = SeekAccuracy::keyframe;
   token.scrub.direction = -1;
   token.scrub.tolerance = ms(16);
 
-  Token copy = token;
+  VideoToken copy = token;
   EXPECT_TRUE(copy.scrub.active);
   EXPECT_EQ(copy.scrub.accuracy, SeekAccuracy::keyframe);
   EXPECT_EQ(copy.scrub.direction, std::int64_t{-1});

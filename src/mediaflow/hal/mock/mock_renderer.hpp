@@ -51,7 +51,7 @@ class MockRenderer final : public IRenderer {
   RendererCapabilities query_capabilities() const noexcept override;
   core::Status configure(const RendererConfig& config) override;
   core::Task<core::Expected<RenderResult>> render(const RenderRequest& request,
-                                                  const core::Token& token) override;
+                                                  const core::VideoToken& token) override;
   std::chrono::nanoseconds latency() const noexcept override;
   IGpuContext& context() noexcept override;
 

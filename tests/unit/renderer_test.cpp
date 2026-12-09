@@ -5,7 +5,7 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/error.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/renderer.hpp"
 #include "support/test_framework.hpp"
 
@@ -20,7 +20,7 @@ namespace {
 
 using mediaflow::core::ErrorCode;
 using mediaflow::core::Expected;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::hal::BitDepth;
 using mediaflow::hal::ColorInfo;
 using mediaflow::hal::ColorPrimaries;
@@ -39,10 +39,10 @@ using mediaflow::hal::TextureDescriptor;
 using mediaflow::hal::TextureKind;
 using mediaflow::hal::TransferFunction;
 
-Token make_token() {
-  Token token;
-  token.id = 1;
-  token.epoch = 7;
+VideoToken make_token() {
+  VideoToken token;
+  token.context.id = 1;
+  token.context.epoch = 7;
   token.timeline_ts = std::chrono::milliseconds(33);
   return token;
 }

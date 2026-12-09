@@ -4,8 +4,8 @@
 
 #include "mediaflow/core/runtime/epoch_source.hpp"
 #include "mediaflow/core/runtime/keyframe_index.hpp"
-#include "mediaflow/core/runtime/token.hpp"
 #include "mediaflow/core/runtime/token_admission.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/pipeline/scrub_planner.hpp"
 #include "support/test_framework.hpp"
 
@@ -13,8 +13,8 @@ namespace {
 
 using mediaflow::core::EpochSource;
 using mediaflow::core::KeyframeIndex;
-using mediaflow::core::Token;
 using mediaflow::core::TokenAdmission;
+using mediaflow::core::VideoToken;
 using mediaflow::pipeline::ScrubDecodeConfig;
 using mediaflow::pipeline::ScrubPlan;
 using mediaflow::pipeline::ScrubPlanner;
@@ -47,7 +47,7 @@ TEST(ScrubPlanner, SlowForwardReusesCurrentPosition) {
   planner.mark_decoded(ms(0));
   KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(50), index);
 
   EXPECT_EQ(plan.mode, ScrubSeekMode::sequential);
@@ -64,7 +64,7 @@ TEST(ScrubPlanner, DistantForwardJumpsToKeyframe) {
   planner.mark_decoded(ms(0));
   KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(900), index);
 
   EXPECT_EQ(plan.mode, ScrubSeekMode::keyframe);
@@ -78,7 +78,7 @@ TEST(ScrubPlanner, BackwardDirectionAlwaysJumps) {
   planner.mark_decoded(ms(1000));
   KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   token.scrub.direction = -1;
   const ScrubPlan plan = planner.plan(token, ms(950), index);
 
@@ -92,7 +92,7 @@ TEST(ScrubPlanner, BackwardExactKeepsDecodingToTarget) {
   planner.mark_decoded(ms(1000));
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   token.scrub.direction = -1;
   const ScrubPlan plan = planner.plan(token, ms(950), index);
 
@@ -109,7 +109,7 @@ TEST(ScrubPlanner, ExactLandingReturnsPreviousFrameWhenOvershooting) {
   planner.mark_decoded(ms(1000));
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   token.scrub.direction = -1;
   const ScrubPlan plan = planner.plan(token, ms(955), index);
 
@@ -124,7 +124,7 @@ TEST(ScrubPlanner, DegradedStartPastTargetReturnsCurrentFrame) {
   KeyframeIndex index;
   index.assign({{ms(200), 0}});
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(100), index);
 
   EXPECT_TRUE(plan.accuracy_degraded);
@@ -137,7 +137,7 @@ TEST(ScrubPlanner, SequentialSameTargetReturnsPreviousFrame) {
   planner.mark_decoded(ms(50));
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(50), index);
 
   EXPECT_EQ(plan.mode, ScrubSeekMode::sequential);
@@ -152,7 +152,7 @@ TEST(ScrubPlanner, KeyframeAccuracyReturnsFirstDecodedFrame) {
   planner.mark_decoded(ms(0));
   KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   token.scrub.accuracy = mediaflow::core::SeekAccuracy::keyframe;
   const ScrubPlan plan = planner.plan(token, ms(50), index);
 
@@ -170,7 +170,7 @@ TEST(ScrubPlanner, ExactDecodingKeepsGoingUntilTarget) {
   planner.mark_decoded(ms(0));
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(50), index);
 
   EXPECT_EQ(planner.on_frame(token, plan, ms(10), 1), ScrubVerdict::keep_decoding);
@@ -189,7 +189,7 @@ TEST(ScrubPlanner, FrameBudgetStopsBeforeTarget) {
   plan.target = ms(1000);
   plan.frame_budget = 3;
 
-  Token token;
+  VideoToken token;
   EXPECT_EQ(planner.on_frame(token, plan, ms(10), 1), ScrubVerdict::keep_decoding);
   EXPECT_EQ(planner.on_frame(token, plan, ms(20), 2), ScrubVerdict::keep_decoding);
   // 预算用尽：返回已解出的最后一帧，并用独立 verdict 与命中目标区分。
@@ -200,9 +200,9 @@ TEST(ScrubPlanner, StaleTokenReturnsCurrentFrame) {
   ScrubPlanner planner(test_config());
   EpochSource epochs(5);
 
-  Token token;
-  token.epoch = 5;
-  token.cancel = epochs.view();
+  VideoToken token;
+  token.context.epoch = 5;
+  token.context.cancel = epochs.view();
 
   ScrubPlan plan;
   plan.mode = ScrubSeekMode::sequential;
@@ -221,9 +221,9 @@ TEST(ScrubPlanner, CancelledTokenReportsCancelled) {
   EpochSource epochs(5);
   TokenAdmission admission(4);
 
-  Token token;
-  token.epoch = 5;
-  token.cancel = epochs.view();
+  VideoToken token;
+  token.context.epoch = 5;
+  token.context.cancel = epochs.view();
   epochs.cancel_before(6, admission);
 
   ScrubPlan plan;
@@ -239,7 +239,7 @@ TEST(ScrubPlanner, TargetBeforeFirstKeyframeIsDegraded) {
   KeyframeIndex index;
   index.assign({{ms(200), 0}});
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(100), index);
 
   EXPECT_EQ(plan.mode, ScrubSeekMode::keyframe);
@@ -251,7 +251,7 @@ TEST(ScrubPlanner, EmptyIndexIsDegradedAndStartsAtTarget) {
   ScrubPlanner planner(test_config());
   const KeyframeIndex index;
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(500), index);
 
   EXPECT_EQ(plan.mode, ScrubSeekMode::keyframe);
@@ -270,7 +270,7 @@ TEST(ScrubPlanner, DecodeBudgetIsClamped) {
   planner.mark_decoded(ms(0));
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(100), index);
 
   EXPECT_EQ(plan.mode, ScrubSeekMode::sequential);
@@ -281,7 +281,7 @@ TEST(ScrubPlanner, MarkDecodedEnablesSequentialContinuation) {
   ScrubPlanner planner(test_config());
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   // 跳关键帧后解码器停在 500ms，下一个邻近目标可以继续顺序解。
   planner.mark_decoded(ms(500));
   EXPECT_EQ(planner.position(), std::optional<std::chrono::nanoseconds>(ms(500)));
@@ -299,7 +299,7 @@ TEST(ScrubPlanner, ResetForcesJumpAgain) {
   planner.reset();
   EXPECT_FALSE(planner.position().has_value());
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(540), index);
   EXPECT_EQ(plan.mode, ScrubSeekMode::keyframe);
   EXPECT_TRUE(plan.flush);
@@ -318,7 +318,7 @@ TEST(ScrubPlanner, NonPositiveFrameDurationIsNormalized) {
 
   // 帧间隔被规范为 1ns 后，跨 GOP 的可见距离会退化为跳关键帧，而不是除零。
   // 同 GOP 不受距离判据约束，因此这里取跨 GOP 的目标（900ms 在 500ms 那个 GOP）。
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(900), index);
   EXPECT_EQ(plan.mode, ScrubSeekMode::keyframe);
   EXPECT_TRUE(plan.flush);
@@ -337,7 +337,7 @@ TEST(ScrubPlanner, LongGopForwardStaysSequentialBeyondDistanceLimit) {
   KeyframeIndex index;  // 长 GOP：下一个关键帧在 5s
   index.assign({{ms(0), 0}, {ms(5000), 1}});
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(300), index);
 
   // 同 GOP 内 seek 也必须从 0 解起，续解严格更便宜：不受距离上限约束。
@@ -352,7 +352,7 @@ TEST(ScrubPlanner, CrossGopShortForwardStillContinues) {
   planner.mark_decoded(ms(480));
   const KeyframeIndex index = make_index();  // 关键帧 0 / 500 / 1000
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(520), index);
 
   // 虽然跨过 500ms 的关键帧，但只多解 4 帧，比重置解码器更便宜。
@@ -370,7 +370,7 @@ TEST(ScrubPlanner, CrossGopDistantForwardJumpsToKeyframe) {
   planner.mark_decoded(ms(480));
   const KeyframeIndex index = make_index();
 
-  Token token;
+  VideoToken token;
   const ScrubPlan plan = planner.plan(token, ms(900), index);
 
   // 跨 GOP 且距离 420ms 超过上限：跳转到目标前最近的关键帧。
@@ -384,7 +384,7 @@ TEST(ScrubPlanner, EmptyIndexFallsBackToDistanceRule) {
   planner.mark_decoded(ms(1000));
   const KeyframeIndex index;  // 流式/直播：无 GOP 信息
 
-  Token token;
+  VideoToken token;
   const ScrubPlan near_plan = planner.plan(token, ms(1050), index);
   EXPECT_EQ(near_plan.mode, ScrubSeekMode::sequential);
   EXPECT_FALSE(near_plan.flush);

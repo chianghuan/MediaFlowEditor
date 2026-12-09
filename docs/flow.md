@@ -117,7 +117,7 @@ graph LR
 
 **建议采用：复用图的骨架，分离音视频的 typed 执行契约。**
 
-公共 `BasicStage<Request, Result>`、`BasicFlow<Request, Result>`、Builder 与 Compiler 复用 DAG、调度、取消、指标和增量编译；`VideoRequest/VideoResult` 与 `AudioRequest/AudioResult` 分别表达帧和样本区间，不使用统一 variant，也不复制两套 DAG。
+公共 `Basic`Stage<TokenT, Result>`、`Basic`Flow<TokenT, Result>`、Builder 与 Compiler 复用 DAG、调度、取消、指标和增量编译；`VideoToken/VideoResult` 与 `AudioRequest/AudioResult` 分别表达帧和样本区间，不使用统一 variant，也不复制两套 DAG。
 
 PlayerGraph 是一次 player 会话的组合与资源根，持有 VideoFlow、AudioFlow、SourceRuntimeRegistry 和 FlowEpochBarrier。每个 SourceId 只有一个 Reader，所有访问经 SourceGate 串行化并携带消费者、逻辑游标与 epoch；seek/speed 由统一 barrier 作废旧请求、每源定位一次、复位两图后再恢复。
 

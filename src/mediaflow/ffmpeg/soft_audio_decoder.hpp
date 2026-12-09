@@ -22,7 +22,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 #include "mediaflow/ffmpeg/encoded_packet.hpp"
 
@@ -65,7 +65,7 @@ class FFmpegSoftAudioDecoder {
   core::Status submit_packet(const EncodedPacket& packet);
 
   // 取一块解码结果；没有可输出数据返回 not_ready，流结束返回 container_eof。
-  core::Task<core::Expected<PcmBlock>> retrieve(const core::Token& token);
+  core::Task<core::Expected<PcmBlock>> retrieve(const core::TokenContext& context);
 
   // 清空解码器内部状态与待解码队列；配置保持不变。
   core::Status flush();

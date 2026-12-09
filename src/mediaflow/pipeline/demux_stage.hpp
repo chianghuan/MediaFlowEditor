@@ -39,6 +39,8 @@ class DemuxStage {
  public:
   struct Config {
     hal::StreamKind kind = hal::StreamKind::video;
+    // 读取事务的消费者标识（通常 TrackId）；同一 Source 上用于隔离逻辑游标。
+    std::uint64_t consumer = 0;
     DemuxRange range{};
     // 阶段内预读包数；0 与 1 等价（至少取到一包才能判断范围）。
     std::size_t lookahead = 4;
@@ -61,6 +63,16 @@ class DemuxStage {
   // 定位：清空预读、重置耗尽状态、调用源 seek，并递增段号。
   core::Task<core::Status> seek(std::chrono::nanoseconds timeline_ts);
 
+  // 更新读取事务的播放代次；变化时作废旧代次的在途预读与缓存。
+  void set_epoch(std::uint64_t epoch) noexcept;
+
+  // barrier 已把 Source 定位到 source_target 后调用：只清理本地预读/耗尽状态，
+  // 不操作 reader；记录本代次的定位目标供解码阶段判断是否需要再 seek。
+  void reset_after_reposition(std::uint64_t epoch, std::chrono::nanoseconds source_target) noexcept;
+
+  // 本代次是否已由 barrier 定位到该 source_target；是则解码阶段只需本地重置。
+  bool positioned_for(std::uint64_t epoch, std::chrono::nanoseconds source_target) const noexcept;
+
   // 清空预读与范围尾部计数，不移动源、不改变段号。
   void reset() noexcept;
 
@@ -81,6 +93,10 @@ class DemuxStage {
   bool source_eof_ = false;
   // 范围尾部连续读到的越界包数：达到预读深度后判定为耗尽。
   std::size_t out_of_range_tail_ = 0;
+  // barrier 定位记录：代次 + 素材目标，用于避免重复操作 reader。
+  std::uint64_t positioned_epoch_ = 0;
+  std::chrono::nanoseconds positioned_target_{0};
+  bool positioned_ = false;
 };
 
 }  // namespace mediaflow::pipeline

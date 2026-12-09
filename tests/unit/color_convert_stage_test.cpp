@@ -5,7 +5,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/pipeline/color_convert_stage.hpp"
 #include "support/test_framework.hpp"
 
@@ -19,27 +19,27 @@ using mediaflow::pipeline::ColorConvertStage;
 using mediaflow::pipeline::PixelLayout;
 using mediaflow::pipeline::VideoFrameFormat;
 
-class FrameSourceStage final : public core::Stage {
+class FrameSourceStage final : public core::VideoStage {
  public:
   FrameSourceStage(core::Executor& executor, core::FrameRef frame)
-      : Stage("frame-source", executor), frame_(std::move(frame)) {}
+      : core::VideoStage("frame-source", executor), frame_(std::move(frame)) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
-    co_return core::StageResult::success(frame_);
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
+    co_return core::VideoResult::success(frame_);
   }
 
  private:
   core::FrameRef frame_;
 };
 
-class MissingStage final : public core::Stage {
+class MissingStage final : public core::VideoStage {
  public:
-  explicit MissingStage(core::Executor& executor) : Stage("missing", executor) {}
+  explicit MissingStage(core::Executor& executor) : core::VideoStage("missing", executor) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
-    co_return core::StageResult::missing();
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
+    co_return core::VideoResult::missing();
   }
 };
 
@@ -79,21 +79,21 @@ struct ConvertRun {
 
 ConvertRun run_convert(const ColorConvertConfig& config, core::FrameRef source) {
   core::InlineExecutor executor;
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& stage_source = builder.add_stage<FrameSourceStage>(executor, std::move(source));
   auto& convert = builder.add_stage<ColorConvertStage>("color-convert", executor, config);
   EXPECT_EQ(builder.connect(stage_source, convert), core::FlowError::none);
   EXPECT_EQ(builder.set_output(convert), core::FlowError::none);
 
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
   ConvertRun run;
   if (!built.ok()) {
     return run;
   }
 
-  core::Token token;
-  token.epoch = 1;
-  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  core::VideoToken token;
+  token.context.epoch = 1;
+  const core::VideoResult result = core::sync_wait(built.flow.execute(token));
   run.status = result.status;
   if (result.frame.valid()) {
     const auto* bytes = static_cast<const std::uint8_t*>(result.frame.payload());
@@ -104,20 +104,20 @@ ConvertRun run_convert(const ColorConvertConfig& config, core::FrameRef source) 
 
 ConvertRun run_convert_missing(const ColorConvertConfig& config) {
   core::InlineExecutor executor;
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
   auto& stage_source = builder.add_stage<MissingStage>(executor);
   auto& convert = builder.add_stage<ColorConvertStage>("color-convert", executor, config);
   EXPECT_EQ(builder.connect(stage_source, convert), core::FlowError::none);
   EXPECT_EQ(builder.set_output(convert), core::FlowError::none);
 
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
   ConvertRun run;
   if (!built.ok()) {
     return run;
   }
-  core::Token token;
-  token.epoch = 1;
-  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  core::VideoToken token;
+  token.context.epoch = 1;
+  const core::VideoResult result = core::sync_wait(built.flow.execute(token));
   run.status = result.status;
   return run;
 }
@@ -178,6 +178,41 @@ TEST(ColorConvertStage, MapsKnownColorCardWithinTolerance) {
   EXPECT_NEAR(pixel(run, 12), 0, 4);
   EXPECT_NEAR(pixel(run, 13), 0, 4);
   EXPECT_NEAR(pixel(run, 14), 255, 4);
+}
+
+TEST(ColorConvertStage, MapsYuv420pSimdBatchWithinTolerance) {
+  // yuv420p 16x2：覆盖 AVX2 每次 8 像素的批量路径（width >= 8）。
+  // 全帧同一色度，BT.709 limited 纯红。
+  const hal::ColorInfo color = bt709(hal::ColorRange::limited);
+  const VideoFrameFormat input = format_of(PixelLayout::yuv420p, 16, 2, color);
+
+  core::FrameBufferPool pool(core::byte_buffer_traits(
+      mediaflow::pipeline::frame_byte_size(input)));
+  core::BufferHandle handle = pool.acquire();
+  ASSERT_TRUE(handle.valid());
+  auto* data = static_cast<std::uint8_t*>(handle.data());
+  const std::size_t y_size = 16 * 2;
+  const std::size_t c_size = 8 * 1;
+  for (std::size_t i = 0; i < y_size; ++i) {
+    data[i] = 63;
+  }
+  for (std::size_t i = 0; i < c_size; ++i) {
+    data[y_size + i] = 102;              // U
+    data[y_size + c_size + i] = 240;     // V
+  }
+
+  const ConvertRun run =
+      run_convert(config_for(input, hal::TransferFunction::sdr),
+                  core::FrameRef(std::move(handle)));
+
+  ASSERT_EQ(run.status, core::StageStatus::ok);
+  ASSERT_EQ(run.bytes.size(), static_cast<std::size_t>(16 * 2 * 4));
+  for (std::size_t p = 0; p < 32; ++p) {
+    EXPECT_NEAR(pixel(run, p * 4 + 0), 255, 4);
+    EXPECT_NEAR(pixel(run, p * 4 + 1), 0, 4);
+    EXPECT_NEAR(pixel(run, p * 4 + 2), 0, 4);
+    EXPECT_EQ(pixel(run, p * 4 + 3), 255);
+  }
 }
 
 TEST(ColorConvertStage, MapsFullRangeBlackAndWhite) {

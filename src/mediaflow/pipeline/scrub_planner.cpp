@@ -33,7 +33,7 @@ std::size_t ScrubPlanner::frames_to_cover(std::chrono::nanoseconds span) const n
   return std::max<std::size_t>(count, 1);
 }
 
-ScrubPlan ScrubPlanner::plan(const Token& token, std::chrono::nanoseconds target,
+ScrubPlan ScrubPlanner::plan(const VideoToken& token, std::chrono::nanoseconds target,
                              const KeyframeIndex& index) const {
   ScrubPlan result;
   result.target = target;
@@ -89,7 +89,7 @@ ScrubPlan ScrubPlanner::plan(const Token& token, std::chrono::nanoseconds target
   return result;
 }
 
-ScrubVerdict ScrubPlanner::on_frame(const Token& token, const ScrubPlan& plan,
+ScrubVerdict ScrubPlanner::on_frame(const VideoToken& token, const ScrubPlan& plan,
                                     std::chrono::nanoseconds decoded_pts,
                                     std::size_t decoded_frames) const noexcept {
   // 硬取消优先于一切已解出的结果：settle / 停止 / 驱逐不得输出。

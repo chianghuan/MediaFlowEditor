@@ -13,14 +13,14 @@
 #include <vector>
 
 #include "mediaflow/core/coroutine/task.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 
 namespace mediaflow::core {
 
 // 单条轨道的汇合结果：track 与 result.samples（0..kMaxLayerSamples 个样本）。
 struct TrackResult {
   TrackId track = 0;
-  StageResult result;
+  VideoResult result;
 
   bool ok() const noexcept { return result.status == StageStatus::ok; }
   const std::vector<LayerSample>& samples() const noexcept { return result.samples; }
@@ -28,7 +28,7 @@ struct TrackResult {
 
 // owner.inputs() 与 tracks 一一对应（编译器按 TrackId 升序连接）。
 // 必须在 owner 所属执行器上调用；返回顺序与 tracks 一致，长度也等于 tracks。
-Task<std::vector<TrackResult>> join_tracks(Stage& owner, const std::vector<TrackId>& tracks,
-                                           const Token& token);
+Task<std::vector<TrackResult>> join_tracks(VideoStage& owner, const std::vector<TrackId>& tracks,
+                                           const VideoToken& token);
 
 }  // namespace mediaflow::core

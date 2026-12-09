@@ -7,12 +7,12 @@
 //    与输入同宽高（几何缩放归 TransformStage）。
 // 2. 色度上采样为最近邻：同一色度采样点服务其覆盖的像素，结果与调度无关。
 // 3. 只处理 8bit；HDR 传递函数（pq/hlg）不在本 change 内，显式失败而非静默近似。
-// 4. 不读 token.output_kind；转换只由配置决定（D14）。
+// 4. 不读 token.context.output_kind；转换只由配置决定（D14）。
 
 #include <string_view>
 
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::pipeline {
@@ -22,7 +22,7 @@ struct ColorConvertConfig {
   VideoFrameFormat output;  // layout 必须为 rgba8，宽高与 input 一致
 };
 
-class ColorConvertStage final : public core::Stage {
+class ColorConvertStage final : public core::VideoStage {
  public:
   ColorConvertStage(std::string_view name, core::Executor& executor, ColorConvertConfig config);
   ~ColorConvertStage() override = default;
@@ -33,7 +33,7 @@ class ColorConvertStage final : public core::Stage {
   const ColorConvertConfig& config() const noexcept { return config_; }
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& token) override;
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
   ColorConvertConfig config_;

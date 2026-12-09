@@ -8,7 +8,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/flow_builder.hpp"
+#include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/pipeline/transition_stage.hpp"
 #include "support/test_framework.hpp"
 
@@ -39,21 +39,21 @@ VideoFrameFormat rgb_frame(std::uint32_t width, std::uint32_t height) {
 }
 
 // 逐像素按 base + index * step 填充红色，用于验证混合后的逐像素结果。
-class GradientSourceStage final : public core::Stage {
+class GradientSourceStage final : public core::VideoStage {
  public:
   GradientSourceStage(core::Executor& executor, VideoFrameFormat format, std::uint8_t base,
                       std::uint8_t step)
-      : Stage("gradient-source", executor),
+      : core::VideoStage("gradient-source", executor),
         format_(format),
         base_(base),
         step_(step),
         pool_(core::byte_buffer_traits(mediaflow::pipeline::frame_byte_size(format))) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
     core::BufferHandle handle = pool_.acquire();
     if (!handle.valid()) {
-      co_return core::StageResult::failed(core::StageError::execution_failed);
+      co_return core::VideoResult::failed(core::StageError::execution_failed);
     }
     auto* data = static_cast<std::uint8_t*>(handle.data());
     for (std::uint32_t index = 0; index < format_.width * format_.height; ++index) {
@@ -63,7 +63,7 @@ class GradientSourceStage final : public core::Stage {
       data[offset + 2] = 0;
       data[offset + 3] = 255;
     }
-    co_return core::StageResult::success(core::FrameRef(std::move(handle)));
+    co_return core::VideoResult::success(core::FrameRef(std::move(handle)));
   }
 
  private:
@@ -73,13 +73,13 @@ class GradientSourceStage final : public core::Stage {
   core::FrameBufferPool pool_;
 };
 
-class MissingStage final : public core::Stage {
+class MissingStage final : public core::VideoStage {
  public:
-  explicit MissingStage(core::Executor& executor) : Stage("missing", executor) {}
+  explicit MissingStage(core::Executor& executor) : core::VideoStage("missing", executor) {}
 
  protected:
-  core::Task<core::StageResult> on_execute(const core::Token& /*token*/) override {
-    co_return core::StageResult::missing();
+  core::Task<core::VideoResult> on_execute(const core::VideoToken& /*token*/) override {
+    co_return core::VideoResult::missing();
   }
 };
 
@@ -91,7 +91,7 @@ struct TransitionRun {
 TransitionRun run_transition(const TransitionConfig& config, std::chrono::nanoseconds timestamp,
                              bool missing_a = false) {
   core::InlineExecutor executor;
-  core::FlowBuilder builder;
+  core::VideoFlowBuilder builder;
 
   if (missing_a) {
     auto& missing = builder.add_stage<MissingStage>(executor);
@@ -109,15 +109,15 @@ TransitionRun run_transition(const TransitionConfig& config, std::chrono::nanose
     EXPECT_EQ(builder.set_output(stage), core::FlowError::none);
   }
 
-  core::FlowBuildResult built = builder.build();
+  core::VideoFlowBuildResult built = builder.build();
   TransitionRun run;
   if (!built.ok()) {
     return run;
   }
-  core::Token token;
-  token.epoch = 1;
+  core::VideoToken token;
+  token.context.epoch = 1;
   token.timeline_ts = timestamp;
-  const core::StageResult result = core::sync_wait(built.flow.execute(token));
+  const core::VideoResult result = core::sync_wait(built.flow.execute(token));
   run.status = result.status;
   if (result.frame.valid()) {
     const auto* bytes = static_cast<const std::uint8_t*>(result.frame.payload());

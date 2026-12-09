@@ -10,7 +10,7 @@
 #include <cstdint>
 
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/token.hpp"  // TrackId / ClipId
+#include "mediaflow/core/runtime/request.hpp"  // TrackId / ClipId
 
 namespace mediaflow::core {
 

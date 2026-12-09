@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 
 namespace mediaflow::core {
 
@@ -52,7 +52,7 @@ class Metrics {
 
   bool enabled() const noexcept { return sink_ != nullptr; }
 
-  void phase(WaitPhase phase, std::string_view stage, const Token& token,
+  void phase(WaitPhase phase, std::string_view stage, const TokenContext& context,
              std::chrono::nanoseconds duration) const;
 
   Clock::time_point now() const noexcept { return now_(); }
@@ -70,7 +70,7 @@ class PhaseTimer {
   std::chrono::nanoseconds elapsed() const noexcept;
 
   // 记录到 sinks；未启用时是空操作。
-  void record(WaitPhase phase, std::string_view stage, const Token& token) const;
+  void record(WaitPhase phase, std::string_view stage, const TokenContext& context) const;
 
  private:
   const Metrics* metrics_ = nullptr;

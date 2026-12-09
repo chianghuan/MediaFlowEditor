@@ -37,9 +37,10 @@ std::size_t TokenPump::restart(const TokenPumpConfig& config, TokenId start_inde
 std::size_t TokenPump::begin_session() {
   running_ = true;
 
-  // warmup 预卷：先填 capacity-1 个在途 token，再开始呈现（design D5）。
+  // warmup 预卷：默认填 capacity-1 槽位；空槽流水线模式填满全部 capacity 槽位。
   const std::size_t capacity = admission_.capacity();
-  const std::size_t pre_roll = capacity > 0 ? capacity - 1 : 0;
+  const std::size_t pre_roll =
+      config_.warmup_fill_all ? capacity : (capacity > 0 ? capacity - 1 : 0);
   std::size_t emitted = 0;
   for (std::size_t index = 0; index < pre_roll; ++index) {
     if (!issue_one()) {
@@ -57,15 +58,29 @@ bool TokenPump::pump() {
   return issue_one();
 }
 
+void TokenPump::skip_to(TokenId index) noexcept {
+  if (!running_ || index <= next_index_) {
+    return;
+  }
+  dropped_ += static_cast<std::size_t>(index - next_index_);
+  next_index_ = index;
+}
+
+void TokenPump::resume() noexcept {
+  if (started_) {
+    running_ = true;
+  }
+}
+
 void TokenPump::stop() noexcept { running_ = false; }
 
-Token TokenPump::make_token() const {
-  Token token;
-  token.id = next_index_;
-  token.epoch = config_.epoch;
+VideoToken TokenPump::make_token() const {
+  VideoToken token;
+  token.context.id = next_index_;
+  token.context.epoch = config_.epoch;
   token.timeline_ts = clock_.timestamp(next_index_);
-  token.speed = config_.speed;
-  token.output_kind = config_.output_kind;
+  token.context.speed = config_.speed;
+  token.context.output_kind = config_.output_kind;
   token.active_tracks = config_.active_tracks;
 
   // 控制面已给出时间线视图：逐轨解析 clip，并把活动轨道收窄到真正有素材的轨道。
@@ -84,18 +99,20 @@ Token TokenPump::make_token() const {
 
   if (config_.deadline_budget.count() < 0) {
     // 负预算：不设截止时间。汇点按 deadline 为空判定为永不迟到。
-    token.deadline = {};
+    token.context.deadline = {};
   } else {
     const std::chrono::nanoseconds budget =
         config_.deadline_budget.count() > 0 ? config_.deadline_budget : clock_.frame_interval();
-    token.deadline = std::chrono::steady_clock::now() + budget;
+    token.context.deadline = std::chrono::steady_clock::now() + budget;
   }
-  token.cancel = config_.cancel;
+  token.context.cancel = config_.cancel;
+  token.context.clock = config_.media_clock;
+  token.context.late_drop_threshold = config_.late_drop_threshold;
   return token;
 }
 
 bool TokenPump::issue_one() {
-  Token token = make_token();
+  VideoToken token = make_token();
   // seek 与 set_epoch 之间存在竞态：这一拍会拿到已作废的代次。只丢这一帧，
   // 不终止会话——取消不是终态，下一拍用新代次即可继续出帧。
   if (token.cancelled()) {

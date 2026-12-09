@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "mediaflow/core/error.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 #include "support/test_framework.hpp"
 
@@ -16,7 +17,7 @@ using mediaflow::core::Expected;
 using mediaflow::core::Logger;
 using mediaflow::core::LogLevel;
 using mediaflow::core::Status;
-using mediaflow::core::Token;
+using mediaflow::core::VideoToken;
 using mediaflow::core::TokenTracer;
 using mediaflow::core::TraceContext;
 using mediaflow::core::error_message;
@@ -108,8 +109,8 @@ TEST(TokenTracer, DisabledByDefaultAndFiltersByLevel) {
   EXPECT_TRUE(logger.entries.empty());
 
   TokenTracer tracer(logger, LogLevel::info);
-  Token token;
-  token.id = 11;
+  VideoToken token;
+  token.context.id = 11;
   const TraceContext trace = TraceContext::from_token(token);
 
   tracer.log(LogLevel::debug, trace, "filtered");
@@ -125,9 +126,9 @@ TEST(TokenTracer, ChainsOneRequestAcrossStages) {
   RecordingLogger logger;
   TokenTracer tracer(logger, LogLevel::debug);
 
-  Token token;
-  token.id = 42;
-  token.epoch = 7;
+  VideoToken token;
+  token.context.id = 42;
+  token.context.epoch = 7;
   token.timeline_ts = std::chrono::milliseconds(120);
   const TraceContext trace = TraceContext::from_token(token);
 
@@ -151,7 +152,7 @@ TEST(TokenTracer, ChainsOneRequestAcrossStages) {
 TEST(TokenTracer, LogfTruncatesIntoStackBuffer) {
   RecordingLogger logger;
   TokenTracer tracer(logger, LogLevel::debug);
-  const TraceContext trace = TraceContext::from_token(Token{});
+  const TraceContext trace = TraceContext::from_token(VideoToken{});
 
   tracer.logf(LogLevel::warn, trace, "%s", std::string(400, 'x').c_str());
 

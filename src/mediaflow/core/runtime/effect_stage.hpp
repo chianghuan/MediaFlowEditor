@@ -18,7 +18,7 @@
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/runtime/layer_sample.hpp"
 #include "mediaflow/core/runtime/effect_params.hpp"
-#include "mediaflow/core/runtime/stage.hpp"
+#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/core/runtime/track_fallback.hpp"
 #include "mediaflow/core/runtime/track_join.hpp"
 
@@ -28,7 +28,7 @@ namespace mediaflow::core {
 // on_render() 调用期间有效，不得保存。
 using OrderedLayers = std::vector<const LayerSample*>;
 
-class EffectStage : public Stage {
+class EffectStage : public VideoStage {
  public:
   // tracks 必须与后续连接的上游顺序一致；fallback 由装配期显式声明。
   // params 可为空：此时每拍快照为 nullptr，等价于全部使用单位变换。
@@ -41,20 +41,20 @@ class EffectStage : public Stage {
 
  protected:
   // 固定模板方法；派生类不应重写。
-  Task<StageResult> on_execute(const Token& token) final;
+  Task<VideoResult> on_execute(const VideoToken& token) final;
 
   // 按全序串行消费图层。layers 已按 (layer, track, clip_id) 升序；三者完全
   // 相同时保持轨道顺序与轨道内产出顺序（连接顺序仅作 tie-break）。空列表
   // 表示本帧没有可合成样本，占位/空帧策略由派生类决定。
   // params 是本拍读取到的参数快照，生命周期覆盖整个调用；nullptr 表示单位变换。
-  virtual Task<StageResult> on_render(const Token& token,
+  virtual Task<VideoResult> on_render(const VideoToken& token,
                                       const std::vector<TrackResult>& tracks,
                                       const OrderedLayers& layers,
                                       const EffectParams* params) = 0;
 
   // FallbackPolicy::placeholder 下为失败轨道取得占位样本。返回 nullopt 表示
   // 该轨道本帧不参与合成。layer/clip 由派生类填写，最终仍按全序排序。
-  virtual std::optional<LayerSample> on_placeholder(const Token& token,
+  virtual std::optional<LayerSample> on_placeholder(const VideoToken& token,
                                                     const TrackResult& track);
 
  private:

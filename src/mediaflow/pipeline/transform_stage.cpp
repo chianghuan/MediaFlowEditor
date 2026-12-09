@@ -11,7 +11,7 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::StageError;
-using core::StageResult;
+using core::VideoResult;
 
 constexpr std::uint32_t kChannels = 4;
 
@@ -100,27 +100,27 @@ std::uint32_t TransformConfig::output_height() const noexcept {
 
 TransformStage::TransformStage(std::string_view name, core::Executor& executor,
                                TransformConfig config)
-    : Stage(name, executor),
+    : core::VideoStage(name, executor),
       config_(config),
       output_pool_(core::byte_buffer_traits(frame_byte_size(output_format_of(config)))) {}
 
-core::Task<StageResult> TransformStage::on_execute(const core::Token& token) {
+core::Task<VideoResult> TransformStage::on_execute(const core::VideoToken& token) {
   if (inputs().size() != 1) {
-    co_return StageResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(StageError::invalid_flow);
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
-  StageResult upstream = co_await execute_input(0, token);
+  VideoResult upstream = co_await execute_input(0, token);
   if (upstream.status != core::StageStatus::ok) {
     co_return upstream;
   }
   if (!upstream.frame.valid()) {
-    co_return StageResult::missing();
+    co_return VideoResult::missing();
   }
   if (token.cancelled()) {
-    co_return StageResult::cancelled();
+    co_return VideoResult::cancelled();
   }
 
   const CropRect rect = crop_rect(config_);
@@ -128,21 +128,21 @@ core::Task<StageResult> TransformStage::on_execute(const core::Token& token) {
   const std::uint32_t height = config_.output_height();
   if (!config_valid(config_) || rect.width == 0 || rect.height == 0 || width == 0 ||
       height == 0 || upstream.frame.payload() == nullptr) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
   if (upstream.frame.size() < frame_byte_size(config_.frame)) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   core::BufferHandle handle = output_pool_.acquire();
   if (!handle.valid()) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   const auto* source = static_cast<const std::uint8_t*>(upstream.frame.payload());
   auto* destination = static_cast<std::uint8_t*>(handle.data());
   if (destination == nullptr) {
-    co_return StageResult::failed(StageError::execution_failed);
+    co_return VideoResult::failed(StageError::execution_failed);
   }
 
   // 翻转/旋转作用在缩放后的中间图（w0 x h0）上。
@@ -199,7 +199,7 @@ core::Task<StageResult> TransformStage::on_execute(const core::Token& token) {
     }
   }
 
-  co_return StageResult::success(core::FrameRef(std::move(handle)));
+  co_return VideoResult::success(core::FrameRef(std::move(handle)));
 }
 
 }  // namespace mediaflow::pipeline

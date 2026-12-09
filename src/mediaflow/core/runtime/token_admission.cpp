@@ -107,7 +107,7 @@ std::size_t TokenAdmission::available() const noexcept {
   return state_->slots.size() - state_->in_flight;
 }
 
-Expected<TokenAdmission::Slot> TokenAdmission::try_acquire(const Token& token) {
+Expected<TokenAdmission::Slot> TokenAdmission::try_acquire(const VideoToken& token) {
   std::lock_guard<std::mutex> lock(state_->mutex);
   if (state_->closed) {
     return ErrorCode::shutting_down;
@@ -122,18 +122,18 @@ Expected<TokenAdmission::Slot> TokenAdmission::try_acquire(const Token& token) {
     const std::uint64_t generation = state_->next_generation++;
     entry.occupied = true;
     entry.generation = generation;
-    entry.token_id = token.id;
-    entry.epoch = token.epoch;
+    entry.token_id = token.context.id;
+    entry.epoch = token.context.epoch;
     ++state_->in_flight;
 
     return Slot(Slot::Lease{state_, index, generation},
-                TraceContext{token.id, token.epoch, 0, std::chrono::nanoseconds{0}});
+                TraceContext::from_context(token.context));
   }
 
   return ErrorCode::no_slot;
 }
 
-Expected<TokenAdmission::Slot> TokenAdmission::acquire(const Token& token,
+Expected<TokenAdmission::Slot> TokenAdmission::acquire(const VideoToken& token,
                                                        std::chrono::milliseconds timeout) {
   std::unique_lock<std::mutex> lock(state_->mutex);
   const auto has_free_slot = [this] {
@@ -163,12 +163,12 @@ Expected<TokenAdmission::Slot> TokenAdmission::acquire(const Token& token,
     const std::uint64_t generation = state_->next_generation++;
     entry.occupied = true;
     entry.generation = generation;
-    entry.token_id = token.id;
-    entry.epoch = token.epoch;
+    entry.token_id = token.context.id;
+    entry.epoch = token.context.epoch;
     ++state_->in_flight;
 
     return Slot(Slot::Lease{state_, index, generation},
-                TraceContext{token.id, token.epoch, 0, std::chrono::nanoseconds{0}});
+                TraceContext::from_context(token.context));
   }
 
   // wait_for 的谓词保证走到这里时一定有空槽，仅作防御。

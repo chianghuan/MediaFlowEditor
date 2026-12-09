@@ -34,13 +34,13 @@
 目标公共骨架：
 
 ```cpp
-template <class Request, class Result> class BasicStage;
-template <class Request, class Result> class BasicFlow;
-template <class Request, class Result> class BasicFlowBuilder;
-template <class Request, class Result> class BasicFlowCompiler;
+template <class TokenT, class Result> class BasicStage;
+template <class TokenT, class Result> class BasicFlow;
+template <class TokenT, class Result> class BasicFlowBuilder;
+template <class TokenT, class Result> class BasicFlowCompiler;
 
-using VideoStage = BasicStage<VideoRequest, VideoResult>;
-using VideoFlow = BasicFlow<VideoRequest, VideoResult>;
+using VideoStage = BasicStage<VideoToken, VideoResult>;
+using VideoFlow = BasicFlow<VideoToken, VideoResult>;
 using AudioStage = BasicStage<AudioRequest, AudioResult>;
 using AudioFlowGraph = BasicFlow<AudioRequest, AudioResult>;
 ```
@@ -48,7 +48,7 @@ using AudioFlowGraph = BasicFlow<AudioRequest, AudioResult>;
 公共控制面：
 
 ```cpp
-struct RequestContext {
+struct TokenContext {
   RequestId id;
   Epoch epoch;
   double speed;
@@ -63,13 +63,13 @@ struct RequestContext {
 - 节点所有权、输入连接、重复输入与环检测；
 - 非虚执行入口中的 Executor 切换、取消检查和 Metrics；
 - FlowBuilder 的构建与 FlowCompiler 的轨道链增量复用；
-- RequestContext、TrackId、ClipId、SourceId 等控制面类型；
+- TokenContext、TrackId、ClipId、SourceId 等控制面类型；
 - SourceRuntimeRegistry、SourceGate 与 epoch barrier；
 - 播放与离线图的编译期组装机制。
 
 ### 3.2 视频契约
 
-`VideoRequest` 表达一个帧时刻，包含 `timeline_ts`、活动轨道、clip plan、clips 和 scrub 信息。`VideoResult` 只包含视频需要的状态、`FrameRef` 与图层样本。
+`VideoToken` 表达一个帧时刻，包含 `timeline_ts`、活动轨道、clip plan、clips 和 scrub 信息。`VideoResult` 只包含视频需要的状态、`FrameRef` 与图层样本。
 
 视频仍由协程按帧驱动，保留图层合成、背压以及 Preview/Encode 两类视频 Sink。
 
@@ -77,7 +77,7 @@ struct RequestContext {
 
 ```cpp
 struct AudioRequest {
-  core::RequestContext context;
+  core::TokenContext context;
   SampleRange timeline_range;
   AudioFormat output_format;
   std::vector<AudioClipRequest> clips;

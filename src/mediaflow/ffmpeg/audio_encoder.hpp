@@ -11,6 +11,7 @@
 #include <span>
 
 #include "mediaflow/core/error.hpp"
+#include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 #include "mediaflow/ffmpeg/encoded_packet.hpp"
 #include "mediaflow/ffmpeg/sample_converter.hpp"
@@ -38,7 +39,7 @@ class AudioEncoder {
   AudioEncoder& operator=(const AudioEncoder&) = delete;
 
   // 重复 configure 会丢弃上一段编码状态；输入只接受交错 float32。
-  core::Status configure(const AudioEncoderConfig& config, const core::Token& token = {});
+  core::Status configure(const AudioEncoderConfig& config, const core::TokenContext& context = {});
 
   // 返回的 extradata 视图由编码器持有，configure/reset/close 前保持有效。
   core::Expected<hal::AudioStreamParams> stream_params() const;
@@ -46,16 +47,16 @@ class AudioEncoder {
   // frames 是每声道样本数；samples 至少包含 frames * channel_count 个交错样本。
   // 时间戳由内部已提交样本数推导，调用方不能指定 pts。
   core::Status submit(std::span<const float> samples, std::size_t frames,
-                      const core::Token& token = {});
+                      const core::TokenContext& context = {});
 
   // 暂无可输出包返回 not_ready；flush 后全部取完返回 container_eof。
-  core::Expected<EncodedPacket> next_packet(const core::Token& token = {});
+  core::Expected<EncodedPacket> next_packet(const core::TokenContext& context = {});
 
   // 冲完编码器尾帧；flush 后不再接受新样本。
-  core::Status flush(const core::Token& token = {});
+  core::Status flush(const core::TokenContext& context = {});
 
   // 保留配置并重建编码会话，清空未取包与样本计数。
-  core::Status reset(const core::Token& token = {}) noexcept;
+  core::Status reset(const core::TokenContext& context = {}) noexcept;
 
   void close() noexcept;
 

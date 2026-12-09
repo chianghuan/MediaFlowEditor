@@ -29,13 +29,13 @@
 #include <optional>
 
 #include "mediaflow/core/runtime/keyframe_index.hpp"
-#include "mediaflow/core/runtime/token.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 
 namespace mediaflow::pipeline {
 
 using core::Keyframe;
 using core::KeyframeIndex;
-using core::Token;
+using core::VideoToken;
 
 struct ScrubDecodeConfig {
   // 跨 GOP 时顺序续解可接受的最大前向帧数；同 GOP 内不受此限。
@@ -77,7 +77,7 @@ class ScrubPlanner {
   explicit ScrubPlanner(ScrubDecodeConfig config = {});
 
   // 生成本次 token 的解码计划。position() 为空表示尚无历史位置，需要跳转。
-  ScrubPlan plan(const Token& token, std::chrono::nanoseconds target,
+  ScrubPlan plan(const VideoToken& token, std::chrono::nanoseconds target,
                  const KeyframeIndex& index) const;
 
   // 每解出一帧调用一次。decoded_frames 是按本次计划已解出的帧数（含当前帧，从 1 起）。
@@ -85,7 +85,7 @@ class ScrubPlanner {
   // stop_and_return_previous 要求执行器保留上一帧：flush=false 时上一帧是续解前已产出
   // 的帧，flush=true 时上一帧是本次会话的前一帧。首帧不会给出该 verdict——首帧越过
   // 目标只可能是起点已越过目标，此时返回当前帧。
-  ScrubVerdict on_frame(const Token& token, const ScrubPlan& plan,
+  ScrubVerdict on_frame(const VideoToken& token, const ScrubPlan& plan,
                         std::chrono::nanoseconds decoded_pts,
                         std::size_t decoded_frames) const noexcept;
 

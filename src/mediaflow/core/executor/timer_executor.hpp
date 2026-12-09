@@ -15,6 +15,7 @@
 #include <condition_variable>
 #include <coroutine>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -33,6 +34,7 @@ struct TimerEntry {
   std::chrono::steady_clock::time_point deadline{};
   std::uint64_t sequence = 0;
   std::coroutine_handle<> handle{};
+  std::function<void()> callback{};
   std::atomic<bool> cancelled{false};
 };
 
@@ -125,6 +127,9 @@ class TimerExecutor final : public Executor {
 
   // 在 delay 之后把 handle 投递到 base；返回可取消句柄。
   Handle post_after(std::chrono::nanoseconds delay, std::coroutine_handle<> handle);
+
+  // 在 delay 之后把 callback 投递到 base 上执行；取消时安全丢弃回调且不泄漏协程帧。
+  Handle schedule_after(std::chrono::nanoseconds delay, std::function<void()> callback);
 
   Awaiter sleep_for(std::chrono::nanoseconds delay);
 

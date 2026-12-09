@@ -6,8 +6,10 @@
 // 1. 容器文件只有一条顺序 IO 流；两个图不得各自打开文件、各自 seek。
 // 2. 按文件顺序（解码顺序）输出包，携带 dts，不做 pts 排序（重排归解码层）。
 // 3. 每流独立时间戳展开；不连续必须被上层看见，不得静默归零。
-// 4. 不丢包：预算耗尽只影响预读，不做丢弃。
-// 5. 本头不包含任何 libav 头；容器原生类型全部藏在 Impl 内。
+// 4. 预算耗尽时停止读取并返回 not_ready，由上游按背压等待；已入队的包不丢弃。
+// 5. 未被订阅的流在打开时标记丢弃，不进入队列（纯视频会话不缓存音频）。
+// 6. 本头不包含任何 libav 头；容器原生类型全部藏在 Impl 内。
+// 7. 在途阻塞读可被 set_abort(true) 打断并返回 cancelled，不伪装成 EOF 或硬错误。
 
 #include <chrono>
 #include <cstddef>
@@ -57,9 +59,12 @@ struct ContainerInfo {
 };
 
 struct ReaderOptions {
-  // 队列字节压力阈值：超过后只累加 budget_overruns 并告警一次，不阻塞、不丢包。
-  // 拉取模型下不额外预读，因此该值不是硬性内存上限。
+  // 队列字节硬上限：达到上限后不再 av_read_frame，next_packet 返回 not_ready。
+  // 上游必须按背压等待，不得把超限当作可忽略的告警（design D4）。
   std::size_t memory_budget = 64U * 1024U * 1024U;
+  // 订阅的流类别掩码（1 << StreamKind）。未订阅的流在打开时设为 AVDISCARD_ALL，
+  // 不产生包、不占预算；纯视频会话因此不会把整片音频缓存进内存。
+  std::uint32_t subscribed_kinds = 0x0FU;
   // 时间戳展开位宽：MPEG-TS 为 33，32 位微秒源为 32，MP4 通常为 64（不回绕）。
   std::uint32_t wrap_bits = 64;
   // 名义帧间隔；未知时留 0，由不连续检测使用 1 秒下限。
@@ -131,6 +136,11 @@ class MultiStreamReader {
 
   // seek / flush 会递增；用于上层判断包是否属于旧一代。
   std::uint64_t epoch() const noexcept;
+
+  // 打断在途阻塞读（design D4）：置位后 av_read_frame 返回 AVERROR_EXIT，
+  // 读取以 cancelled 收束，供 barrier 在定位前打断阻塞 IO。可跨线程调用。
+  void set_abort(bool abort) noexcept;
+  bool aborting() const noexcept;
 
  private:
   class Impl;
