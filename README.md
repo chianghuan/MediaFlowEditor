@@ -56,7 +56,7 @@ MediaFlowEditor/
 │   ├── ffmpeg/                 # FFmpeg 容器读写、软编解码与重采样封装
 │   ├── draft/                  # JSON 草稿解析与时间线加载
 │   ├── pipeline/               # Demux、预取、解码、重排、色转、上传、合成、编码复用 Stage
-│   ├── editor/                 # MediaFlowEditor (WIP)、MediaFlowPlayer、VideoFlow、AudioFlow
+│   ├── editor/                 # MediaFlowEditor、MediaFlowPlayer、VideoFlow、AudioFlow
 │   └── platform/               # 平台实现：common / windows / ios / android
 ├── tests/                      # 单元测试与测试草稿/素材
 └── docs/                       # 设计文档与问题追踪（docs/known_issues.md）
