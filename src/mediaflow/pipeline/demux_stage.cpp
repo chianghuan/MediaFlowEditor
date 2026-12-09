@@ -114,4 +114,8 @@ void DemuxStage::reset() noexcept {
   out_of_range_tail_ = 0;
 }
 
+void DemuxStage::abort() noexcept { prefetch_.abort(); }
+
+void DemuxStage::clear_abort() noexcept { prefetch_.clear_abort(); }
+
 }  // namespace mediaflow::pipeline

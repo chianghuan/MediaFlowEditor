@@ -308,3 +308,49 @@ TEST(PacketPrefetcher, SetEpochDropsInFlightReadAndRebindsContext) {
   }
   EXPECT_EQ(prefetch.in_flight(), 0u);
 }
+
+TEST(PacketPrefetcher, AbortWakesSuspendedConsumerAndRecoversOnRestart) {
+  BlockingSource source;
+  core::ThreadPoolExecutor io_pool(1, "prefetchAbortIo");
+  core::InlineExecutor consumer;
+  PacketPrefetcher prefetch(source, io_pool, consumer,
+                            PacketPrefetcher::Config{StreamKind::video, 1,
+                                                     SourceReadContext{9, 0}});
+
+  std::mutex mutex;
+  std::condition_variable done_cv;
+  bool done = false;
+  ErrorCode result_error = ErrorCode::none;
+
+  (void)core::spawn([&]() -> core::Task<void> {
+    core::Expected<SourcePacket> packet = co_await prefetch.next();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      result_error = packet ? ErrorCode::none : packet.error();
+      done = true;
+    }
+    done_cv.notify_one();
+  }());
+
+  // 消费者正挂在 co_await *waiter，底层源仍阻塞；abort() 必须立刻唤醒消费者返回 cancelled。
+  source.wait_calls(1);
+  prefetch.abort();
+
+  {
+    std::unique_lock<std::mutex> lock(mutex);
+    ASSERT_TRUE(done_cv.wait_for(lock, std::chrono::seconds(2), [&] { return done; }));
+    EXPECT_TRUE(result_error == ErrorCode::cancelled);
+  }
+
+  // 放行源并 restart 后，预读器恢复正常工作。
+  source.release();
+  prefetch.restart();
+  core::Expected<SourcePacket> recovered = core::sync_wait(prefetch.next());
+  ASSERT_TRUE(recovered.has_value());
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (prefetch.in_flight() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(prefetch.in_flight(), 0u);
+}

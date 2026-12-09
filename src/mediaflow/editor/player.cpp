@@ -34,10 +34,10 @@ using core::Status;
 using core::VideoResult;
 using core::VideoToken;
 
-// 停播、自然结束与析构时的在途排空上限：只保护异常路径，不参与常规节拍。
-constexpr std::chrono::milliseconds kDrainTimeout{2000};
-// 暂停态定位的单帧刷新上限。
-constexpr std::chrono::milliseconds kRefreshTimeout{2000};
+// 停播、自然结束与析构时的默认在途排空上限：只保护异常路径，不参与常规节拍。
+constexpr std::chrono::milliseconds kDefaultDrainTimeout{2000};
+// 暂停态定位的默认单帧刷新上限。
+constexpr std::chrono::milliseconds kDefaultRefreshTimeout{2000};
 constexpr std::size_t kAdmissionCapacity = 4;
 // 持续严重过载时的保底刷新间隔（连续跳过达到该帧数后，下一帧关闭早停强制上屏，避免冻屏）。
 constexpr std::size_t kMaxConsecutiveSkips = 4;
@@ -47,6 +47,41 @@ constexpr std::size_t kAudioPrerollBlocks = 8;
 // 启用音频时驱动线程水位巡检的最大间隔（硬件回调严格无锁，不碰驱动锁）。
 constexpr std::chrono::milliseconds kAudioPollInterval{10};
 
+struct PlayerCommand {
+  enum class Kind : std::uint8_t { play, pause, seek, stop, set_loop, rebuild, shutdown };
+
+  Kind kind = Kind::play;
+  std::chrono::nanoseconds position{0};
+  bool flag = false;
+  PlayerContent content;
+  Status status{};
+  std::mutex mutex;
+  std::condition_variable signal;
+  bool done = false;
+};
+
+// 驱动线程控制通道：由 Impl 独占强引用，PlayerSession 仅持 weak_ptr。
+// 当停机排空超时并将 Session 移交后台回收时，Impl 析构使 weak_ptr 失效，
+// 仍在途的协程结束时不会触碰已销毁的驱动锁与命令队列。
+struct ControlChannel {
+  std::mutex mutex;
+  std::condition_variable signal;
+  std::deque<std::shared_ptr<PlayerCommand>> commands;
+  bool quit = false;
+  bool refill_requested = false;
+
+  void request_refill() noexcept {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (quit) {
+        return;
+      }
+      refill_requested = true;
+    }
+    signal.notify_all();
+  }
+};
+
 struct RefreshCompletion {
   std::mutex mutex;
   std::condition_variable signal;
@@ -54,15 +89,207 @@ struct RefreshCompletion {
   VideoResult result;
 };
 
-core::Task<void> run_refresh(core::VideoFlow& flow, VideoToken token,
-                             std::shared_ptr<RefreshCompletion> completion) {
-  VideoResult result = co_await flow.execute(token);
+// 播放会话共享壳：承载所有会被在途无主协程访问的对象（图、时钟、状态原子量与在途计数）。
+// 注意：本结构刻意不持有 EditorRuntime 与 VideoSurface 的 shared_ptr；这两者的所有权仅留在
+// Impl（正常同步拆除路径）或独立收尸线程（超时兜底路径）中，从而保证 ThreadPoolExecutor
+// 绝不会在自己的工作线程上析构（避免 worker.join() 自死锁）。
+struct PlayerSession {
+  PlayerSession(EditorRuntime& rt, VideoSurface& surf, bool enable_audio,
+                std::weak_ptr<ControlChannel> ctrl)
+      : surface(&surf),
+        graph(std::make_unique<PlayerGraph>(rt, surf, enable_audio)),
+        control(std::move(ctrl)) {}
+
+  VideoSurface* surface = nullptr;
+  core::WallMediaClock media_clock;
+  core::AudioMediaClock audio_clock;
+  std::unique_ptr<PlayerGraph> graph;
+  std::weak_ptr<ControlChannel> control;
+
+  std::atomic<std::size_t> consecutive_skipped{0};
+  std::atomic<bool> failed{false};
+
+  std::mutex in_flight_mutex;
+  std::condition_variable in_flight_cv;
+  std::size_t video_tokens_in_flight = 0;
+  std::size_t refresh_in_flight = 0;
+  bool audio_in_flight = false;
+
+  std::size_t total_in_flight_locked() const noexcept {
+    return video_tokens_in_flight + refresh_in_flight + (audio_in_flight ? 1U : 0U);
+  }
+
+  bool wait_all_drained(std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(in_flight_mutex);
+    return in_flight_cv.wait_for(lock, timeout,
+                                 [this] { return total_in_flight_locked() == 0; });
+  }
+
+  void wait_all_drained_forever() {
+    std::unique_lock<std::mutex> lock(in_flight_mutex);
+    in_flight_cv.wait(lock, [this] { return total_in_flight_locked() == 0; });
+  }
+
+  // 只能在 total_in_flight == 0 之后调用：先回调输出面释放纹理池，再拆除整张图。
+  void teardown_after_drain(bool call_surface_destroy) noexcept {
+    if (call_surface_destroy && surface != nullptr) {
+      surface->on_flow_destroy();
+    }
+    surface = nullptr;
+    if (graph != nullptr) {
+      graph->shutdown();
+      graph.reset();
+    }
+  }
+};
+
+enum class InFlightKind : std::uint8_t { video_token, refresh, audio_block };
+
+// 统一在途守卫：覆盖 run_token / run_refresh / run_audio_block 三条无主协程路径。
+// 在派发前同步构造递增计数，协程退出或析构时必然归还计数并唤醒排空等待者。
+class InFlightGuard {
+ public:
+  InFlightGuard() noexcept = default;
+
+  InFlightGuard(std::shared_ptr<PlayerSession> session, InFlightKind kind) noexcept
+      : session_(std::move(session)), kind_(kind) {
+    if (!session_) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(session_->in_flight_mutex);
+    switch (kind_) {
+      case InFlightKind::video_token:
+        ++session_->video_tokens_in_flight;
+        break;
+      case InFlightKind::refresh:
+        ++session_->refresh_in_flight;
+        break;
+      case InFlightKind::audio_block:
+        session_->audio_in_flight = true;
+        break;
+    }
+  }
+
+  InFlightGuard(InFlightGuard&& other) noexcept
+      : session_(std::move(other.session_)), kind_(other.kind_) {}
+
+  InFlightGuard& operator=(InFlightGuard&& other) noexcept {
+    if (this != &other) {
+      release();
+      session_ = std::move(other.session_);
+      kind_ = other.kind_;
+    }
+    return *this;
+  }
+
+  ~InFlightGuard() { release(); }
+
+  InFlightGuard(const InFlightGuard&) = delete;
+  InFlightGuard& operator=(const InFlightGuard&) = delete;
+
+  void release() noexcept {
+    if (!session_) {
+      return;
+    }
+    // 持有局部强引用直至解锁并通知完成，保证 in_flight_mutex / in_flight_cv 全程存活。
+    std::shared_ptr<PlayerSession> session = std::move(session_);
+    {
+      std::lock_guard<std::mutex> lock(session->in_flight_mutex);
+      switch (kind_) {
+        case InFlightKind::video_token:
+          if (session->video_tokens_in_flight > 0) {
+            --session->video_tokens_in_flight;
+          }
+          break;
+        case InFlightKind::refresh:
+          if (session->refresh_in_flight > 0) {
+            --session->refresh_in_flight;
+          }
+          break;
+        case InFlightKind::audio_block:
+          session->audio_in_flight = false;
+          break;
+      }
+    }
+    session->in_flight_cv.notify_all();
+  }
+
+ private:
+  std::shared_ptr<PlayerSession> session_;
+  InFlightKind kind_ = InFlightKind::video_token;
+};
+
+struct OrphanedSession {
+  // 析构顺序要求：session 先于 surface_owner 与 runtime 拆除释放。
+  std::shared_ptr<EditorRuntime> runtime;
+  std::shared_ptr<VideoSurface> surface_owner;
+  bool owns_surface = false;
+  std::shared_ptr<PlayerSession> session;
+};
+
+// 极端驱动/内核卡死兜底：独立于线程池的后台回收线程，等在途协程真正归零后按序拆除图、
+// 输出面与运行时；正常路径不会创建任何收尸线程。
+void retire_orphaned_session(OrphanedSession orphan) {
+  std::thread([state = std::move(orphan)]() mutable {
+    if (state.session) {
+      state.session->wait_all_drained_forever();
+      state.session->teardown_after_drain(state.owns_surface);
+      state.session.reset();
+    }
+    state.surface_owner.reset();
+    state.runtime.reset();
+  }).detach();
+}
+
+core::Task<void> run_token(std::shared_ptr<PlayerSession> session, InFlightGuard guard,
+                           VideoToken token, core::TokenAdmission::Slot slot) {
+  VideoResult result = co_await session->graph->video().flow().execute(token);
+  slot.release();
+
+  if (result.status == StageStatus::ok) {
+    session->consecutive_skipped.store(0, std::memory_order_relaxed);
+  } else if (result.status == StageStatus::skipped) {
+    session->consecutive_skipped.fetch_add(1, std::memory_order_relaxed);
+  } else if (result.status == StageStatus::failed) {
+    session->failed.store(true, std::memory_order_relaxed);
+  }
+
+  std::shared_ptr<ControlChannel> ctrl = session->control.lock();
+  session.reset();
+  guard.release();
+  if (ctrl) {
+    ctrl->request_refill();
+  }
+  co_return;
+}
+
+core::Task<void> run_refresh(std::shared_ptr<PlayerSession> session, InFlightGuard guard,
+                             VideoToken token, std::shared_ptr<RefreshCompletion> completion) {
+  VideoResult result = co_await session->graph->video().flow().execute(token);
   {
     std::lock_guard<std::mutex> lock(completion->mutex);
     completion->result = std::move(result);
     completion->done = true;
   }
   completion->signal.notify_all();
+  session.reset();
+  guard.release();
+  co_return;
+}
+
+core::Task<void> run_audio_block(std::shared_ptr<PlayerSession> session, InFlightGuard guard,
+                                 core::AudioRequest request) {
+  core::AudioResult result = co_await session->graph->audio()->flow().execute(request);
+  if (result.status == StageStatus::failed) {
+    session->failed.store(true, std::memory_order_relaxed);
+  }
+  std::shared_ptr<ControlChannel> ctrl = session->control.lock();
+  session.reset();
+  guard.release();
+  // 写完一块后立刻触发下一轮水位检查，尽快把 SPSC 环缓填满到目标水位。
+  if (result.status == StageStatus::ok && ctrl) {
+    ctrl->request_refill();
+  }
   co_return;
 }
 
@@ -70,36 +297,43 @@ core::Task<void> run_refresh(core::VideoFlow& flow, VideoToken token,
 
 class MediaFlowPlayer::Impl {
  public:
-  Impl(EditorRuntime& runtime, VideoSurface& surface, PlayerContent content,
-       hal::IAudioOutput* audio_output)
-      : runtime_(runtime),
-        surface_(&surface),
+  Impl(std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface, PlayerContent content,
+       hal::IAudioOutput* audio_output, std::shared_ptr<VideoSurface> surface_owner,
+       std::shared_ptr<hal::IAudioOutput> audio_output_owner,
+       std::chrono::milliseconds drain_timeout, std::chrono::milliseconds refresh_timeout)
+      : runtime_(std::move(runtime)),
+        surface_owner_(std::move(surface_owner)),
+        audio_output_owner_(std::move(audio_output_owner)),
         audio_output_(audio_output),
+        drain_timeout_(drain_timeout.count() > 0 ? drain_timeout : kDefaultDrainTimeout),
+        refresh_timeout_(refresh_timeout.count() > 0 ? refresh_timeout : kDefaultRefreshTimeout),
         content_(std::move(content)),
-        graph_(std::make_unique<PlayerGraph>(runtime, surface, audio_output != nullptr)),
+        control_(std::make_shared<ControlChannel>()),
+        session_(std::make_shared<PlayerSession>(*runtime_, surface, audio_output != nullptr,
+                                                 control_)),
         admission_(kAdmissionCapacity),
-        transport_(runtime.control),
-        pump_(admission_, runtime.clock,
+        transport_(runtime_->control),
+        pump_(admission_, runtime_->clock,
               [this](VideoToken token, core::TokenAdmission::Slot slot) {
                 issue(std::move(token), std::move(slot));
               }) {
     duration_ns_.store(content_.duration.count(), std::memory_order_relaxed);
     // 严重迟到早停阈值：超过 2 帧间隔时后半段 Stage（色转/上传/合成）与预览汇点短路跳过。
-    normal_drop_threshold_ = runtime_.clock.frame_interval() * 2;
+    normal_drop_threshold_ = runtime_->clock.frame_interval() * 2;
   }
 
-  ~Impl() { shutdown(); }
+  ~Impl() { static_cast<void>(shutdown()); }
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
 
   Status initialize() {
-    const core::VideoFlowUpdateResult result = graph_->compile(content_);
+    const core::VideoFlowUpdateResult result = session_->graph->compile(content_);
     if (!result.ok()) {
       return core::ErrorCode::invalid_argument;
     }
-    if (audio_output_ != nullptr && graph_->audio() != nullptr) {
-      const core::AudioFormat fmt = graph_->audio()->format();
+    if (audio_output_ != nullptr && session_->graph->audio() != nullptr) {
+      const core::AudioFormat fmt = session_->graph->audio()->format();
       const Status opened =
           audio_output_->open(hal::AudioOutputConfig{fmt.sample_rate, fmt.channel_count});
       if (!opened.ok()) {
@@ -118,17 +352,17 @@ class MediaFlowPlayer::Impl {
     driver_id_.store(driver_.get_id(), std::memory_order_release);
   }
 
-  Status play() { return submit(Command::Kind::play); }
-  Status pause() { return submit(Command::Kind::pause); }
-  Status stop() { return submit(Command::Kind::stop); }
-  Status set_loop(bool enabled) { return submit(Command::Kind::set_loop, {}, enabled); }
+  Status play() { return submit(PlayerCommand::Kind::play); }
+  Status pause() { return submit(PlayerCommand::Kind::pause); }
+  Status stop() { return submit(PlayerCommand::Kind::stop); }
+  Status set_loop(bool enabled) { return submit(PlayerCommand::Kind::set_loop, {}, enabled); }
 
   Status seek(std::chrono::nanoseconds position) {
-    return submit(Command::Kind::seek, position);
+    return submit(PlayerCommand::Kind::seek, position);
   }
 
   Status rebuild(PlayerContent content) {
-    return submit(Command::Kind::rebuild, {}, false, std::move(content));
+    return submit(PlayerCommand::Kind::rebuild, {}, false, std::move(content));
   }
 
   Status set_volume(float volume) noexcept {
@@ -152,62 +386,127 @@ class MediaFlowPlayer::Impl {
     return std::chrono::nanoseconds{duration_ns_.load(std::memory_order_relaxed)};
   }
 
+  Status shutdown() {
+    if (shut_down_) {
+      return shutdown_status_;
+    }
+    shut_down_ = true;
+
+    {
+      std::lock_guard<std::mutex> lock(control_->mutex);
+      control_->quit = true;
+      for (const std::shared_ptr<PlayerCommand>& pending : control_->commands) {
+        {
+          std::lock_guard<std::mutex> pending_lock(pending->mutex);
+          pending->status = core::ErrorCode::shutting_down;
+          pending->done = true;
+        }
+        pending->signal.notify_all();
+      }
+      control_->commands.clear();
+    }
+    control_->signal.notify_all();
+    if (driver_.joinable()) {
+      driver_.join();
+    }
+
+    // 停机排空顺序：
+    // 1. 停音频设备硬件回调并关闭音频设备（音频协程不碰 audio_output_，停回调后关闭安全）；
+    // 2. 停泵 -> 递增代次触发 CancelView -> 全链路主动打断（汇点/视频Reader/预取器/音频Reader）；
+    // 3. 关准入并等待所有在途协程（run_token / run_refresh / run_audio_block）归零；
+    // 4. 归零则同步拆图并回调 on_flow_destroy；极端超时则移交独立后台收尸线程，严禁强拆 UAF。
+    stop_audio_output();
+    if (audio_device_open_ && audio_output_ != nullptr) {
+      audio_output_->close();
+      audio_device_open_ = false;
+    }
+
+    pump_.stop();
+    const core::TransportSnapshot stopped = core::sync_wait(transport_.stop(admission_));
+    sync_clock(stopped);
+    if (session_ && session_->graph != nullptr) {
+      session_->graph->abort_in_flight(/*permanent=*/true);
+    }
+    admission_.close();
+
+    const bool drained = session_ ? session_->wait_all_drained(drain_timeout_) : true;
+    if (drained) {
+      static_cast<void>(admission_.wait_for_drain(drain_timeout_));
+      if (session_) {
+        session_->teardown_after_drain(/*call_surface_destroy=*/true);
+        session_.reset();
+      }
+      surface_owner_.reset();
+      audio_output_owner_.reset();
+      audio_output_ = nullptr;
+      runtime_.reset();
+      shutdown_status_ = {};
+      return shutdown_status_;
+    }
+
+    OrphanedSession orphan;
+    orphan.runtime = std::move(runtime_);
+    orphan.surface_owner = std::move(surface_owner_);
+    orphan.owns_surface = orphan.surface_owner != nullptr;
+    orphan.session = std::move(session_);
+    if (!orphan.owns_surface && orphan.session) {
+      // 非托管裸引用 Surface：detach 返回后宿主可能销毁它，后台线程不再回调 on_flow_destroy。
+      orphan.session->surface = nullptr;
+    }
+    audio_output_owner_.reset();
+    audio_output_ = nullptr;
+    retire_orphaned_session(std::move(orphan));
+
+    shutdown_status_ = core::ErrorCode::timeout;
+    return shutdown_status_;
+  }
+
  private:
-  struct Command {
-    enum class Kind : std::uint8_t { play, pause, seek, stop, set_loop, rebuild, shutdown };
-
-    Kind kind = Kind::play;
-    std::chrono::nanoseconds position{0};
-    bool flag = false;
-    PlayerContent content;
-    Status status{};
-    std::mutex mutex;
-    std::condition_variable signal;
-    bool done = false;
-  };
-
   // 音频设备硬件回调（严格无锁、无分配、无协程）：只读 SPSC 环缓并更新音频主时钟。
   static void audio_fill_callback(void* user, std::span<float> interleaved_out) noexcept {
     auto* self = static_cast<Impl*>(user);
-    if (self == nullptr || self->graph_ == nullptr || self->graph_->audio() == nullptr ||
-        self->graph_->audio()->ring() == nullptr) {
+    if (self == nullptr || !self->session_ || self->session_->graph == nullptr ||
+        self->session_->graph->audio() == nullptr ||
+        self->session_->graph->audio()->ring() == nullptr) {
       std::fill(interleaved_out.begin(), interleaved_out.end(), 0.0F);
       return;
     }
-    const std::size_t consumed = self->graph_->audio()->ring()->read_or_silence(interleaved_out);
+    const std::size_t consumed =
+        self->session_->graph->audio()->ring()->read_or_silence(interleaved_out);
     const std::chrono::nanoseconds latency =
         self->audio_output_ != nullptr ? self->audio_output_->device_latency()
                                        : std::chrono::nanoseconds::zero();
-    self->audio_clock_.on_frames_consumed(consumed, latency);
+    self->session_->audio_clock.on_frames_consumed(consumed, latency);
   }
 
   bool audio_enabled() const noexcept {
-    return audio_device_open_ && audio_output_ != nullptr && graph_ != nullptr &&
-           graph_->audio() != nullptr && graph_->audio()->ring() != nullptr &&
-           graph_->audio()->has_tracks();
+    return audio_device_open_ && audio_output_ != nullptr && session_ &&
+           session_->graph != nullptr && session_->graph->audio() != nullptr &&
+           session_->graph->audio()->ring() != nullptr &&
+           session_->graph->audio()->has_tracks();
   }
 
   // ---- 跨线程命令入口 --------------------------------------------------
 
-  Status submit(Command::Kind kind, std::chrono::nanoseconds position = {},
+  Status submit(PlayerCommand::Kind kind, std::chrono::nanoseconds position = {},
                 bool flag = false, PlayerContent content = {}) {
     if (std::this_thread::get_id() == driver_id_.load(std::memory_order_acquire)) {
       return core::ErrorCode::invalid_argument;
     }
-    auto command = std::make_shared<Command>();
+    auto command = std::make_shared<PlayerCommand>();
     command->kind = kind;
     command->position = position;
     command->flag = flag;
     command->content = std::move(content);
 
     {
-      std::lock_guard<std::mutex> lock(command_mutex_);
-      if (quit_) {
+      std::lock_guard<std::mutex> lock(control_->mutex);
+      if (control_->quit) {
         return core::ErrorCode::shutting_down;
       }
-      commands_.push_back(command);
+      control_->commands.push_back(command);
     }
-    command_signal_.notify_all();
+    control_->signal.notify_all();
 
     std::unique_lock<std::mutex> lock(command->mutex);
     command->signal.wait(lock, [&command] { return command->done; });
@@ -219,24 +518,24 @@ class MediaFlowPlayer::Impl {
   void run() {
     driver_id_.store(std::this_thread::get_id(), std::memory_order_release);
     for (;;) {
-      std::shared_ptr<Command> command;
+      std::shared_ptr<PlayerCommand> command;
       {
-        std::unique_lock<std::mutex> lock(command_mutex_);
-        if (commands_.empty() && quit_) {
+        std::unique_lock<std::mutex> lock(control_->mutex);
+        if (control_->commands.empty() && control_->quit) {
           break;
         }
-        if (!commands_.empty()) {
-          command = std::move(commands_.front());
-          commands_.pop_front();
+        if (!control_->commands.empty()) {
+          command = std::move(control_->commands.front());
+          control_->commands.pop_front();
         } else if (!playing_) {
-          command_signal_.wait(lock);
+          control_->signal.wait(lock);
           continue;
-        } else if (refill_requested_) {
-          refill_requested_ = false;
+        } else if (control_->refill_requested) {
+          control_->refill_requested = false;
         } else {
           const Clock::time_point now = Clock::now();
           if (next_tick_ > now) {
-            command_signal_.wait_until(lock, next_tick_);
+            control_->signal.wait_until(lock, next_tick_);
             continue;
           }
         }
@@ -250,33 +549,32 @@ class MediaFlowPlayer::Impl {
     }
   }
 
-  void execute(Command& command) {
+  void execute(PlayerCommand& command) {
     switch (command.kind) {
-      case Command::Kind::play:
+      case PlayerCommand::Kind::play:
         command.status = do_play();
         break;
-      case Command::Kind::pause:
+      case PlayerCommand::Kind::pause:
         command.status = do_pause();
         break;
-      case Command::Kind::seek:
+      case PlayerCommand::Kind::seek:
         command.status = do_seek(command.position);
         break;
-      case Command::Kind::stop:
+      case PlayerCommand::Kind::stop:
         command.status = do_stop();
         break;
-      case Command::Kind::set_loop:
+      case PlayerCommand::Kind::set_loop:
         loop_.store(command.flag, std::memory_order_relaxed);
         command.status = {};
         break;
-      case Command::Kind::rebuild:
+      case PlayerCommand::Kind::rebuild:
         command.status = do_rebuild(std::move(command.content));
         break;
-      case Command::Kind::shutdown:
-        {
-          std::lock_guard<std::mutex> lock(command_mutex_);
-          quit_ = true;
-        }
-        command_signal_.notify_all();
+      case PlayerCommand::Kind::shutdown: {
+        std::lock_guard<std::mutex> lock(control_->mutex);
+        control_->quit = true;
+      }
+        control_->signal.notify_all();
         command.status = {};
         break;
     }
@@ -293,8 +591,8 @@ class MediaFlowPlayer::Impl {
     if (!playing_) {
       return;
     }
-    if (failed_.exchange(false, std::memory_order_relaxed)) {
-      finish_session(/*resume_loop=*/false);
+    if (session_->failed.exchange(false, std::memory_order_relaxed)) {
+      finish_session(/*resume_loop=*/false, /*from_failure=*/true);
       publish();
       return;
     }
@@ -302,7 +600,7 @@ class MediaFlowPlayer::Impl {
     const Clock::time_point now = Clock::now();
     const core::TransportSnapshot state = core::sync_wait(transport_.position(now));
     if (state.playhead >= content_.duration) {
-      finish_session(loop_.load(std::memory_order_relaxed));
+      finish_session(loop_.load(std::memory_order_relaxed), /*from_failure=*/false);
       publish();
       return;
     }
@@ -318,18 +616,18 @@ class MediaFlowPlayer::Impl {
 
     // 视频空槽驱动：只要有空槽且下一帧仍在时间线范围内，立即填满流水线槽位。
     while (playing_ && admission_.available() > 0) {
-      if (runtime_.clock.timestamp(pump_.next_index()) >= content_.duration) {
+      if (runtime_->clock.timestamp(pump_.next_index()) >= content_.duration) {
         break;
       }
       const bool force_present =
-          consecutive_skipped_.load(std::memory_order_relaxed) >= kMaxConsecutiveSkips;
+          session_->consecutive_skipped.load(std::memory_order_relaxed) >= kMaxConsecutiveSkips;
       pump_.set_late_drop_threshold(
           force_present ? std::chrono::nanoseconds::zero() : normal_drop_threshold_);
       if (!pump_.pump()) {
         break;
       }
       if (force_present) {
-        consecutive_skipped_.store(0, std::memory_order_relaxed);
+        session_->consecutive_skipped.store(0, std::memory_order_relaxed);
         pump_.set_late_drop_threshold(normal_drop_threshold_);
       }
     }
@@ -338,7 +636,7 @@ class MediaFlowPlayer::Impl {
     const double speed = state.speed > 0.0 ? state.speed : 1.0;
     const auto remaining_wall = std::chrono::nanoseconds{static_cast<std::chrono::nanoseconds::rep>(
         static_cast<long double>(remaining.count()) / speed)};
-    std::chrono::nanoseconds max_interval = runtime_.clock.frame_interval();
+    std::chrono::nanoseconds max_interval = runtime_->clock.frame_interval();
     if (audio_enabled()) {
       max_interval = std::min<std::chrono::nanoseconds>(max_interval, kAudioPollInterval);
     }
@@ -359,16 +657,18 @@ class MediaFlowPlayer::Impl {
     }
   }
 
-  bool wait_audio_idle() {
-    std::unique_lock<std::mutex> lock(audio_mutex_);
-    return audio_signal_.wait_for(lock, kDrainTimeout, [this] { return !audio_in_flight_; });
+  bool abort_and_drain(bool permanent) {
+    if (session_ && session_->graph != nullptr) {
+      session_->graph->abort_in_flight(permanent);
+    }
+    return session_ ? session_->wait_all_drained(drain_timeout_) : true;
   }
 
   void preroll_and_start_audio(const core::TransportSnapshot& state) {
     if (!audio_enabled()) {
       return;
     }
-    AudioFlow& audio = *graph_->audio();
+    AudioFlow& audio = *session_->graph->audio();
     const core::AudioFormat fmt = audio.format();
     const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
     audio_next_sample_ = core::time_to_sample(state.playhead, fmt.sample_rate);
@@ -392,7 +692,8 @@ class MediaFlowPlayer::Impl {
       audio_next_sample_ += frames;
     }
 
-    audio_clock_.reset_anchor(state.playhead, state.speed, state.epoch, true, fmt.sample_rate);
+    session_->audio_clock.reset_anchor(state.playhead, state.speed, state.epoch, true,
+                                       fmt.sample_rate);
     if (!audio_started_) {
       if (audio_output_->start(&Impl::audio_fill_callback, this).ok()) {
         audio_started_ = true;
@@ -405,13 +706,13 @@ class MediaFlowPlayer::Impl {
       return;
     }
     {
-      std::lock_guard<std::mutex> lock(audio_mutex_);
-      if (audio_in_flight_) {
+      std::lock_guard<std::mutex> lock(session_->in_flight_mutex);
+      if (session_->audio_in_flight) {
         return;
       }
     }
 
-    AudioFlow& audio = *graph_->audio();
+    AudioFlow& audio = *session_->graph->audio();
     const core::AudioFormat fmt = audio.format();
     const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
     if (audio_next_sample_ >= total_samples) {
@@ -429,33 +730,9 @@ class MediaFlowPlayer::Impl {
                            master_muted_.load(std::memory_order_relaxed));
     audio_next_sample_ += frames;
 
-    {
-      std::lock_guard<std::mutex> lock(audio_mutex_);
-      audio_in_flight_ = true;
-    }
-    core::dispatch_on(runtime_.audio, run_audio_block(audio.flow(), std::move(req), *this));
-  }
-
-  static core::Task<void> run_audio_block(core::AudioFlowGraph& flow, core::AudioRequest request,
-                                          Impl& impl) {
-    core::AudioResult result = co_await flow.execute(request);
-    impl.finish_audio_block(result.status);
-    co_return;
-  }
-
-  void finish_audio_block(StageStatus status) {
-    if (status == StageStatus::failed) {
-      failed_.store(true, std::memory_order_relaxed);
-    }
-    {
-      std::lock_guard<std::mutex> lock(audio_mutex_);
-      audio_in_flight_ = false;
-    }
-    audio_signal_.notify_all();
-    // 写完一块后立刻触发下一轮水位检查，尽快把 SPSC 环缓填满到目标水位。
-    if (status == StageStatus::ok) {
-      request_refill();
-    }
+    InFlightGuard guard(session_, InFlightKind::audio_block);
+    core::dispatch_on(runtime_->audio,
+                      run_audio_block(session_, std::move(guard), std::move(req)));
   }
 
   // ---- 会话 ------------------------------------------------------------
@@ -479,8 +756,9 @@ class MediaFlowPlayer::Impl {
       state = rewound.value();
       sync_clock(state);
       notify_sink_clock_changed();
-      wait_audio_idle();
-      wait_active();
+      if (!abort_and_drain(/*permanent=*/false)) {
+        return core::ErrorCode::timeout;
+      }
       if (const Status synced = sync_epoch(state.epoch, state.playhead); !synced.ok()) {
         return synced;
       }
@@ -493,17 +771,18 @@ class MediaFlowPlayer::Impl {
     if (has_suspended_session_) {
       has_suspended_session_ = false;
       if (audio_enabled() && !audio_started_) {
-        audio_clock_.reset_anchor(playing_state.playhead, playing_state.speed, playing_state.epoch,
-                                  true, graph_->audio()->format().sample_rate);
+        session_->audio_clock.reset_anchor(playing_state.playhead, playing_state.speed,
+                                           playing_state.epoch, true,
+                                           session_->graph->audio()->format().sample_rate);
         if (audio_output_->start(&Impl::audio_fill_callback, this).ok()) {
           audio_started_ = true;
         }
       }
       pump_.resume();
       playing_ = true;
-      next_tick_ = now + runtime_.clock.frame_interval();
+      next_tick_ = now + runtime_->clock.frame_interval();
       notify_sink_clock_changed();
-      request_refill();
+      control_->request_refill();
       return {};
     }
 
@@ -548,11 +827,12 @@ class MediaFlowPlayer::Impl {
     const core::TransportSnapshot state = seeked.value();
     sync_clock(state, now);
     notify_sink_clock_changed();
-    wait_audio_idle();
-    wait_active();
+    if (!abort_and_drain(/*permanent=*/false)) {
+      return core::ErrorCode::timeout;
+    }
 
     const std::chrono::nanoseconds landing =
-        was_playing ? runtime_.clock.timestamp(frame_index(target)) : target;
+        was_playing ? runtime_->clock.timestamp(frame_index(target)) : target;
     if (const Status synced = sync_epoch(state.epoch, landing); !synced.ok()) {
       return synced;
     }
@@ -579,8 +859,9 @@ class MediaFlowPlayer::Impl {
     const core::TransportSnapshot stopped = core::sync_wait(transport_.stop(admission_, now));
     sync_clock(stopped, now);
     notify_sink_clock_changed();
-    wait_audio_idle();
-    wait_active();
+    if (!abort_and_drain(/*permanent=*/false)) {
+      return core::ErrorCode::timeout;
+    }
     core::sync_wait(transport_.seek(std::chrono::nanoseconds::zero(), admission_));
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
@@ -596,10 +877,11 @@ class MediaFlowPlayer::Impl {
     const core::TransportSnapshot stopped = core::sync_wait(transport_.stop(admission_));
     sync_clock(stopped);
     notify_sink_clock_changed();
-    wait_audio_idle();
-    wait_active();
+    if (!abort_and_drain(/*permanent=*/false)) {
+      return core::ErrorCode::timeout;
+    }
 
-    const core::VideoFlowUpdateResult result = graph_->compile(content);
+    const core::VideoFlowUpdateResult result = session_->graph->compile(content);
     if (!result.ok()) {
       return core::ErrorCode::invalid_argument;
     }
@@ -613,7 +895,7 @@ class MediaFlowPlayer::Impl {
 
   void start_session(std::uint64_t start_index, const core::TransportSnapshot& state,
                      Clock::time_point now) {
-    consecutive_skipped_.store(0, std::memory_order_relaxed);
+    session_->consecutive_skipped.store(0, std::memory_order_relaxed);
     has_suspended_session_ = false;
     sync_clock(state, now);
     preroll_and_start_audio(state);
@@ -624,7 +906,7 @@ class MediaFlowPlayer::Impl {
     config.epoch = state.epoch;
     config.deadline_budget = std::chrono::nanoseconds{-1};
     config.cancel = transport_.cancel_view();
-    config.media_clock = &media_clock_;
+    config.media_clock = &session_->media_clock;
     config.late_drop_threshold = normal_drop_threshold_;
     config.warmup_fill_all = true;
     config.clip_resolver = [this](std::chrono::nanoseconds timestamp) {
@@ -634,17 +916,35 @@ class MediaFlowPlayer::Impl {
     pump_.restart(config, start_index);
     playing_ = true;
     next_tick_ = now + (audio_enabled() ? std::min<std::chrono::nanoseconds>(
-                                              runtime_.clock.frame_interval(), kAudioPollInterval)
-                                        : runtime_.clock.frame_interval());
+                                              runtime_->clock.frame_interval(), kAudioPollInterval)
+                                        : runtime_->clock.frame_interval());
   }
 
-  void finish_session(bool resume_loop) {
+  void finish_session(bool resume_loop, bool from_failure) {
     stop_audio_output();
     pump_.stop();
     has_suspended_session_ = false;
     notify_sink_clock_changed();
-    wait_audio_idle();
-    wait_active();
+
+    bool drained = false;
+    if (from_failure) {
+      const core::TransportSnapshot stopped = core::sync_wait(transport_.stop(admission_));
+      sync_clock(stopped);
+      notify_sink_clock_changed();
+      drained = abort_and_drain(/*permanent=*/false);
+    } else {
+      drained = session_->wait_all_drained(drain_timeout_);
+      if (!drained) {
+        session_->graph->abort_in_flight(/*permanent=*/false);
+      }
+    }
+
+    if (!drained) {
+      // 在途协程未能按期排空：严禁继续调用 sync_epoch 触碰底层 Reader。
+      playing_ = false;
+      core::sync_wait(transport_.pause());
+      return;
+    }
 
     if (resume_loop && content_.duration > std::chrono::nanoseconds::zero()) {
       const Clock::time_point now = Clock::now();
@@ -681,39 +981,10 @@ class MediaFlowPlayer::Impl {
       slot.release();
       return;
     }
-    {
-      std::lock_guard<std::mutex> lock(active_mutex_);
-      ++active_;
-    }
-    core::dispatch_on(runtime_.token,
-                      run_token(graph_->video().flow(), std::move(token), std::move(slot), *this));
-  }
-
-  static core::Task<void> run_token(core::VideoFlow& flow, VideoToken token,
-                                    core::TokenAdmission::Slot slot, Impl& impl) {
-    VideoResult result = co_await flow.execute(token);
-    slot.release();
-    impl.finish_token(std::move(result));
-    co_return;
-  }
-
-  void finish_token(VideoResult result) {
-    if (result.status == StageStatus::ok) {
-      consecutive_skipped_.store(0, std::memory_order_relaxed);
-    } else if (result.status == StageStatus::skipped) {
-      consecutive_skipped_.fetch_add(1, std::memory_order_relaxed);
-    } else if (result.status == StageStatus::failed) {
-      failed_.store(true, std::memory_order_relaxed);
-    }
-
-    {
-      std::lock_guard<std::mutex> lock(active_mutex_);
-      if (active_ > 0) {
-        --active_;
-      }
-    }
-    active_signal_.notify_all();
-    request_refill();
+    InFlightGuard guard(session_, InFlightKind::video_token);
+    core::dispatch_on(
+        runtime_->token,
+        run_token(session_, std::move(guard), std::move(token), std::move(slot)));
   }
 
   Status refresh_frame(const core::TransportSnapshot& state, std::chrono::nanoseconds target) {
@@ -724,6 +995,7 @@ class MediaFlowPlayer::Impl {
     token.context.output_kind = core::OutputKind::playback;
     token.context.deadline = {};
     token.context.cancel = transport_.cancel_view();
+    token.context.clock = &session_->media_clock;
     token.context.immediate_present = true;
     token.clip_plan = true;
     token.clips = core::resolve_clip_requests(content_.timeline, target);
@@ -736,11 +1008,13 @@ class MediaFlowPlayer::Impl {
     }
 
     auto completion = std::make_shared<RefreshCompletion>();
-    core::dispatch_on(runtime_.token,
-                      run_refresh(graph_->video().flow(), std::move(token), completion));
+    InFlightGuard guard(session_, InFlightKind::refresh);
+    core::dispatch_on(
+        runtime_->token,
+        run_refresh(session_, std::move(guard), std::move(token), completion));
 
     std::unique_lock<std::mutex> lock(completion->mutex);
-    if (!completion->signal.wait_for(lock, kRefreshTimeout,
+    if (!completion->signal.wait_for(lock, refresh_timeout_,
                                      [&completion] { return completion->done; })) {
       return core::ErrorCode::timeout;
     }
@@ -752,48 +1026,34 @@ class MediaFlowPlayer::Impl {
   // ---- 工具 ------------------------------------------------------------
 
   void sync_clock(const core::TransportSnapshot& state, Clock::time_point at = Clock::now()) {
+    if (!session_) {
+      return;
+    }
     const bool is_running = state.state == core::TransportState::playing;
-    media_clock_.update(state.playhead, state.speed, state.epoch, is_running, at);
-    if (graph_ != nullptr && graph_->audio() != nullptr) {
-      audio_clock_.reset_anchor(state.playhead, state.speed, state.epoch, is_running,
-                                graph_->audio()->format().sample_rate);
+    session_->media_clock.update(state.playhead, state.speed, state.epoch, is_running, at);
+    if (session_->graph != nullptr && session_->graph->audio() != nullptr) {
+      session_->audio_clock.reset_anchor(state.playhead, state.speed, state.epoch, is_running,
+                                         session_->graph->audio()->format().sample_rate);
     }
   }
 
   void notify_sink_clock_changed() noexcept {
-    if (graph_ != nullptr && graph_->video().sink() != nullptr) {
-      graph_->video().sink()->notify_clock_changed();
+    if (session_ && session_->graph != nullptr && session_->graph->video().sink() != nullptr) {
+      session_->graph->video().sink()->notify_clock_changed();
     }
-  }
-
-  void abort_sink() noexcept {
-    if (graph_ != nullptr && graph_->video().sink() != nullptr) {
-      graph_->video().sink()->abort();
-    }
-  }
-
-  void request_refill() noexcept {
-    {
-      std::lock_guard<std::mutex> lock(command_mutex_);
-      if (quit_) {
-        return;
-      }
-      refill_requested_ = true;
-    }
-    command_signal_.notify_all();
   }
 
   Status sync_epoch(std::uint64_t epoch, std::chrono::nanoseconds target) {
-    return graph_->barrier().run(epoch, target);
+    return session_->graph->barrier().run(epoch, target);
   }
 
   std::uint64_t frame_index(std::chrono::nanoseconds timeline_ts) const {
-    const std::chrono::nanoseconds interval = runtime_.clock.frame_interval();
+    const std::chrono::nanoseconds interval = runtime_->clock.frame_interval();
     return static_cast<std::uint64_t>(timeline_ts.count() / interval.count());
   }
 
   std::uint64_t playback_index(std::chrono::nanoseconds position) const {
-    const std::chrono::nanoseconds interval = runtime_.clock.frame_interval();
+    const std::chrono::nanoseconds interval = runtime_->clock.frame_interval();
     if (position <= std::chrono::nanoseconds::zero() ||
         interval <= std::chrono::nanoseconds::zero()) {
       return 0;
@@ -803,102 +1063,45 @@ class MediaFlowPlayer::Impl {
     return static_cast<std::uint64_t>(std::llround(frames));
   }
 
-  bool wait_active() {
-    std::unique_lock<std::mutex> lock(active_mutex_);
-    return active_signal_.wait_for(lock, kDrainTimeout, [this] { return active_ == 0; });
-  }
-
   void publish() {
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     published_ = state;
   }
 
-  void shutdown() {
-    {
-      std::lock_guard<std::mutex> lock(command_mutex_);
-      quit_ = true;
-      for (const std::shared_ptr<Command>& pending : commands_) {
-        {
-          std::lock_guard<std::mutex> pending_lock(pending->mutex);
-          pending->status = core::ErrorCode::shutting_down;
-          pending->done = true;
-        }
-        pending->signal.notify_all();
-      }
-      commands_.clear();
-    }
-    command_signal_.notify_all();
-    if (driver_.joinable()) {
-      driver_.join();
-    }
-
-    // 排空顺序：停音频设备 -> 停泵 -> 失效代次唤醒汇点 -> 等音视频在途归零 -> 关准入 -> 拆图 -> 关设备。
-    stop_audio_output();
-    pump_.stop();
-    const core::TransportSnapshot stopped = core::sync_wait(transport_.stop(admission_));
-    sync_clock(stopped);
-    abort_sink();
-    wait_audio_idle();
-    wait_active();
-    admission_.close();
-    admission_.wait_for_drain(kDrainTimeout);
-    if (surface_ != nullptr) {
-      surface_->on_flow_destroy();
-    }
-    graph_->shutdown();
-    graph_.reset();
-    if (audio_device_open_ && audio_output_ != nullptr) {
-      audio_output_->close();
-      audio_device_open_ = false;
-    }
-    surface_ = nullptr;
-  }
-
-  EditorRuntime& runtime_;
-  VideoSurface* surface_;
+  std::shared_ptr<EditorRuntime> runtime_;
+  std::shared_ptr<VideoSurface> surface_owner_;
+  std::shared_ptr<hal::IAudioOutput> audio_output_owner_;
   hal::IAudioOutput* audio_output_ = nullptr;
   bool audio_device_open_ = false;
   bool audio_started_ = false;
   std::int64_t audio_next_sample_ = 0;
 
+  std::chrono::milliseconds drain_timeout_{kDefaultDrainTimeout};
+  std::chrono::milliseconds refresh_timeout_{kDefaultRefreshTimeout};
+  bool shut_down_ = false;
+  Status shutdown_status_{};
+
   PlayerContent content_;
-  std::unique_ptr<PlayerGraph> graph_;
+  std::shared_ptr<ControlChannel> control_;
+  std::shared_ptr<PlayerSession> session_;
   core::TokenAdmission admission_;
   core::Transport transport_;
-  core::WallMediaClock media_clock_;
-  core::AudioMediaClock audio_clock_;
   core::TokenPump pump_;
 
   std::thread driver_;
   std::atomic<std::thread::id> driver_id_{};
   bool playing_ = false;
   bool has_suspended_session_ = false;
-  bool refill_requested_ = false;
   Clock::time_point next_tick_{};
   std::chrono::nanoseconds normal_drop_threshold_{0};
-  std::atomic<std::size_t> consecutive_skipped_{0};
   std::atomic<float> master_volume_{1.0F};
   std::atomic<bool> master_muted_{false};
-  std::atomic<bool> failed_{false};
   std::atomic<bool> loop_{false};
   std::atomic<std::int64_t> duration_ns_{0};
 
-  std::mutex command_mutex_;
-  std::condition_variable command_signal_;
-  std::deque<std::shared_ptr<Command>> commands_;
-  bool quit_ = false;
-
   mutable std::mutex snapshot_mutex_;
   core::TransportSnapshot published_;
-
-  std::mutex active_mutex_;
-  std::condition_variable active_signal_;
-  std::size_t active_ = 0;
-
-  std::mutex audio_mutex_;
-  std::condition_variable audio_signal_;
-  bool audio_in_flight_ = false;
 };
 
 MediaFlowPlayer::MediaFlowPlayer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -924,10 +1127,16 @@ core::Status MediaFlowPlayer::rebuild(PlayerContent content) {
   return impl_->rebuild(std::move(content));
 }
 
+core::Status MediaFlowPlayer::shutdown() { return impl_->shutdown(); }
+
 core::Expected<std::unique_ptr<MediaFlowPlayer>> MediaFlowPlayer::create(
-    EditorRuntime& runtime, VideoSurface& surface, PlayerContent content,
-    hal::IAudioOutput* audio_output) {
-  auto impl = std::make_unique<Impl>(runtime, surface, std::move(content), audio_output);
+    std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface, PlayerContent content,
+    hal::IAudioOutput* audio_output, std::shared_ptr<VideoSurface> surface_owner,
+    std::shared_ptr<hal::IAudioOutput> audio_output_owner,
+    std::chrono::milliseconds drain_timeout, std::chrono::milliseconds refresh_timeout) {
+  auto impl = std::make_unique<Impl>(std::move(runtime), surface, std::move(content), audio_output,
+                                     std::move(surface_owner), std::move(audio_output_owner),
+                                     drain_timeout, refresh_timeout);
   if (const core::Status initialized = impl->initialize(); !initialized.ok()) {
     return initialized.error();
   }

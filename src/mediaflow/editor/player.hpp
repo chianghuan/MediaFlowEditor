@@ -54,11 +54,18 @@ class MediaFlowPlayer {
 
   // 由编辑器在绑定输出面时调用：编译首张图并启动驱动线程。
   static core::Expected<std::unique_ptr<MediaFlowPlayer>> create(
-      EditorRuntime& runtime, VideoSurface& surface, PlayerContent content,
-      hal::IAudioOutput* audio_output = nullptr);
+      std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface, PlayerContent content,
+      hal::IAudioOutput* audio_output = nullptr,
+      std::shared_ptr<VideoSurface> surface_owner = nullptr,
+      std::shared_ptr<hal::IAudioOutput> audio_output_owner = nullptr,
+      std::chrono::milliseconds drain_timeout = std::chrono::milliseconds{2000},
+      std::chrono::milliseconds refresh_timeout = std::chrono::milliseconds{2000});
 
   // 由编辑器在停止态下按新草稿增量重建；失败时保持旧内容。
   core::Status rebuild(PlayerContent content);
+
+  // 由编辑器在 detach_surface 时显式调用，返回是否同步排空完成（超时兜底转交后台时返回 timeout）。
+  core::Status shutdown();
 
   std::unique_ptr<Impl> impl_;
 };

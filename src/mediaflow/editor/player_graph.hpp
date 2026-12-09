@@ -21,6 +21,7 @@ class PlayerGraph {
   PlayerGraph& operator=(const PlayerGraph&) = delete;
 
   core::VideoFlowUpdateResult compile(const PlayerContent& content);
+  void abort_in_flight(bool permanent = false) noexcept;
   void shutdown() noexcept;
 
   VideoFlow& video() noexcept { return video_; }

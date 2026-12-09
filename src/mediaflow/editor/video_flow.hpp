@@ -69,6 +69,10 @@ class VideoFlow final : public FlowEpochParticipant {
   // 控制面停止请求后调用；先拆阶段并收束预读 IO，再关闭各轨独占 Reader，可重复调用。
   void shutdown() noexcept;
 
+  // 主动打断全链路在途阻塞读与预读等待（可跨线程调用）；
+  // permanent=true 时一并永久中止预览汇点（仅用于停机拆除，运行期 Seek 传 false）。
+  void abort_in_flight(bool permanent = false) noexcept;
+
   core::VideoFlow& flow() noexcept { return compiler_->flow(); }
   core::PreviewSinkStage* sink() const noexcept { return sink_; }
 

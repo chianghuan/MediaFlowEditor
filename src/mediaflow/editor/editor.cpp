@@ -44,7 +44,7 @@ class PathRecordingOpener final : public draft::AssetOpener {
 }  // namespace
 
 MediaFlowEditor::MediaFlowEditor(EditorConfig config)
-    : config_(std::move(config)), runtime_(std::make_unique<EditorRuntime>(config_.output_fps)) {}
+    : config_(std::move(config)), runtime_(std::make_shared<EditorRuntime>(config_.output_fps)) {}
 
 Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig config) {
   if (config.asset_opener == nullptr || config.output_fps == 0) {
@@ -54,7 +54,7 @@ Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig 
   return editor;
 }
 
-MediaFlowEditor::~MediaFlowEditor() { detach_surface(); }
+MediaFlowEditor::~MediaFlowEditor() { static_cast<void>(detach_surface()); }
 
 Status MediaFlowEditor::load(std::string_view json) {
   draft::PathResolver paths(config_.resource_root);
@@ -113,8 +113,30 @@ Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput*
     return ErrorCode::invalid_argument;
   }
 
-  Expected<std::unique_ptr<MediaFlowPlayer>> created =
-      MediaFlowPlayer::create(*runtime_, surface, content_, audio_output);
+  Expected<std::unique_ptr<MediaFlowPlayer>> created = MediaFlowPlayer::create(
+      runtime_, surface, content_, audio_output, nullptr, nullptr, config_.drain_timeout,
+      config_.refresh_timeout);
+  if (!created) {
+    return created.error();
+  }
+  player_ = std::move(created).value();
+  return {};
+}
+
+Status MediaFlowEditor::attach_surface(std::shared_ptr<VideoSurface> surface,
+                                       std::shared_ptr<hal::IAudioOutput> audio_output) {
+  if (!loaded_) {
+    return ErrorCode::not_ready;
+  }
+  if (player_ != nullptr || surface == nullptr) {
+    return ErrorCode::invalid_argument;
+  }
+
+  VideoSurface& surface_ref = *surface;
+  hal::IAudioOutput* audio_ptr = audio_output.get();
+  Expected<std::unique_ptr<MediaFlowPlayer>> created = MediaFlowPlayer::create(
+      runtime_, surface_ref, content_, audio_ptr, std::move(surface), std::move(audio_output),
+      config_.drain_timeout, config_.refresh_timeout);
   if (!created) {
     return created.error();
   }
@@ -126,9 +148,10 @@ Status MediaFlowEditor::detach_surface() {
   if (player_ == nullptr) {
     return {};
   }
-  // Impl 析构按固定顺序停驱动、排空、回调输出面并销毁图。
+  // 先显式执行安全停机并取回排空结果（超时转交后台收尸时返回 timeout），再释放面板对象。
+  const Status status = player_->shutdown();
   player_.reset();
-  return {};
+  return status;
 }
 
 }  // namespace mediaflow::editor

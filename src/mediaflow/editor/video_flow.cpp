@@ -63,6 +63,8 @@ class TrackVideoPacketSource final : public pipeline::IEncodedPacketSource {
 
   void abort_in_flight() noexcept { reader_.set_abort(true); }
 
+  void clear_abort() noexcept { reader_.set_abort(false); }
+
   core::Status reposition(std::uint64_t epoch, std::chrono::nanoseconds target) {
     std::lock_guard<std::mutex> lock(mutex_);
     reader_.set_abort(false);
@@ -159,6 +161,20 @@ VideoFlow::VideoFlow(EditorRuntime& runtime, VideoSurface& surface)
 
 VideoFlow::~VideoFlow() { shutdown(); }
 
+void VideoFlow::abort_in_flight(bool permanent) noexcept {
+  if (permanent && sink_ != nullptr) {
+    sink_->abort();
+  }
+  for (auto& [track, state] : tracks_) {
+    if (state.packets != nullptr) {
+      state.packets->abort_in_flight();
+    }
+    if (state.demux != nullptr) {
+      state.demux->abort();
+    }
+  }
+}
+
 void VideoFlow::shutdown() noexcept {
   if (sink_ != nullptr) {
     sink_->abort();
@@ -215,7 +231,16 @@ core::Status VideoFlow::reset_local(std::uint64_t epoch, std::chrono::nanosecond
   return {};
 }
 
-void VideoFlow::resume(std::uint64_t /*epoch*/) {}
+void VideoFlow::resume(std::uint64_t /*epoch*/) {
+  for (auto& [track, state] : tracks_) {
+    if (state.packets != nullptr) {
+      state.packets->clear_abort();
+    }
+    if (state.demux != nullptr) {
+      state.demux->clear_abort();
+    }
+  }
+}
 
 core::Status VideoFlow::position_sources(std::uint64_t epoch, std::chrono::nanoseconds target) {
   // 每条活动视频轨定位自己独占的 Reader，即使多轨引用同一文件的不同时间点也互不覆盖。

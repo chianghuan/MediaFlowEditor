@@ -41,6 +41,10 @@ struct EditorConfig {
   draft::AssetOpener* asset_opener = nullptr;
   // 输出帧率：token 时钟与解码帧率声明的名义值。
   std::uint32_t output_fps = 30;
+  // 停播、Seek、重建与析构时的在途排空超时上限；<= 0 时回落到默认值 2000ms。
+  std::chrono::milliseconds drain_timeout{2000};
+  // 暂停态单帧刷新的等待超时上限；<= 0 时回落到默认值 2000ms。
+  std::chrono::milliseconds refresh_timeout{2000};
 };
 
 class MediaFlowEditor {
@@ -76,7 +80,13 @@ class MediaFlowEditor {
   // 输出面与音频输出设备必须比编辑器（进而比播放器）存活更久。
   core::Status attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr);
 
-  // 停止驱动、等待在途工作、调用输出面拆除回调并销毁图。未绑定时为空操作。
+  // 共享所有权重载：当停机排空因极端驱动卡死超时转交后台回收时，同时保活输出面与音频设备，
+  // 直到在途协程彻底退出后再安全析构，宿主无需等待即可释放自身引用。
+  core::Status attach_surface(std::shared_ptr<VideoSurface> surface,
+                              std::shared_ptr<hal::IAudioOutput> audio_output = nullptr);
+
+  // 停止驱动、全链路打断并等待在途工作归零、调用输出面拆除回调并销毁图。未绑定时为空操作。
+  // 若排空超时，会转交独立后台线程等待在途协程彻底退出后再安全拆除，并返回 ErrorCode::timeout。
   core::Status detach_surface();
 
   bool surface_attached() const noexcept { return player_ != nullptr; }
@@ -99,7 +109,8 @@ class MediaFlowEditor {
   explicit MediaFlowEditor(EditorConfig config);
 
   EditorConfig config_;
-  std::unique_ptr<EditorRuntime> runtime_;
+  // 使用 shared_ptr：停机排空若遇到极端卡死转交后台回收，可保证线程池与执行器活到最后一个在途协程退出。
+  std::shared_ptr<EditorRuntime> runtime_;
   PlayerContent content_;
   std::vector<std::string> warnings_;
   std::vector<core::TrackId> track_order_;

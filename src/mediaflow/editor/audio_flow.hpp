@@ -48,6 +48,9 @@ class AudioFlow final : public FlowEpochParticipant {
 
   void shutdown() noexcept;
 
+  // 主动打断各音频轨独占 Reader 上的阻塞 IO（可跨线程调用）。
+  void abort_in_flight() noexcept;
+
   core::AudioFlowGraph& flow() noexcept { return compiler_->flow(); }
   core::AudioFormat format() const noexcept { return config_.output_format; }
   bool has_tracks() const noexcept { return !tracks_.empty(); }

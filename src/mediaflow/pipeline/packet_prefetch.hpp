@@ -63,6 +63,13 @@ class PacketPrefetcher {
   // 不调用 source（定位由 SourceGate 完成）。
   void restart();
 
+  // 主动打断预读并立即唤醒挂起在 next() 上的消费端协程（使其返回 cancelled）。
+  // 可跨线程调用；后续 restart/seek/flush/clear_abort 会解除打断状态。
+  void abort() noexcept;
+
+  // 解除由 abort() 置位的打断状态（供新代次恢复时使用）。
+  void clear_abort() noexcept;
+
   std::size_t cached() const noexcept;
   std::size_t in_flight() const noexcept;
 

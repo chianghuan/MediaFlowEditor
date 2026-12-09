@@ -76,6 +76,12 @@ class DemuxStage {
   // 清空预读与范围尾部计数，不移动源、不改变段号。
   void reset() noexcept;
 
+  // 主动打断预读器并立即唤醒挂起在 next() 上的消费端协程。可跨线程调用。
+  void abort() noexcept;
+
+  // 解除打断状态（供新代次恢复时调用）。
+  void clear_abort() noexcept;
+
   bool exhausted() const noexcept { return exhausted_; }
   std::uint64_t segment() const noexcept { return segment_; }
   std::size_t pending_lookahead() const noexcept { return lookahead_.size(); }

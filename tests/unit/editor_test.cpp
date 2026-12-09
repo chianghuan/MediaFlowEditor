@@ -1,8 +1,12 @@
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -602,4 +606,273 @@ TEST(EditorPlayer, TwoTracksShareSource) {
   ASSERT_TRUE(player.stop().ok());
   EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(0));
   EXPECT_TRUE(editor.detach_surface().ok());
+}
+
+namespace {
+
+// 可控阻塞闸门：模拟极端卡死的渲染器/驱动，用于验证停机排空超时不会强拆 UAF。
+struct RenderBlockGate {
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool armed = false;
+  bool entered = false;
+  bool released = false;
+  std::atomic<std::size_t> on_flow_destroy_calls{0};
+  std::atomic<bool> surface_alive{false};
+  std::mutex destruct_mutex;
+  std::condition_variable destruct_cv;
+  bool surface_destructed = false;
+
+  void arm() {
+    std::lock_guard<std::mutex> lock(mutex);
+    armed = true;
+    entered = false;
+    released = false;
+  }
+
+  void block_if_armed() {
+    std::unique_lock<std::mutex> lock(mutex);
+    if (!armed) {
+      return;
+    }
+    entered = true;
+    cv.notify_all();
+    cv.wait(lock, [this] { return released; });
+  }
+
+  bool wait_entered(std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return cv.wait_for(lock, timeout, [this] { return entered; });
+  }
+
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      armed = false;
+      released = true;
+    }
+    cv.notify_all();
+  }
+
+  void mark_surface_destructed() {
+    surface_alive.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(destruct_mutex);
+      surface_destructed = true;
+    }
+    destruct_cv.notify_all();
+  }
+
+  bool wait_surface_destructed(std::chrono::milliseconds timeout = std::chrono::seconds(3)) {
+    std::unique_lock<std::mutex> lock(destruct_mutex);
+    return destruct_cv.wait_for(lock, timeout, [this] { return surface_destructed; });
+  }
+};
+
+class BlockingRenderer final : public mediaflow::hal::IRenderer {
+ public:
+  explicit BlockingRenderer(std::shared_ptr<RenderBlockGate> gate) : gate_(std::move(gate)) {}
+
+  mediaflow::hal::RendererCapabilities query_capabilities() const noexcept override {
+    return inner_.query_capabilities();
+  }
+
+  Status configure(const mediaflow::hal::RendererConfig& config) override {
+    return inner_.configure(config);
+  }
+
+  mediaflow::core::Task<Expected<mediaflow::hal::RenderResult>> render(
+      const mediaflow::hal::RenderRequest& request,
+      const mediaflow::core::VideoToken& token) override {
+    gate_->block_if_armed();
+    co_return co_await inner_.render(request, token);
+  }
+
+  std::chrono::nanoseconds latency() const noexcept override { return inner_.latency(); }
+  mediaflow::hal::IGpuContext& context() noexcept override { return inner_.context(); }
+
+ private:
+  std::shared_ptr<RenderBlockGate> gate_;
+  CpuTestRenderer inner_;
+};
+
+class BlockingSurface final : public VideoSurface {
+ public:
+  explicit BlockingSurface(std::shared_ptr<RenderBlockGate> gate)
+      : gate_(std::move(gate)), renderer_(gate_) {
+    gate_->surface_alive.store(true, std::memory_order_release);
+  }
+
+  ~BlockingSurface() override { gate_->mark_surface_destructed(); }
+
+  Status present(const mediaflow::core::VideoToken&, const mediaflow::core::FrameRef&) override {
+    presented_.fetch_add(1, std::memory_order_relaxed);
+    return {};
+  }
+
+  SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
+  mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
+
+  void on_flow_destroy() noexcept override {
+    gate_->on_flow_destroy_calls.fetch_add(1, std::memory_order_acq_rel);
+  }
+
+  std::size_t presented() const noexcept { return presented_.load(std::memory_order_relaxed); }
+
+ private:
+  std::shared_ptr<RenderBlockGate> gate_;
+  BlockingRenderer renderer_;
+  std::atomic<std::size_t> presented_{0};
+};
+
+std::optional<std::filesystem::path> resolve_repo_media() {
+  if (const char* env = media_path(); env != nullptr && std::filesystem::exists(env)) {
+    return std::filesystem::path(env);
+  }
+  const std::filesystem::path candidates[] = {
+      std::filesystem::path("tests/data/media/clip-a.mp4"),
+      std::filesystem::path("../tests/data/media/clip-a.mp4"),
+      std::filesystem::path("../../tests/data/media/clip-a.mp4"),
+  };
+  for (const auto& candidate : candidates) {
+    if (std::filesystem::exists(candidate)) {
+      return std::filesystem::absolute(candidate);
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+TEST(EditorPlayer, DetachTimeoutReapsSafelyOnBlockedRender) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  auto gate = std::make_shared<RenderBlockGate>();
+  auto surface = std::make_shared<BlockingSurface>(gate);
+
+  FakeOpener opener;
+  EditorConfig config;
+  config.resource_root = std::string(root_utf8.begin(), root_utf8.end());
+  config.asset_opener = &opener;
+  config.output_fps = 30;
+  config.drain_timeout = std::chrono::milliseconds(80);
+  config.refresh_timeout = std::chrono::milliseconds(80);
+
+  auto created = MediaFlowEditor::create(config);
+  ASSERT_TRUE(created.has_value());
+  std::unique_ptr<MediaFlowEditor> editor = std::move(created).value();
+  ASSERT_TRUE(editor->load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+  ASSERT_TRUE(editor->attach_surface(surface).ok());
+
+  gate->arm();
+  ASSERT_TRUE(editor->player().play().ok());
+  ASSERT_TRUE(gate->wait_entered());
+
+  // 渲染器卡死超过 drain_timeout：detach_surface 必须快速返回 timeout，
+  // 且绝不能在在途协程尚未退出前调用 on_flow_destroy 强拆图。
+  const Status detached = editor->detach_surface();
+  EXPECT_TRUE(detached.error() == ErrorCode::timeout);
+  EXPECT_FALSE(editor->surface_attached());
+  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{0});
+
+  // 宿主立即释放编辑器与输出面的强引用：后台收尸线程应继续保活直到渲染线程返回。
+  editor.reset();
+  surface.reset();
+  EXPECT_TRUE(gate->surface_alive.load(std::memory_order_acquire));
+
+  // 放行卡死的渲染器：后台收尸线程在在途归零后安全执行 on_flow_destroy 并析构输出面。
+  gate->release();
+  ASSERT_TRUE(gate->wait_surface_destructed());
+  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
+}
+
+TEST(EditorPlayer, RefreshFrameTimeoutTrackedAndReapedSafely) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  auto gate = std::make_shared<RenderBlockGate>();
+  auto surface = std::make_shared<BlockingSurface>(gate);
+
+  FakeOpener opener;
+  EditorConfig config;
+  config.resource_root = std::string(root_utf8.begin(), root_utf8.end());
+  config.asset_opener = &opener;
+  config.output_fps = 30;
+  config.drain_timeout = std::chrono::milliseconds(80);
+  config.refresh_timeout = std::chrono::milliseconds(80);
+
+  auto created = MediaFlowEditor::create(config);
+  ASSERT_TRUE(created.has_value());
+  std::unique_ptr<MediaFlowEditor> editor = std::move(created).value();
+  ASSERT_TRUE(editor->load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+  ASSERT_TRUE(editor->attach_surface(surface).ok());
+
+  // 先进入暂停态，再武装阻塞闸门触发暂停态 seek 的单帧刷新（run_refresh）。
+  ASSERT_TRUE(editor->player().play().ok());
+  ASSERT_TRUE(editor->player().pause().ok());
+
+  gate->arm();
+  const Status sought = editor->player().seek(std::chrono::milliseconds(500));
+  EXPECT_TRUE(sought.error() == ErrorCode::timeout);
+  ASSERT_TRUE(gate->wait_entered());
+
+  // run_refresh 已纳入统一在途计数：立刻 detach 不得 0ms 强拆，而是超时转交后台收尸。
+  const Status detached = editor->detach_surface();
+  EXPECT_TRUE(detached.error() == ErrorCode::timeout);
+  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{0});
+
+  editor.reset();
+  surface.reset();
+  EXPECT_TRUE(gate->surface_alive.load(std::memory_order_acquire));
+
+  gate->release();
+  ASSERT_TRUE(gate->wait_surface_destructed());
+  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
+}
+
+TEST(EditorPlayer, SeekAndRebuildFailWithTimeoutWhenDrainBlocked) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  auto gate = std::make_shared<RenderBlockGate>();
+  auto surface = std::make_shared<BlockingSurface>(gate);
+
+  FakeOpener opener;
+  EditorConfig config;
+  config.resource_root = std::string(root_utf8.begin(), root_utf8.end());
+  config.asset_opener = &opener;
+  config.output_fps = 30;
+  config.drain_timeout = std::chrono::milliseconds(80);
+  config.refresh_timeout = std::chrono::milliseconds(80);
+
+  auto created = MediaFlowEditor::create(config);
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+
+  gate->arm();
+  ASSERT_TRUE(editor.player().play().ok());
+  ASSERT_TRUE(gate->wait_entered());
+
+  // 在途帧卡死时，seek 必须返回 timeout 而不得在旧协程活着时操作底层 Reader。
+  EXPECT_TRUE(editor.player().seek(std::chrono::milliseconds(300)).error() == ErrorCode::timeout);
+
+  // 同理，load 触发 do_rebuild 排空超时时必须拒绝重建并保持旧草稿画布不变。
+  EXPECT_TRUE(editor.load(kEmptyDraftWide).error() == ErrorCode::timeout);
+  EXPECT_EQ(editor.canvas_width(), std::uint32_t{320});
+
+  // 放行旧帧后，重建与正常同步拆除全部恢复成功。
+  gate->release();
+  ASSERT_TRUE(editor.load(kEmptyDraftWide).ok());
+  EXPECT_EQ(editor.canvas_width(), std::uint32_t{800});
+  EXPECT_TRUE(editor.detach_surface().ok());
+  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
 }

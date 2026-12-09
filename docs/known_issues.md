@@ -8,7 +8,7 @@
 
 | 编号 | 优先级 | 模块 | 问题简述 | 当前状态 |
 | :--- | :--- | :--- | :--- | :--- |
-| `ISSUE-01` | 🔴 P0 | `editor/player` | 停机/刷新超时后强拆图与在途协程裸引用 UAF 风险 | 待讨论 |
+| `ISSUE-01` | 🔴 P0 | `editor/player` | 停机/刷新超时后强拆图与在途协程裸引用 UAF 风险 | ✅ 已解决 |
 | `ISSUE-02` | 🔴 P0 | `pipeline/packet_prefetch` | 取消打断 IO 后消费端可能挂死，且 `read_once` 未先判 `stopped` | 待讨论 |
 | `ISSUE-03` | 🔴 P0 | `pipeline/video_decode` | 视频倒放无界帧缓存（移动端 OOM）与分层 B 帧跳包/首包 PTS 风险 | 待讨论 |
 | `ISSUE-04` | 🔴 P0 | `editor/player` | `AudioMediaClock` 尚未在播放期正式接管视频主时钟（AV Sync 切入点） | 待讨论 |
@@ -32,12 +32,20 @@
 
 ### `ISSUE-01`（🔴 P0）：`MediaFlowPlayer` 超时强拆 UAF 风险
 
-- **涉及文件**：[player.cpp](../src/mediaflow/editor/player.cpp)
+- **涉及文件**：[player.cpp](../src/mediaflow/editor/player.cpp)、[player.hpp](../src/mediaflow/editor/player.hpp)、[player_graph.hpp](../src/mediaflow/editor/player_graph.hpp)、[video_flow.hpp](../src/mediaflow/editor/video_flow.hpp)、[audio_flow.hpp](../src/mediaflow/editor/audio_flow.hpp)、[editor.cpp](../src/mediaflow/editor/editor.cpp)
 - **问题描述**：
-  1. `shutdown()` 中 `wait_active()` / `wait_audio_idle()` 最多等待 `kDrainTimeout`（2000ms），但**不检查返回值**；如果某个在途解码或 IO 任务超过 2s 未退出，代码会继续执行 `graph_.reset()` 并析构 `Impl`，而在途 `run_token` / `run_audio_block` 仍持有 `Flow&` 与 `Impl&` 裸引用，触发 Use-After-Free。
-  2. `refresh_frame()` 派发的 `run_refresh` 协程未纳入 `active_` 计数，一旦 `refresh_frame()` 超时返回后播放器立即析构，也会触发 UAF。
-- **方案讨论**：_待讨论_
-- **决议与状态**：`待讨论`
+  1. `shutdown()` 中 `wait_active()` / `wait_audio_idle()` 最多等待 `kDrainTimeout`（2000ms），但**不检查返回值**；如果某个在途解码或 IO 任务超过 2s 未退出，代码会继续执行 `graph_.reset()` 并析构 `Impl`，而在途 `run_token` / `run_audio_block` 仍持有 `Flow&`、`Impl&` 与 `&media_clock_` 裸引用/裸指针，触发 Use-After-Free。
+  2. `refresh_frame()` 派发的 `run_refresh` 协程未纳入 `active_` 计数，一旦 `refresh_frame()` 超时返回后播放器立即析构，会在 0ms 强拆并触发 UAF。
+  3. `do_seek()` / `do_rebuild()` 同样丢弃排空等待的返回值，超时后继续 `sync_epoch()` 或 `graph_->compile()`，会与旧协程并发读写 FFmpeg 上下文或就地销毁 Stage。
+- **方案讨论**：
+  1. **统一在途计数（RAII `InFlightGuard`）**：把 `run_token`、`run_refresh`、`run_audio_block` 全部纳入同一个 RAII 在途守卫计数，彻底消灭未计数的“幽灵协程”。
+  2. **全链路主动打断**：在停播/析构/Seek 排空前，依次执行停音频设备、停泵、`transport_.stop(admission_)`（递增 epoch + 触发 `CancelView`）、`PreviewSinkStage::abort()`，并新增 `PlayerGraph::abort_in_flight()` → `VideoFlow::abort_in_flight()`（打断所有轨的 `MultiStreamReader::abort_io()` 与 `DemuxStage`/预取器）与 `AudioFlow::abort_in_flight()`（打断音频 `MultiStreamReader::abort_io()`），让绝大多数卡在 IO/等待的协程在毫秒级退栈。
+  3. **运行期严格判超时**：`do_seek()` / `do_rebuild()` / `do_stop()` / `do_play()` 复卷路径检查排空返回值，超时直接返回 `ErrorCode::timeout`，绝不带病操作底层 Reader 或销毁重建图。
+  4. **所有权保活 + 极端卡死后台托管兜底（Reaper）**：
+     - 将图与播放会话核心状态（`PlayerSession`：`graph_`、`media_clock_`、`audio_clock_`、在途计数与信号、以及对 `EditorRuntime` / `VideoSurface` / `IAudioOutput` 的保活引用）封装为 `std::shared_ptr<PlayerSession>`。
+     - 所有派发出去的无主协程（`run_token`、`run_refresh`、`run_audio_block`）都按值捕获 `std::shared_ptr<PlayerSession>` 与 `InFlightGuard`，物理上杜绝任何裸引用悬垂。
+     - 正常路径 `shutdown()` 在全链路打断后快速同步排空并完成析构；若遇到极端驱动/内核卡死导致排空仍超时，则不强拆、不卡死调用线程，而是将残留的 `std::shared_ptr<PlayerSession>` 移交给外部独立后台收尸线程（独立于 `ThreadPoolExecutor`，避免工作线程自 join 死锁），等在途计数真正归零后再安全执行 `on_flow_destroy()`、`graph_->shutdown()` 与释放。
+- **决议与状态**：`✅ 已解决`（2026-12-10 已落地并通过全量构建与单测：新增 `EditorPlayer.DetachTimeoutReapsSafelyOnBlockedRender`、`EditorPlayer.RefreshFrameTimeoutTrackedAndReapedSafely`、`EditorPlayer.SeekAndRebuildFailWithTimeoutWhenDrainBlocked` 及 `PacketPrefetcher.AbortWakesSuspendedConsumerAndRecoversOnRestart`，全量 478 项单测与真素材套件 100% 通过）
 
 ---
 

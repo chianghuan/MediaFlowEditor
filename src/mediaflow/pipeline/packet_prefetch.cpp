@@ -24,6 +24,7 @@ struct PacketPrefetcher::State {
   bool seeking = false;
   bool eof = false;
   bool stopped = false;
+  bool aborted = false;
   ErrorCode error = ErrorCode::none;
 
   IEncodedPacketSource* source = nullptr;
@@ -64,18 +65,45 @@ void PacketPrefetcher::restart() {
     ++state_->generation;
     state_->cache.clear();
     state_->eof = false;
+    state_->aborted = false;
     state_->error = ErrorCode::none;
     state_->seeking = false;
   }
   arm(state_);
 }
 
-PacketPrefetcher::~PacketPrefetcher() {
+void PacketPrefetcher::abort() noexcept {
+  std::shared_ptr<core::CallbackAwaiter> waiter;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->aborted = true;
+    ++state_->generation;
+    state_->cache.clear();
+    waiter = std::move(state_->waiter);
+  }
+  if (waiter) {
+    waiter->complete();
+  }
+}
+
+void PacketPrefetcher::clear_abort() noexcept {
   std::lock_guard<std::mutex> lock(state_->mutex);
-  state_->stopped = true;
-  ++state_->generation;
-  state_->cache.clear();
-  state_->waiter.reset();
+  state_->aborted = false;
+}
+
+PacketPrefetcher::~PacketPrefetcher() {
+  std::shared_ptr<core::CallbackAwaiter> waiter;
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->stopped = true;
+    state_->aborted = true;
+    ++state_->generation;
+    state_->cache.clear();
+    waiter = std::move(state_->waiter);
+  }
+  if (waiter) {
+    waiter->complete();
+  }
 }
 
 void PacketPrefetcher::arm(const std::shared_ptr<State>& state) {
@@ -84,7 +112,8 @@ void PacketPrefetcher::arm(const std::shared_ptr<State>& state) {
   SourceReadContext context{};
   {
     std::lock_guard<std::mutex> lock(state->mutex);
-    if (state->stopped || state->seeking || state->eof || state->error != ErrorCode::none) {
+    if (state->stopped || state->aborted || state->seeking || state->eof ||
+        state->error != ErrorCode::none) {
       return;
     }
     const std::size_t queued = state->cache.size() + state->in_flight;
@@ -119,7 +148,7 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
     // 完成时双重校验：代次或读取代次变化都说明结果属于旧事务。
     // 旧事务只丢弃结果，不污染新代次缓存；下面仍会唤醒等待者，
     // 让它按新代次重新补位，避免容量 1 时单在途读永久挂起。
-    const bool stale = state->stopped || generation != state->generation ||
+    const bool stale = state->stopped || state->aborted || generation != state->generation ||
                        context.epoch != state->context.epoch;
     // cancelled 表示 barrier 主动打断在途读：不是错误，也不能写入 eof/error；
     // 后续 seek/flush 会重新补位，因此这里不唤醒等待者，避免立刻空转重读。
@@ -157,7 +186,9 @@ core::Task<core::Expected<SourcePacket>> PacketPrefetcher::next() {
     ErrorCode failure = ErrorCode::none;
     {
       std::lock_guard<std::mutex> lock(state_->mutex);
-      if (!state_->cache.empty()) {
+      if (state_->stopped || state_->aborted) {
+        failure = ErrorCode::cancelled;
+      } else if (!state_->cache.empty()) {
         ready.emplace(std::move(state_->cache.front()));
         state_->cache.pop_front();
       } else if (state_->eof) {
@@ -192,6 +223,7 @@ core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timelin
     std::lock_guard<std::mutex> lock(state_->mutex);
     ++state_->generation;
     state_->seeking = true;
+    state_->aborted = false;
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;
@@ -220,6 +252,7 @@ core::Task<core::Status> PacketPrefetcher::flush() {
     std::lock_guard<std::mutex> lock(state_->mutex);
     ++state_->generation;
     state_->seeking = true;
+    state_->aborted = false;
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;

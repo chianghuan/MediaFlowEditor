@@ -136,6 +136,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       // demux 取包/定位可能在 IO 执行器上推进；用 await_on 保证恢复后仍在解码 strand。
       const core::Status sought = co_await core::await_on(executor(), demux_.seek(seek_target));
       if (!sought.ok()) {
+        if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
+          co_return VideoResult::cancelled();
+        }
         co_return VideoResult::failed(StageError::execution_failed);
       }
     }
@@ -203,6 +206,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       probes = 0;
       const core::Status sought = co_await core::await_on(executor(), demux_.seek(source_ts));
       if (!sought.ok()) {
+        if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
+          co_return VideoResult::cancelled();
+        }
         co_return VideoResult::failed(StageError::execution_failed);
       }
       continue;
@@ -231,6 +237,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     core::Expected<SourcePacket> packet =
         co_await core::await_on(executor(), demux_.next());
     if (!packet) {
+      if (packet.error() == ErrorCode::cancelled || token.cancelled()) {
+        co_return VideoResult::cancelled();
+      }
       if (packet.error() == ErrorCode::container_eof) {
         demux_exhausted_ = true;
         reorder_.mark_end();

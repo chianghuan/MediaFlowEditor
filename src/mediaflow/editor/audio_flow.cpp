@@ -592,6 +592,14 @@ AudioFlow::AudioFlow(EditorRuntime& runtime, core::IAudioCommitter& committer,
 
 AudioFlow::~AudioFlow() { shutdown(); }
 
+void AudioFlow::abort_in_flight() noexcept {
+  for (auto& [track, stage] : tracks_) {
+    if (stage != nullptr) {
+      stage->abort_in_flight();
+    }
+  }
+}
+
 void AudioFlow::shutdown() noexcept {
   for (auto& [track, stage] : tracks_) {
     if (stage != nullptr) {

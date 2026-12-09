@@ -26,6 +26,13 @@ PlayerGraph::PlayerGraph(EditorRuntime& runtime, VideoSurface& surface, bool ena
 
 PlayerGraph::~PlayerGraph() { shutdown(); }
 
+void PlayerGraph::abort_in_flight(bool permanent) noexcept {
+  video_.abort_in_flight(permanent);
+  if (audio_ != nullptr) {
+    audio_->abort_in_flight();
+  }
+}
+
 void PlayerGraph::shutdown() noexcept {
   if (audio_ != nullptr) {
     audio_->shutdown();
