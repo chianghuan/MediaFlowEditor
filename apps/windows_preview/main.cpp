@@ -417,16 +417,20 @@ int run_editor(const Options& options) {
     return 5;
   }
 
-  // 键盘播控：Space 播放/续播，P 暂停，S 停止，M 静音开关，←/→ 后退/前进 1s。
+  // 键盘播控：Space 播放/暂停，S 停止并回到开头，R 回到开头，M 静音开关，←/→ 后退/前进 1s。
   bool muted = false;
   surface.set_key_callback([&player, &muted](std::uint32_t key) {
     constexpr std::chrono::seconds kSeekStep{1};
     switch (key) {
       case VK_SPACE:
-        player.play();
+        if (player.snapshot().state == mediaflow::core::TransportState::playing) {
+          player.pause();
+        } else {
+          player.play();
+        }
         break;
-      case 'P':
-        player.pause();
+      case 'R':
+        player.seek(std::chrono::nanoseconds::zero());
         break;
       case 'S':
         player.stop();
@@ -447,7 +451,7 @@ int run_editor(const Options& options) {
         break;
     }
   });
-  std::cout << "键盘播控：Space 播放/续播，P 暂停，S 停止，M 静音开关，←/→ 后退/前进 1s。\n";
+  std::cout << "键盘播控：Space 播放/暂停，S 停止并回到开头，R 回到开头，M 静音开关，←/→ 后退/前进 1s。\n";
 
   const int window_result = surface.run_message_loop();
   const mediaflow::core::TransportSnapshot snapshot = player.snapshot();

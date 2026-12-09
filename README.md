@@ -105,7 +105,7 @@ cmake --build build/preview
 
 全部示例草稿位于 [`tests/data/drafts/`](tests/data/drafts/)（含 `98-missing-asset.json` / `99-invalid-json.json` 等异常校验用例）。
 
-快捷键：`Space` 播放/暂停、`Left/Right` 快退/快进、`R` 回到开头、`M` 静音切换、`Esc` 退出。
+快捷键：`Space` 播放/暂停、`S` 停止并回到开头、`R` 回到开头、`M` 静音切换、`Left/Right` 后退/前进 1s。
 
 ## 开发模式与共建
 
