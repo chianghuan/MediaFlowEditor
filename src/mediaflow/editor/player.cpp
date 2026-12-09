@@ -16,8 +16,7 @@
 
 #include "mediaflow/core/coroutine/detached.hpp"
 #include "mediaflow/core/coroutine/sync_wait.hpp"
-#include "mediaflow/core/runtime/audio_media_clock.hpp"
-#include "mediaflow/core/runtime/media_clock.hpp"
+#include "mediaflow/core/runtime/playback_clock.hpp"
 #include "mediaflow/core/runtime/token_admission.hpp"
 #include "mediaflow/core/runtime/token_pump.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
@@ -105,8 +104,8 @@ struct PlayerSession {
   // Transport 内部持有 EpochSource（CancelView 指向其原子量），放进 PlayerSession
   // 确保超时转交后台回收时所有在途 token 的 CancelView 始终有效。
   core::Transport transport;
-  core::WallMediaClock media_clock;
-  core::AudioMediaClock audio_clock;
+  // 统一自适应主时钟：有真实硬件音频回调时自动由声卡主时钟接管，断流/无音频无缝回落墙钟。
+  core::PlaybackClock clock;
   std::unique_ptr<PlayerGraph> graph;
   std::weak_ptr<ControlChannel> control;
 
@@ -344,6 +343,7 @@ class MediaFlowPlayer::Impl {
         return opened;
       }
       audio_device_open_ = true;
+      audio_channels_ = fmt.channel_count;
     }
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
@@ -466,7 +466,7 @@ class MediaFlowPlayer::Impl {
   }
 
  private:
-  // 音频设备硬件回调（严格无锁、无分配、无协程）：只读 SPSC 环缓并更新音频主时钟。
+  // 音频设备硬件回调（严格无锁、无分配、无协程）：只读 SPSC 环缓并更新主时钟。
   static void audio_fill_callback(void* user, std::span<float> interleaved_out) noexcept {
     auto* self = static_cast<Impl*>(user);
     if (self == nullptr || !self->session_ || self->session_->graph == nullptr ||
@@ -477,10 +477,19 @@ class MediaFlowPlayer::Impl {
     }
     const std::size_t consumed =
         self->session_->graph->audio()->ring()->read_or_silence(interleaved_out);
+    const std::uint32_t channels = self->audio_channels_;
+    const std::size_t requested_frames =
+        channels > 0 ? (interleaved_out.size() / static_cast<std::size_t>(channels)) : 0;
+    // 流尾排空阶段（audio_eos_==true）：环缓读空后补发的静音正把硬件缓冲中最后那段
+    // device_latency 的真声音推出扬声器，按硬件实际拉走帧数推进时钟至时间线终点。
+    const std::size_t clock_frames =
+        self->audio_eos_.load(std::memory_order_acquire)
+            ? std::max(consumed, requested_frames)
+            : consumed;
     const std::chrono::nanoseconds latency =
         self->audio_output_ != nullptr ? self->audio_output_->device_latency()
                                        : std::chrono::nanoseconds::zero();
-    self->session_->audio_clock.on_frames_consumed(consumed, latency);
+    self->session_->clock.on_audio_consumed(clock_frames, latency);
   }
 
   bool audio_enabled() const noexcept {
@@ -602,7 +611,12 @@ class MediaFlowPlayer::Impl {
     }
 
     const Clock::time_point now = Clock::now();
-    const core::TransportSnapshot state = core::sync_wait(transport_.position(now));
+    core::TransportSnapshot state = core::sync_wait(transport_.position(now));
+    // 播放态统一以自适应主时钟（Audio Master / Wall）为准，消除控制面与视频汇点双时钟分裂。
+    const core::MediaClockSnapshot master = session_->clock.snapshot();
+    if (master.running && master.epoch == state.epoch) {
+      state.playhead = std::min(master.playhead, content_.duration);
+    }
     if (state.playhead >= content_.duration) {
       finish_session(loop_.load(std::memory_order_relaxed), /*from_failure=*/false);
       publish();
@@ -655,6 +669,7 @@ class MediaFlowPlayer::Impl {
   // ---- 音频预渲染与设备控制 --------------------------------------------
 
   void stop_audio_output() noexcept {
+    audio_eos_.store(false, std::memory_order_release);
     if (audio_started_ && audio_output_ != nullptr) {
       audio_output_->stop();
       audio_started_ = false;
@@ -676,6 +691,7 @@ class MediaFlowPlayer::Impl {
     const core::AudioFormat fmt = audio.format();
     const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
     audio_next_sample_ = core::time_to_sample(state.playhead, fmt.sample_rate);
+    audio_eos_.store(false, std::memory_order_release);
     audio.ring()->reset(state.epoch);
 
     for (std::size_t i = 0; i < kAudioPrerollBlocks; ++i) {
@@ -695,12 +711,18 @@ class MediaFlowPlayer::Impl {
       }
       audio_next_sample_ += frames;
     }
+    audio_eos_.store(audio_next_sample_ >= total_samples, std::memory_order_release);
 
-    session_->audio_clock.reset_anchor(state.playhead, state.speed, state.epoch, true,
-                                       fmt.sample_rate);
+    const Clock::time_point start_at = Clock::now();
+    session_->clock.reset(state.playhead, state.speed, state.epoch, /*running=*/true, start_at,
+                          /*audio_expected=*/true, fmt.sample_rate);
     if (!audio_started_) {
       if (audio_output_->start(&Impl::audio_fill_callback, this).ok()) {
         audio_started_ = true;
+      } else {
+        // 音频设备启动失败时立即切回纯墙钟，不白等启动宽限期。
+        session_->clock.reset(state.playhead, state.speed, state.epoch, /*running=*/true, start_at,
+                              /*audio_expected=*/false, fmt.sample_rate);
       }
     }
   }
@@ -720,6 +742,7 @@ class MediaFlowPlayer::Impl {
     const core::AudioFormat fmt = audio.format();
     const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
     if (audio_next_sample_ >= total_samples) {
+      audio_eos_.store(true, std::memory_order_release);
       return;
     }
     if (audio.ring()->writable_frames() < static_cast<std::size_t>(kAudioBlockFrames)) {
@@ -733,6 +756,9 @@ class MediaFlowPlayer::Impl {
                            master_volume_.load(std::memory_order_relaxed),
                            master_muted_.load(std::memory_order_relaxed));
     audio_next_sample_ += frames;
+    if (audio_next_sample_ >= total_samples) {
+      audio_eos_.store(true, std::memory_order_release);
+    }
 
     InFlightGuard guard(session_, InFlightKind::audio_block);
     core::dispatch_on(runtime_->audio,
@@ -770,17 +796,23 @@ class MediaFlowPlayer::Impl {
 
     const Clock::time_point now = Clock::now();
     const core::TransportSnapshot playing_state = core::sync_wait(transport_.play(now));
-    sync_clock(playing_state, now);
 
     if (has_suspended_session_) {
       has_suspended_session_ = false;
       if (audio_enabled() && !audio_started_) {
-        session_->audio_clock.reset_anchor(playing_state.playhead, playing_state.speed,
-                                           playing_state.epoch, true,
-                                           session_->graph->audio()->format().sample_rate);
+        const core::AudioFormat fmt = session_->graph->audio()->format();
+        const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
+        audio_eos_.store(audio_next_sample_ >= total_samples, std::memory_order_release);
+        session_->clock.reset(playing_state.playhead, playing_state.speed, playing_state.epoch,
+                              /*running=*/true, now, /*audio_expected=*/true, fmt.sample_rate);
         if (audio_output_->start(&Impl::audio_fill_callback, this).ok()) {
           audio_started_ = true;
+        } else {
+          session_->clock.reset(playing_state.playhead, playing_state.speed, playing_state.epoch,
+                                /*running=*/true, now, /*audio_expected=*/false, fmt.sample_rate);
         }
+      } else {
+        sync_clock(playing_state, now, /*audio_expected=*/audio_started_);
       }
       pump_.resume();
       playing_ = true;
@@ -798,12 +830,17 @@ class MediaFlowPlayer::Impl {
     if (!playing_) {
       return {};
     }
+    // 暂停前先采当前权威主时钟播头（含蓝牙延迟扣除），避免暂停瞬间播头跳回墙钟。
+    const core::MediaClockSnapshot master = session_->clock.snapshot();
     stop_audio_output();
     pump_.stop();
     playing_ = false;
     has_suspended_session_ = true;
     const Clock::time_point now = Clock::now();
-    const core::TransportSnapshot state = core::sync_wait(transport_.pause(now));
+    const core::TransportSnapshot state =
+        master.running
+            ? core::sync_wait(transport_.pause_at(std::min(master.playhead, content_.duration)))
+            : core::sync_wait(transport_.pause(now));
     sync_clock(state, now);
     notify_sink_clock_changed();
     return {};
@@ -901,8 +938,11 @@ class MediaFlowPlayer::Impl {
                      Clock::time_point now) {
     session_->consecutive_skipped.store(0, std::memory_order_relaxed);
     has_suspended_session_ = false;
-    sync_clock(state, now);
-    preroll_and_start_audio(state);
+    if (audio_enabled()) {
+      preroll_and_start_audio(state);
+    } else {
+      sync_clock(state, now, /*audio_expected=*/false);
+    }
 
     core::TokenPumpConfig config;
     config.output_kind = core::OutputKind::playback;
@@ -910,7 +950,7 @@ class MediaFlowPlayer::Impl {
     config.epoch = state.epoch;
     config.deadline_budget = std::chrono::nanoseconds{-1};
     config.cancel = transport_.cancel_view();
-    config.media_clock = &session_->media_clock;
+    config.media_clock = &session_->clock;
     config.late_drop_threshold = normal_drop_threshold_;
     config.warmup_fill_all = true;
     config.clip_resolver = [this](std::chrono::nanoseconds timestamp) {
@@ -999,7 +1039,7 @@ class MediaFlowPlayer::Impl {
     token.context.output_kind = core::OutputKind::playback;
     token.context.deadline = {};
     token.context.cancel = transport_.cancel_view();
-    token.context.clock = &session_->media_clock;
+    token.context.clock = &session_->clock;
     token.context.immediate_present = true;
     token.clip_plan = true;
     token.clips = core::resolve_clip_requests(content_.timeline, target);
@@ -1029,16 +1069,18 @@ class MediaFlowPlayer::Impl {
 
   // ---- 工具 ------------------------------------------------------------
 
-  void sync_clock(const core::TransportSnapshot& state, Clock::time_point at = Clock::now()) {
+  void sync_clock(const core::TransportSnapshot& state, Clock::time_point at = Clock::now(),
+                  bool audio_expected = false) {
     if (!session_) {
       return;
     }
     const bool is_running = state.state == core::TransportState::playing;
-    session_->media_clock.update(state.playhead, state.speed, state.epoch, is_running, at);
-    if (session_->graph != nullptr && session_->graph->audio() != nullptr) {
-      session_->audio_clock.reset_anchor(state.playhead, state.speed, state.epoch, is_running,
-                                         session_->graph->audio()->format().sample_rate);
-    }
+    const std::uint32_t rate =
+        (session_->graph != nullptr && session_->graph->audio() != nullptr)
+            ? session_->graph->audio()->format().sample_rate
+            : 0;
+    session_->clock.reset(state.playhead, state.speed, state.epoch, is_running, at,
+                          audio_expected, rate);
   }
 
   void notify_sink_clock_changed() noexcept {
@@ -1068,7 +1110,13 @@ class MediaFlowPlayer::Impl {
   }
 
   void publish() {
-    const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
+    core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
+    if (session_) {
+      const core::MediaClockSnapshot master = session_->clock.snapshot();
+      if (master.running && master.epoch == state.epoch) {
+        state.playhead = std::min(master.playhead, content_.duration);
+      }
+    }
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     published_ = state;
   }
@@ -1079,6 +1127,8 @@ class MediaFlowPlayer::Impl {
   hal::IAudioOutput* audio_output_ = nullptr;
   bool audio_device_open_ = false;
   bool audio_started_ = false;
+  std::uint32_t audio_channels_ = 0;
+  std::atomic<bool> audio_eos_{false};
   std::int64_t audio_next_sample_ = 0;
 
   std::chrono::milliseconds drain_timeout_{kDefaultDrainTimeout};

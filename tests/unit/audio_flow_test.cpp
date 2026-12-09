@@ -16,6 +16,7 @@
 #include "mediaflow/core/runtime/audio_mix_stage.hpp"
 #include "mediaflow/core/runtime/audio_request.hpp"
 #include "mediaflow/core/runtime/audio_sink_stage.hpp"
+#include "mediaflow/core/runtime/playback_clock.hpp"
 #include "mediaflow/core/runtime/spsc_audio_ring.hpp"
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/audio_flow.hpp"
@@ -45,6 +46,9 @@ using mediaflow::core::IAudioCommitter;
 using mediaflow::core::InlineExecutor;
 using mediaflow::core::MediaClockSnapshot;
 using mediaflow::core::OfflineAudioSinkStage;
+using mediaflow::core::PlaybackClock;
+using mediaflow::core::PlaybackClockConfig;
+using mediaflow::core::PlaybackClockMode;
 using mediaflow::core::RealtimeAudioSinkStage;
 using mediaflow::core::SampleRange;
 using mediaflow::core::SourceId;
@@ -634,5 +638,191 @@ TEST(AudioFlow, Draft11ClipCMonoAudioSpeedAndReverse) {
   verify_segment(std::chrono::milliseconds(8500));  // 1.5x 加速倒放
 
   ASSERT_TRUE(player.stop().ok());
+  ASSERT_TRUE(editor.detach_surface().ok());
+}
+
+TEST(PlaybackClock, SwitchesFromStartupGraceToAudioMasterWithBluetoothLatency) {
+  auto fake_now = std::chrono::steady_clock::time_point{std::chrono::seconds(100)};
+  PlaybackClockConfig cfg;
+  cfg.sample_rate = 48000;
+  cfg.audio_startup_grace = std::chrono::milliseconds(80);
+  cfg.audio_stall_threshold = std::chrono::milliseconds(150);
+
+  PlaybackClock clock(cfg, [&]() { return fake_now; });
+  clock.reset(std::chrono::seconds(1), 1.0, /*epoch=*/3, /*running=*/true, fake_now,
+              /*audio_expected=*/true, 48000);
+
+  // 启动宽限期内尚未收到首拍硬件回调：保持在锚点 1.0s 不提前跳跑。
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_starting);
+  fake_now += std::chrono::milliseconds(20);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            std::chrono::nanoseconds(std::chrono::seconds(1)).count());
+
+  // 模拟 200ms 高延迟蓝牙耳机：收到首拍 480 帧（10ms）即切换 Audio Master，播头不倒退。
+  clock.on_audio_consumed(480, std::chrono::milliseconds(200));
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_master);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            std::chrono::nanoseconds(std::chrono::seconds(1)).count());
+
+  // 继续消费 24 拍（累计 25 拍 = 250ms @ 48kHz）：扣除 200ms 蓝牙延迟，播头精确在 1.050s。
+  for (int i = 0; i < 24; ++i) {
+    fake_now += std::chrono::milliseconds(10);
+    clock.on_audio_consumed(480, std::chrono::milliseconds(200));
+  }
+  const MediaClockSnapshot snap = clock.snapshot();
+  EXPECT_EQ(snap.epoch, std::uint64_t{3});
+  EXPECT_TRUE(snap.running);
+  EXPECT_EQ(snap.playhead.count(),
+            std::chrono::nanoseconds(std::chrono::milliseconds(1050)).count());
+}
+
+TEST(PlaybackClock, FallsBackToWallWhenNoAudioCallbacksArrive) {
+  auto fake_now = std::chrono::steady_clock::time_point{std::chrono::seconds(10)};
+  PlaybackClockConfig cfg;
+  cfg.audio_startup_grace = std::chrono::milliseconds(80);
+  PlaybackClock clock(cfg, [&]() { return fake_now; });
+
+  clock.reset(std::chrono::milliseconds(500), 1.0, 1, true, fake_now, /*audio_expected=*/true,
+              48000);
+  fake_now += std::chrono::milliseconds(40);
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_starting);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            std::chrono::nanoseconds(std::chrono::milliseconds(500)).count());
+
+  // 超过启动宽限期仍无硬件回调（如单测 MockAudioOutput）：自动平滑降级到墙钟，不冻屏。
+  fake_now += std::chrono::milliseconds(40);
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_fallback);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            std::chrono::nanoseconds(std::chrono::milliseconds(500)).count());
+
+  fake_now += std::chrono::milliseconds(100);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            std::chrono::nanoseconds(std::chrono::milliseconds(600)).count());
+}
+
+TEST(PlaybackClock, MidPlaybackStallFallsBackSmoothlyAndSeekReentersAudioMaster) {
+  auto fake_now = std::chrono::steady_clock::time_point{std::chrono::seconds(50)};
+  PlaybackClockConfig cfg;
+  cfg.audio_startup_grace = std::chrono::milliseconds(80);
+  cfg.audio_stall_threshold = std::chrono::milliseconds(150);
+  PlaybackClock clock(cfg, [&]() { return fake_now; });
+
+  clock.reset(std::chrono::nanoseconds::zero(), 1.0, 1, true, fake_now, /*audio_expected=*/true,
+              48000);
+
+  // 正常消费 500ms（延迟 20ms）→ 播头 480ms。
+  for (int i = 0; i < 50; ++i) {
+    fake_now += std::chrono::milliseconds(10);
+    clock.on_audio_consumed(480, std::chrono::milliseconds(20));
+  }
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_master);
+  const std::int64_t before_stall = clock.snapshot().playhead.count();
+  EXPECT_EQ(before_stall, std::chrono::nanoseconds(std::chrono::milliseconds(480)).count());
+
+  // 硬件断流 200ms（超过 150ms 停滞阈值）：无缝降级回墙钟，单调不倒退。
+  fake_now += std::chrono::milliseconds(200);
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_fallback);
+  const std::int64_t at_fallback = clock.snapshot().playhead.count();
+  EXPECT_TRUE(at_fallback >= before_stall);
+
+  fake_now += std::chrono::milliseconds(100);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            at_fallback + std::chrono::nanoseconds(std::chrono::milliseconds(100)).count());
+
+  // Seek 重锚到 3.0s（代次 2）：清除降级锁存，新回调到来后重新进入 Audio Master。
+  clock.reset(std::chrono::seconds(3), 1.0, 2, true, fake_now, /*audio_expected=*/true, 48000);
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_starting);
+  fake_now += std::chrono::milliseconds(10);
+  clock.on_audio_consumed(480, std::chrono::milliseconds(0));
+  EXPECT_EQ(clock.mode(), PlaybackClockMode::audio_master);
+  EXPECT_EQ(clock.snapshot().playhead.count(),
+            std::chrono::nanoseconds(std::chrono::milliseconds(3010)).count());
+}
+
+TEST(AudioFlow, PlayerAudioMasterDrainsBluetoothLatencyAtEosAndKeepsClockWhileMuted) {
+  std::filesystem::path clip_c;
+  for (const auto& candidate :
+       {std::filesystem::path("tests/data/media/clip-c.mp4"),
+        std::filesystem::path("../tests/data/media/clip-c.mp4"),
+        std::filesystem::path("../../tests/data/media/clip-c.mp4")}) {
+    if (std::filesystem::exists(candidate)) {
+      clip_c = std::filesystem::absolute(candidate);
+      break;
+    }
+  }
+  ASSERT_FALSE(clip_c.empty());
+
+  const std::u8string root_u8 = clip_c.parent_path().u8string();
+  const std::u8string file_u8 = clip_c.filename().u8string();
+  const std::string root(root_u8.begin(), root_u8.end());
+  const std::string file(file_u8.begin(), file_u8.end());
+
+  // 400ms 短片段 + 200ms 高延迟模拟蓝牙耳机：验证
+  // 1. 静音期间声卡仍按 48kHz 消费静音帧并维持 Audio Master；
+  // 2. 音频预渲染到达 400ms 后（audio_eos_），播头仍扣除 200ms 延迟停在 ~200ms 不提前截断；
+  // 3. 继续拉走最后 200ms 硬件排空静音后，播头精确抵达 400ms 并正常停在片尾。
+  const std::string draft = std::string(R"json({
+    "version": 1,
+    "canvas": {"width": 320, "height": 180},
+    "assets": [{"id": "c", "path": ")json") +
+                            file + R"json("}],
+    "tracks": [
+      {"id": "v1", "kind": "video", "clips": [
+        {"type": "video", "asset": "c", "layer": 0,
+         "timeline": {"start": 0, "end": 400},
+         "source": {"in": 0, "out": 400}}
+      ]}
+    ]
+  })json";
+
+  SimpleOpener opener;
+  DummySurface surface;
+  MockAudioOutput audio_output(std::chrono::milliseconds(200));
+
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(draft).ok());
+  ASSERT_TRUE(editor.attach_surface(surface, &audio_output).ok());
+
+  MediaFlowPlayer& player = editor.player();
+  ASSERT_TRUE(player.play().ok());
+  EXPECT_TRUE(audio_output.running());
+
+  std::vector<float> quantum(960 * 2, 0.0F);
+  // 前 200ms（10 块 × 20ms）有声拉流，随后开启静音继续拉 200ms（覆盖完 400ms 素材）。
+  std::size_t unmuted_nonzero = 0;
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_EQ(audio_output.pull(quantum), std::size_t{0});
+    unmuted_nonzero += count_nonzero(quantum);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  EXPECT_TRUE(unmuted_nonzero > 0);
+
+  ASSERT_TRUE(player.set_mute(true).ok());
+  for (int i = 0; i < 10; ++i) {
+    audio_output.pull(quantum);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+
+  // 此时 400ms 音频样本已全部送进蓝牙硬件缓冲，但蓝牙仍有 200ms 输出延迟：
+  // 主时钟播头应在 ~200ms 附近（绝不得提前撞到 400ms 截断），播放器仍保持 playing。
+  const auto mid_snap = player.snapshot();
+  EXPECT_TRUE(mid_snap.state == mediaflow::core::TransportState::playing);
+  EXPECT_TRUE(mid_snap.playhead < std::chrono::milliseconds(350));
+
+  // 继续拉走最后 200ms 硬件排空缓冲：audio_eos_ 推进时钟穿过 400ms，自然结束并暂停在 400ms。
+  for (int i = 0; i < 15; ++i) {
+    if (player.snapshot().state == mediaflow::core::TransportState::paused) {
+      break;
+    }
+    audio_output.pull(quantum);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  const auto end_snap = player.snapshot();
+  EXPECT_TRUE(end_snap.state == mediaflow::core::TransportState::paused);
+  EXPECT_EQ(end_snap.playhead.count(),
+            std::chrono::nanoseconds(std::chrono::milliseconds(400)).count());
+
   ASSERT_TRUE(editor.detach_surface().ok());
 }

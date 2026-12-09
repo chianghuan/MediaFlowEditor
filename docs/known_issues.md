@@ -11,7 +11,7 @@
 | `ISSUE-01` | 🔴 P0 | `editor/player` | 停机/刷新超时后强拆图与在途协程裸引用 UAF 风险 | ✅ 已解决 |
 | `ISSUE-02` | 🔴 P0 | `pipeline/packet_prefetch` | 取消打断 IO 后消费端可能挂死，且 `read_once` 未先判 `stopped` | ✅ 已解决 |
 | `ISSUE-03` | 🔴 P0 | `pipeline/video_decode` | 视频倒放无界帧缓存（移动端 OOM）与分层 B 帧跳包/首包 PTS 风险 | ✅ 已解决 |
-| `ISSUE-04` | 🔴 P0 | `editor/player` | `AudioMediaClock` 尚未在播放期正式接管视频主时钟（AV Sync 切入点） | 待讨论 |
+| `ISSUE-04` | 🔴 P0 | `editor/player` | `AudioMediaClock` 尚未在播放期正式接管视频主时钟（AV Sync 切入点） | ✅ 已解决 |
 | `ISSUE-05` | 🟡 P1 | `pipeline` / `hal` | CPU 像素链路与移动端零拷贝硬解/GPU Shader 渲染模型冲突 | 待讨论 |
 | `ISSUE-06` | 🟡 P1 | `editor/video_flow` | 违背 `IGpuContext::executor()` 线程亲和契约（GLES/Metal 隐患） | 待讨论 |
 | `ISSUE-07` | 🟡 P1 | `editor/video_flow` | 绕过 `BackendRegistry` 硬编码软解，且编译期同步解码首帧写死布局 | 待讨论 |
@@ -87,12 +87,19 @@
 
 ### `ISSUE-04`（🔴 P0）：`AudioMediaClock` 尚未在播放期正式接管视频主时钟
 
-- **涉及文件**：[player.cpp](../src/mediaflow/editor/player.cpp)、[audio_media_clock.hpp](../src/mediaflow/core/runtime/audio_media_clock.hpp)
+- **涉及文件**：[playback_clock.hpp](../src/mediaflow/core/runtime/playback_clock.hpp)、[playback_clock.cpp](../src/mediaflow/core/runtime/playback_clock.cpp)、[audio_media_clock.hpp](../src/mediaflow/core/runtime/audio_media_clock.hpp)、[audio_media_clock.cpp](../src/mediaflow/core/runtime/audio_media_clock.cpp)、[player.cpp](../src/mediaflow/editor/player.cpp)
 - **问题描述**：
-  - `AudioMediaClock` 已经接入硬件音频回调统计消费帧数与 `device_latency`，但目前 `MediaFlowPlayer::start_session()` 给视频 `TokenPump` 注入的仍是 `&media_clock_`（墙钟）。
-  - 这样在真实设备上播放较长时间或使用高延迟蓝牙耳机时，视频无法自动对齐声卡晶振与蓝牙输出延迟；同时需要兼顾单元测试中 `MockAudioOutput` 不自动拉回调的场景。
-- **方案讨论**：_待讨论_
-- **决议与状态**：`待讨论`
+  - `AudioMediaClock` 虽然已接入硬件回调统计消费帧数与 `device_latency`，但 `MediaFlowPlayer` 仍将 `WallMediaClock` 注入视频流水线，导致高延迟蓝牙耳机（150~300ms）与长时播放声卡晶振漂移无法对齐。
+  - 同时直接替换 `AudioMediaClock` 存在 4 个隐患：`MockAudioOutput` / 无音频场景冻屏、声卡中途断流卡死、`Transport` 墙钟与视频音频时钟分裂导致片尾提前截断或误 `skip_to`、以及流尾 `ring` 读空后 `consumed == 0` 却持续刷新 `last_callback_wall_ns_` 导致 `playhead` 卡在 `duration - device_latency`。
+- **方案讨论**：
+  1. **新增统一自适应主时钟 `PlaybackClock : public IMediaClock`**：组合 `WallMediaClock` + `AudioMediaClock`，实现三态无锁自动切换：
+     - **Wall 模式（默认）**：无音频设备/无音轨/或 `MockAudioOutput` 未产生真实硬件回调时走墙钟；
+     - **Audio Master 模式（自动接管）**：硬件回调真实消费样本（`consumed > 0` 且距上次回调 ≤ `stall_threshold` 默认 150ms）时无缝以声卡时钟为准，自动扣除 `device_latency` 与对齐晶振；静音期间因混音照常产出全 0 PCM 帧，仍保持硬件晶振锁定；
+     - **断流平滑降级**：若播放中硬件回调停滞超过 `stall_threshold`，以当前已达 `playhead` 无缝重锚到墙钟继续推进（单调不倒退），恢复后可重新接管；
+     - **启动缓冲防微跳**：刚 `start` 音频设备但首拍回调尚未到达的短暂窗口（默认 ≤ 80ms）内保持在锚点不提前跑偏，超时仍无回调（如 `MockAudioOutput`）自动回落墙钟。
+  2. **修复片尾 `device_latency` 排空**：音频预渲染到达 `total_samples` 后置 `audio_eos_ = true`，硬件回调在流尾补静音排空硬件缓冲时按 `requested_frames` 继续推进 `AudioMediaClock`，确保高延迟设备最后 `device_latency` 的音画完整播完并精确抵达 `duration`。
+  3. **统一 `MediaFlowPlayer` 时钟视图**：视频 `PreviewSinkStage`、过期早停、`tick()` 的追帧 `skip_to` 与自然结束判定、`pause()` 落点冻结及 `snapshot()` 播放态播头全部统一对齐到 `PlaybackClock`。
+- **决议与状态**：`✅ 已解决`（2026-12-10 已落地并通过全量构建与单测：新增 `PlaybackClock` 自适应主时钟、`Transport::pause_at()` 与音频流尾 `device_latency` 排空；新增 `PlaybackClock` 3 项时钟状态机测试与 `AudioFlow.PlayerAudioMasterDrainsBluetoothLatencyAtEosAndKeepsClockWhileMuted` 端到端测试，全量 492 项单测与真素材套件 100% 通过）
 
 ---
 

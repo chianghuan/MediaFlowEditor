@@ -44,10 +44,10 @@ void AudioMediaClock::on_frames_consumed(std::size_t frames,
                                          std::chrono::nanoseconds device_latency) noexcept {
   if (frames > 0) {
     consumed_frames_.fetch_add(frames, std::memory_order_release);
+    last_callback_wall_ns_.store(to_steady_ns(current_time()), std::memory_order_release);
   }
   device_latency_ns_.store(std::max<std::int64_t>(0, device_latency.count()),
                            std::memory_order_release);
-  last_callback_wall_ns_.store(to_steady_ns(current_time()), std::memory_order_release);
 }
 
 MediaClockSnapshot AudioMediaClock::snapshot() const noexcept {

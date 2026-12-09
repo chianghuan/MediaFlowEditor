@@ -19,6 +19,7 @@ add_library(mediaflow_core STATIC
   runtime/keyframe_index.cpp
   runtime/lifecycle.cpp
   runtime/media_clock.cpp
+  runtime/playback_clock.cpp
   runtime/spsc_audio_ring.cpp
   runtime/token_admission.cpp
   runtime/token_pump.cpp

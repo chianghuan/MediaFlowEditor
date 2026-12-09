@@ -43,6 +43,8 @@ class Transport {
   // 播放态位置 = 锚点位置 + (at - 锚点时刻) × 速率；pause 在 at 处冻结。
   Task<TransportSnapshot> play(TimePoint at = now());
   Task<TransportSnapshot> pause(TimePoint at = now());
+  // 按外部权威主时钟（如 Audio Master）的播头直接冻结，不推进 epoch。
+  Task<TransportSnapshot> pause_at(std::chrono::nanoseconds playhead);
 
   // stop 保留播放头，但使旧代次在途工作失效；重复 stop 是空操作。
   Task<TransportSnapshot> stop(TokenAdmission& admission, TimePoint at = now());

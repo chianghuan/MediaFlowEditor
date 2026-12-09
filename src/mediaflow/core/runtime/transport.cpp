@@ -33,6 +33,18 @@ Task<TransportSnapshot> Transport::pause(TimePoint at) {
   co_return snapshot_at(at);
 }
 
+Task<TransportSnapshot> Transport::pause_at(std::chrono::nanoseconds playhead) {
+  co_await schedule_on(executor_);
+  if (state_ == TransportState::playing) {
+    playhead_ = playhead > std::chrono::nanoseconds::zero() ? playhead
+                                                            : std::chrono::nanoseconds::zero();
+    subnanoseconds_ = 0;
+    anchored_ = false;
+    state_ = TransportState::paused;
+  }
+  co_return snapshot_at(now());
+}
+
 Task<TransportSnapshot> Transport::stop(TokenAdmission& admission, TimePoint at) {
   co_await schedule_on(executor_);
   if (state_ != TransportState::stopped) {
