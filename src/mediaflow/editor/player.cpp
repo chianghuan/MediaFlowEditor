@@ -907,13 +907,7 @@ class MediaFlowPlayer::Impl {
     core::sync_wait(transport_.seek(std::chrono::nanoseconds::zero(), admission_));
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
-    if (const Status synced = sync_epoch(state.epoch, state.playhead); !synced.ok()) {
-      return synced;
-    }
-    if (content_.duration > std::chrono::nanoseconds::zero()) {
-      return refresh_frame(state, std::chrono::nanoseconds::zero());
-    }
-    return {};
+    return sync_epoch(state.epoch, state.playhead);
   }
 
   Status do_rebuild(PlayerContent content) {

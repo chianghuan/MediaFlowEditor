@@ -434,6 +434,7 @@ int run_editor(const Options& options) {
         break;
       case 'S':
         player.stop();
+        player.seek(std::chrono::nanoseconds::zero());
         break;
       case 'M':
         muted = !muted;

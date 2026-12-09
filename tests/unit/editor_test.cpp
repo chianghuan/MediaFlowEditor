@@ -898,22 +898,31 @@ TEST(EditorPlayer, StopAndStoppedSeekRefreshDisplayedFrame) {
   ASSERT_TRUE(editor.attach_surface(surface).ok());
   MediaFlowPlayer& player = editor.player();
 
-  // 先播放推进一段，确保当前画面不在开头。
+  // 先播放推进一段并暂停冻结呈现，确保当前画面不在开头且无在途上屏竞争。
   ASSERT_TRUE(player.play().ok());
   ASSERT_TRUE(wait_until(player, [](const TransportSnapshot& snapshot) {
     return snapshot.state == TransportState::playing && snapshot.playhead.count() >= 150'000'000;
   }));
+  ASSERT_TRUE(player.pause().ok());
   EXPECT_TRUE(surface.last_presented_ts().count() > 0);
 
-  // stop 应同时把播放头与画面刷新回开头（0ns）。
+  // stop 只负责停播、排空与状态归零，不主动解码刷新画面。
   const std::size_t before_stop = surface.presented();
+  const std::chrono::nanoseconds ts_before_stop = surface.last_presented_ts();
   ASSERT_TRUE(player.stop().ok());
   EXPECT_TRUE(player.snapshot().state == TransportState::stopped);
   EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(0));
-  EXPECT_TRUE(surface.presented() > before_stop);
+  EXPECT_EQ(surface.presented(), before_stop);
+  EXPECT_EQ(surface.last_presented_ts().count(), ts_before_stop.count());
+
+  // stopped 状态下 seek(0) 或任意目标，应立即刷新目标帧到画面。
+  const std::size_t before_seek_zero = surface.presented();
+  ASSERT_TRUE(player.seek(std::chrono::nanoseconds::zero()).ok());
+  EXPECT_TRUE(player.snapshot().state == TransportState::stopped);
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(0));
+  EXPECT_TRUE(surface.presented() > before_seek_zero);
   EXPECT_EQ(surface.last_presented_ts().count(), static_cast<std::int64_t>(0));
 
-  // stopped 状态下 seek 也应立即刷新目标帧，而不是只动时间码不更新画面。
   const std::size_t before_seek = surface.presented();
   ASSERT_TRUE(player.seek(std::chrono::milliseconds(400)).ok());
   EXPECT_TRUE(player.snapshot().state == TransportState::stopped);
@@ -923,7 +932,6 @@ TEST(EditorPlayer, StopAndStoppedSeekRefreshDisplayedFrame) {
 
   // 再次 stop 后重新 play，仍能从头正常推进。
   ASSERT_TRUE(player.stop().ok());
-  EXPECT_EQ(surface.last_presented_ts().count(), static_cast<std::int64_t>(0));
   ASSERT_TRUE(player.play().ok());
   ASSERT_TRUE(wait_until(player, &playing_advanced));
   ASSERT_TRUE(editor.detach_surface().ok());
