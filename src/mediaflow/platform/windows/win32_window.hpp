@@ -21,6 +21,13 @@ struct DesktopWindowConfig {
   std::wstring title;
 };
 
+enum class ScrubPhase : std::uint8_t { begin, move, end };
+
+struct ProgressOverlay {
+  double fraction = 0.0;  // [0.0, 1.0]
+  std::wstring label;     // 进度条右侧/上方文本（如当前/总时长与 seek 耗时）
+};
+
 class DesktopPresenter;
 
 class DesktopWindow {
@@ -45,6 +52,14 @@ class DesktopWindow {
   // 返回的文本为空时不绘制。
   using OverlayProvider = std::function<std::wstring()>;
   void set_overlay_provider(OverlayProvider provider);
+
+  // 底部进度条状态提供器（仅在注册后绘制底部进度条）。
+  using ProgressProvider = std::function<ProgressOverlay()>;
+  void set_progress_provider(ProgressProvider provider);
+
+  // 底部进度条点击/拖拽回调（在消息循环线程触发，宿主应避免同步长阻塞）。
+  using ScrubCallback = std::function<void(ScrubPhase phase, double fraction)>;
+  void set_scrub_callback(ScrubCallback callback);
 
  private:
   struct Impl;
