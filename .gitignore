@@ -1,6 +1,7 @@
 # 构建产物
 /build/
 /out/
+/exports/
 compile_commands.json
 *.o
 *.obj
