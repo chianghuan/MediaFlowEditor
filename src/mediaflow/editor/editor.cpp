@@ -8,8 +8,11 @@
 #include "mediaflow/draft/draft_loader.hpp"
 #include "mediaflow/draft/draft_path.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
+#include "mediaflow/editor/exporter.hpp"
 #include "mediaflow/editor/player.hpp"
+#include "mediaflow/editor/player_graph.hpp"
 #include "mediaflow/editor/surface.hpp"
+#include "mediaflow/platform/common/cpu_renderer.hpp"
 
 namespace mediaflow::editor {
 namespace {
@@ -43,8 +46,94 @@ class PathRecordingOpener final : public draft::AssetOpener {
 
 }  // namespace
 
+// 可切换底层渲染代理：使 VideoFlow 内的 UploadStage / CompositorStage 始终绑定稳定地址，
+// 预览态可透明委托给外部 VideoSurface::renderer()，切离预览（Export）时无缝切回内置离屏
+// DesktopCpuRenderer，彻底消除外部 Surface 销毁后的悬空风险且无需重建解码与合成链。
+class MediaFlowEditor::RendererProxy final : public hal::IRenderer {
+ public:
+  class ContextProxy final : public hal::IGpuContext {
+   public:
+    explicit ContextProxy(RendererProxy& owner) noexcept : owner_(owner) {}
+
+    core::SerialExecutor& executor() noexcept override { return owner_.active().context().executor(); }
+
+    core::FrameBufferPool& texture_pool(const hal::TextureDescriptor& descriptor) override {
+      return owner_.active().context().texture_pool(descriptor);
+    }
+
+    Expected<hal::ImportedTexture> import_texture(const hal::ExternalTexture& external) override {
+      return owner_.active().context().import_texture(external);
+    }
+
+   private:
+    RendererProxy& owner_;
+  };
+
+  RendererProxy() : context_proxy_(*this) {}
+
+  void bind_external(hal::IRenderer* external) noexcept {
+    external_ = external;
+    // 切换目标渲染器时若已有缓存配置，立即同步配置以保证首次渲染即处于 configured 态。
+    if (has_config_) {
+      static_cast<void>(active().configure(last_config_));
+    }
+  }
+
+  void bind_internal() noexcept {
+    external_ = nullptr;
+    if (has_config_) {
+      static_cast<void>(internal_.configure(last_config_));
+    }
+  }
+
+  void release_internal_resources() noexcept { internal_.release_resources(); }
+
+  hal::RendererCapabilities query_capabilities() const noexcept override {
+    return active().query_capabilities();
+  }
+
+  Status configure(const hal::RendererConfig& config) override {
+    last_config_ = config;
+    has_config_ = true;
+    return active().configure(config);
+  }
+
+  core::Task<Expected<hal::RenderResult>> render(const hal::RenderRequest& request,
+                                                 const core::VideoToken& token) override {
+    return active().render(request, token);
+  }
+
+  std::chrono::nanoseconds latency() const noexcept override { return active().latency(); }
+
+  hal::IGpuContext& context() noexcept override { return context_proxy_; }
+
+ private:
+  hal::IRenderer& active() noexcept {
+    if (external_ != nullptr) {
+      return *external_;
+    }
+    return internal_;
+  }
+  const hal::IRenderer& active() const noexcept {
+    if (external_ != nullptr) {
+      return *external_;
+    }
+    return internal_;
+  }
+
+  platform::common::DesktopCpuRenderer internal_;
+  hal::IRenderer* external_ = nullptr;
+  ContextProxy context_proxy_;
+  hal::RendererConfig last_config_{};
+  bool has_config_ = false;
+};
+
 MediaFlowEditor::MediaFlowEditor(EditorConfig config)
-    : config_(std::move(config)), runtime_(std::make_shared<EditorRuntime>()) {}
+    : config_(std::move(config)),
+      runtime_(std::make_shared<EditorRuntime>()),
+      renderer_proxy_(std::make_shared<RendererProxy>()),
+      player_(std::unique_ptr<MediaFlowPlayer>(new MediaFlowPlayer())),
+      exporter_(std::unique_ptr<MediaFlowExporter>(new MediaFlowExporter())) {}
 
 Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig config) {
   if (config.asset_opener == nullptr) {
@@ -54,9 +143,28 @@ Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig 
   return editor;
 }
 
-MediaFlowEditor::~MediaFlowEditor() { static_cast<void>(detach_surface()); }
+MediaFlowEditor::~MediaFlowEditor() { static_cast<void>(release_resources()); }
+
+Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::clone() const {
+  auto copy = std::unique_ptr<MediaFlowEditor>(new MediaFlowEditor(config_));
+  copy->content_ = content_;
+  copy->warnings_ = warnings_;
+  copy->track_order_ = track_order_;
+  copy->loaded_ = loaded_;
+  copy->runtime_->metrics = runtime_->metrics;
+  runtime_->backends.copy_to(copy->runtime_->backends);
+  if (core::EffectParamsVersion::Snapshot snap = runtime_->params.acquire()) {
+    auto cloned_params = std::make_shared<core::EffectParams>(*snap);
+    copy->runtime_->params.publish(std::move(cloned_params));
+  }
+  return copy;
+}
 
 Status MediaFlowEditor::load(std::string_view json) {
+  if (target_ == EditorTarget::exporter && exporter_->running()) {
+    return ErrorCode::invalid_argument;
+  }
+
   draft::PathResolver paths(config_.resource_root);
   PathRecordingOpener opener(*config_.asset_opener);
   Expected<draft::LoadResult> loaded = draft::load_draft(json, paths, opener);
@@ -79,9 +187,14 @@ Status MediaFlowEditor::load(std::string_view json) {
   next.duration = next.timeline.duration();
 
   // 播放中不接受新内容；rebuild 自身也会拒绝并保持旧图。
-  if (player_ != nullptr) {
+  if (target_ == EditorTarget::player) {
     if (const Status rebuilt = player_->rebuild(next); !rebuilt.ok()) {
       return rebuilt;
+    }
+  } else if (shared_graph_) {
+    // 处于空闲或已停导出态但保留了热图：增量编译更新共享图。
+    if (!shared_graph_->compile(next).ok()) {
+      return ErrorCode::invalid_argument;
     }
   }
 
@@ -111,59 +224,244 @@ const core::BackendRegistry& MediaFlowEditor::backends() const noexcept {
   return runtime_->backends;
 }
 
-Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output,
-                                       PlayerConfig config) {
+Status MediaFlowEditor::ensure_shared_graph(VideoSurface* surface, bool need_audio) {
+  if (surface != nullptr) {
+    renderer_proxy_->bind_external(&surface->renderer());
+  } else {
+    renderer_proxy_->bind_internal();
+  }
+
+  const bool has_audio_clips = !content_.audio_timeline().clips().empty();
+  const bool want_audio = need_audio || has_audio_clips;
+
+  if (shared_graph_ && want_audio && !shared_graph_has_audio_) {
+    // 之前以无音频方式建图，但新形态需要音频图：重建共享图以挂入 AudioFlow。
+    renderer_proxy_->release_internal_resources();
+    shared_graph_->shutdown();
+    shared_graph_.reset();
+    shared_graph_has_audio_ = false;
+  }
+
+  if (!shared_graph_) {
+    shared_graph_ = std::make_shared<PlayerGraph>(*runtime_, *renderer_proxy_, surface, want_audio,
+                                                  AudioFlowConfig{}, renderer_proxy_);
+    shared_graph_has_audio_ = want_audio;
+    if (!shared_graph_->compile(content_).ok()) {
+      shared_graph_->shutdown();
+      shared_graph_.reset();
+      shared_graph_has_audio_ = false;
+      return ErrorCode::invalid_argument;
+    }
+  }
+  return {};
+}
+
+Status MediaFlowEditor::attach_player_impl(VideoSurface& surface, hal::IAudioOutput* audio_output,
+                                           std::shared_ptr<VideoSurface> surface_owner,
+                                           std::shared_ptr<hal::IAudioOutput> audio_output_owner,
+                                           PlayerConfig config, bool restore_bookmark) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
-  if (player_ != nullptr || !config.fps.valid()) {
+  if (target_ != EditorTarget::none || !config.fps.valid()) {
     return ErrorCode::invalid_argument;
   }
 
   runtime_->clock.set_fps(config.fps);
   surface.set_fill_mode(config.fill_mode);
-  Expected<std::unique_ptr<MediaFlowPlayer>> created = MediaFlowPlayer::create(
-      runtime_, surface, content_, audio_output, nullptr, nullptr, config_.drain_timeout,
-      config_.refresh_timeout);
-  if (!created) {
-    return created.error();
+
+  const bool need_audio = (audio_output != nullptr);
+  if (const Status graph_ok = ensure_shared_graph(&surface, need_audio); !graph_ok.ok()) {
+    return graph_ok;
   }
-  player_ = std::move(created).value();
+
+  const Status activated =
+      player_->activate(runtime_, surface, content_, shared_graph_, audio_output,
+                        std::move(surface_owner), std::move(audio_output_owner),
+                        config_.drain_timeout, config_.refresh_timeout);
+  if (!activated.ok()) {
+    return activated;
+  }
+  target_ = EditorTarget::player;
+
+  if (restore_bookmark && has_preview_bookmark_ &&
+      preview_bookmark_playhead_ > std::chrono::nanoseconds::zero() &&
+      preview_bookmark_playhead_ <= content_.duration) {
+    static_cast<void>(player_->seek(preview_bookmark_playhead_));
+  }
   return {};
+}
+
+Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output,
+                                       PlayerConfig config) {
+  return attach_player_impl(surface, audio_output, nullptr, nullptr, config,
+                            /*restore_bookmark=*/false);
 }
 
 Status MediaFlowEditor::attach_surface(std::shared_ptr<VideoSurface> surface,
                                        std::shared_ptr<hal::IAudioOutput> audio_output,
                                        PlayerConfig config) {
+  if (surface == nullptr) {
+    return ErrorCode::invalid_argument;
+  }
+  VideoSurface& surface_ref = *surface;
+  hal::IAudioOutput* audio_ptr = audio_output.get();
+  return attach_player_impl(surface_ref, audio_ptr, std::move(surface), std::move(audio_output),
+                            config, /*restore_bookmark=*/false);
+}
+
+Status MediaFlowEditor::attach_exporter(ExportConfig config) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
-  if (player_ != nullptr || surface == nullptr || !config.fps.valid()) {
+  if (target_ != EditorTarget::none) {
     return ErrorCode::invalid_argument;
   }
-
-  runtime_->clock.set_fps(config.fps);
-  surface->set_fill_mode(config.fill_mode);
-  VideoSurface& surface_ref = *surface;
-  hal::IAudioOutput* audio_ptr = audio_output.get();
-  Expected<std::unique_ptr<MediaFlowPlayer>> created = MediaFlowPlayer::create(
-      runtime_, surface_ref, content_, audio_ptr, std::move(surface), std::move(audio_output),
-      config_.drain_timeout, config_.refresh_timeout);
-  if (!created) {
-    return created.error();
+  if (config.video.enabled && !config.video.fps.valid()) {
+    return ErrorCode::invalid_argument;
   }
-  player_ = std::move(created).value();
+  if (config.video.enabled) {
+    runtime_->clock.set_fps(config.video.fps);
+  }
+
+  const bool need_audio = config.audio.enabled && !content_.audio_timeline().clips().empty();
+  if (const Status graph_ok = ensure_shared_graph(/*surface=*/nullptr, need_audio);
+      !graph_ok.ok()) {
+    return graph_ok;
+  }
+
+  ++retarget_epoch_;
+  const Status activated =
+      exporter_->activate(runtime_, shared_graph_, content_, std::move(config), retarget_epoch_);
+  if (!activated.ok()) {
+    return activated;
+  }
+  target_ = EditorTarget::exporter;
   return {};
 }
 
-Status MediaFlowEditor::detach_surface() {
-  if (player_ == nullptr) {
+Status MediaFlowEditor::detach_target() {
+  if (target_ == EditorTarget::none) {
     return {};
   }
-  // 先显式执行安全停机并取回排空结果（超时转交后台收尸时返回 timeout），再释放面板对象。
-  const Status status = player_->shutdown();
-  player_.reset();
+  if (target_ == EditorTarget::player) {
+    preview_bookmark_playhead_ = player_->snapshot().playhead;
+    has_preview_bookmark_ = true;
+    const Status st = player_->shutdown(/*preserve_shared_graph=*/true);
+    renderer_proxy_->bind_internal();
+    target_ = EditorTarget::none;
+    return st;
+  }
+  // EditorTarget::exporter
+  const Status st = exporter_->deactivate();
+  if (!st.ok()) {
+    return st;
+  }
+  target_ = EditorTarget::none;
+  return {};
+}
+
+Status MediaFlowEditor::release_resources() {
+  Status status{};
+  if (target_ == EditorTarget::player) {
+    status = player_->shutdown(/*preserve_shared_graph=*/false);
+    target_ = EditorTarget::none;
+  } else if (target_ == EditorTarget::exporter) {
+    if (exporter_->running()) {
+      static_cast<void>(exporter_->cancel());
+    }
+    status = exporter_->deactivate();
+    target_ = EditorTarget::none;
+  }
+  if (status.error() == ErrorCode::timeout) {
+    // 在途协程已转交后台收尸线程：绝不在调用线程强拆共享图或改写渲染代理，仅交出本侧引用。
+    shared_graph_.reset();
+    shared_graph_has_audio_ = false;
+    renderer_proxy_ = std::make_shared<RendererProxy>();
+    return status;
+  }
+  renderer_proxy_->bind_internal();
+  renderer_proxy_->release_internal_resources();
+  if (shared_graph_) {
+    shared_graph_->shutdown();
+    shared_graph_.reset();
+  }
+  shared_graph_has_audio_ = false;
   return status;
+}
+
+Status MediaFlowEditor::detach_surface() {
+  if (target_ != EditorTarget::player) {
+    return {};
+  }
+  return release_resources();
+}
+
+Status MediaFlowEditor::retarget_to_exporter(ExportConfig config) {
+  if (!loaded_) {
+    return ErrorCode::not_ready;
+  }
+  if (target_ == EditorTarget::exporter) {
+    if (exporter_->running()) {
+      return ErrorCode::invalid_argument;
+    }
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  } else if (target_ == EditorTarget::player) {
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  }
+  return attach_exporter(std::move(config));
+}
+
+Status MediaFlowEditor::retarget_to_player(VideoSurface& surface, hal::IAudioOutput* audio_output,
+                                           PlayerConfig config) {
+  if (!loaded_) {
+    return ErrorCode::not_ready;
+  }
+  if (target_ == EditorTarget::exporter) {
+    if (exporter_->running()) {
+      return ErrorCode::invalid_argument;
+    }
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  } else if (target_ == EditorTarget::player) {
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  }
+  return attach_player_impl(surface, audio_output, nullptr, nullptr, config,
+                            /*restore_bookmark=*/true);
+}
+
+Status MediaFlowEditor::retarget_to_player(std::shared_ptr<VideoSurface> surface,
+                                           std::shared_ptr<hal::IAudioOutput> audio_output,
+                                           PlayerConfig config) {
+  if (!loaded_) {
+    return ErrorCode::not_ready;
+  }
+  if (surface == nullptr) {
+    return ErrorCode::invalid_argument;
+  }
+  if (target_ == EditorTarget::exporter) {
+    if (exporter_->running()) {
+      return ErrorCode::invalid_argument;
+    }
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  } else if (target_ == EditorTarget::player) {
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  }
+  VideoSurface& surface_ref = *surface;
+  hal::IAudioOutput* audio_ptr = audio_output.get();
+  return attach_player_impl(surface_ref, audio_ptr, std::move(surface), std::move(audio_output),
+                            config, /*restore_bookmark=*/true);
 }
 
 }  // namespace mediaflow::editor

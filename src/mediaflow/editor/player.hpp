@@ -10,6 +10,7 @@
 #include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/clock_source.hpp"
@@ -25,6 +26,7 @@ namespace mediaflow::editor {
 
 struct EditorRuntime;
 class MediaFlowEditor;
+class PlayerGraph;
 class VideoSurface;
 
 // 预览目标配置：与 ExportVideoOptions 对称持有输出帧率（有理数）与视口填充模式。
@@ -63,33 +65,43 @@ class MediaFlowPlayer {
   // 注册或清除进度回调（在内部锁外去重触发，播到片尾自然结束保证发出 progress == 1.0）。
   void set_progress_callback(ProgressCallback callback);
 
-  // 最近一次发布的状态快照（播放头/速率/代次/状态），跨线程只读。
+  // 最近一次发布的状态快照（播放头/速率/代次/状态），跨线程只读（非激活态返回冻结快照，永不悬空）。
   core::TransportSnapshot snapshot() const;
   bool loop_enabled() const noexcept;
   std::chrono::nanoseconds duration() const noexcept;
+  bool active() const noexcept;
 
  private:
   friend class MediaFlowEditor;
 
   class Impl;
+  MediaFlowPlayer();
   explicit MediaFlowPlayer(std::unique_ptr<Impl> impl);
 
-  // 由编辑器在绑定输出面时调用：编译首张图并启动驱动线程。
-  static core::Expected<std::unique_ptr<MediaFlowPlayer>> create(
-      std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface, PlayerContent content,
-      hal::IAudioOutput* audio_output = nullptr,
-      std::shared_ptr<VideoSurface> surface_owner = nullptr,
-      std::shared_ptr<hal::IAudioOutput> audio_output_owner = nullptr,
-      std::chrono::milliseconds drain_timeout = std::chrono::milliseconds{2000},
-      std::chrono::milliseconds refresh_timeout = std::chrono::milliseconds{2000});
+  // 由编辑器在附着/切回预览时激活：复用或构建共享图并启动驱动线程，自动恢复门面持久参数与回调。
+  core::Status activate(std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface,
+                        PlayerContent content, std::shared_ptr<PlayerGraph> shared_graph,
+                        hal::IAudioOutput* audio_output = nullptr,
+                        std::shared_ptr<VideoSurface> surface_owner = nullptr,
+                        std::shared_ptr<hal::IAudioOutput> audio_output_owner = nullptr,
+                        std::chrono::milliseconds drain_timeout = std::chrono::milliseconds{2000},
+                        std::chrono::milliseconds refresh_timeout = std::chrono::milliseconds{2000});
 
   // 由编辑器在停止态下按新草稿增量重建；失败时保持旧内容。
   core::Status rebuild(PlayerContent content);
 
-  // 由编辑器在 detach_surface 时显式调用，返回是否同步排空完成（超时兜底转交后台时返回 timeout）。
-  core::Status shutdown();
+  // 由编辑器在 detach_target / retarget / detach_surface 时调用；
+  // preserve_shared_graph=true 时仅卸下预览 Sink 与外部设备，保留热 Reader/Decoder 图供导出复用。
+  core::Status shutdown(bool preserve_shared_graph = false);
 
+  mutable std::mutex facade_mutex_;
   std::unique_ptr<Impl> impl_;
+  core::TransportSnapshot frozen_snapshot_{};
+  std::chrono::nanoseconds frozen_duration_{0};
+  ProgressCallback saved_progress_callback_;
+  float saved_volume_ = 1.0F;
+  bool saved_muted_ = false;
+  bool saved_loop_ = false;
 };
 
 }  // namespace mediaflow::editor

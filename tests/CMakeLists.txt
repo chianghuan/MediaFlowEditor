@@ -101,6 +101,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
   target_sources(mediaflow_unit_tests PRIVATE
     unit/audio_flow_test.cpp
     unit/editor_test.cpp
+    unit/exporter_test.cpp
     unit/present_geometry_test.cpp
     unit/source_gate_test.cpp
     unit/source_runtime_test.cpp

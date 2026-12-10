@@ -94,10 +94,12 @@ struct RefreshCompletion {
 // 绝不会在自己的工作线程上析构（避免 worker.join() 自死锁）。
 struct PlayerSession {
   PlayerSession(EditorRuntime& rt, VideoSurface& surf, bool enable_audio,
-                std::weak_ptr<ControlChannel> ctrl)
+                std::weak_ptr<ControlChannel> ctrl, std::shared_ptr<PlayerGraph> shared_graph = {})
       : surface(&surf),
         transport(rt.control),
-        graph(std::make_unique<PlayerGraph>(rt, surf, enable_audio)),
+        owns_graph(shared_graph == nullptr),
+        graph(shared_graph ? std::move(shared_graph)
+                           : std::make_shared<PlayerGraph>(rt, surf, enable_audio)),
         control(std::move(ctrl)) {}
 
   VideoSurface* surface = nullptr;
@@ -106,7 +108,8 @@ struct PlayerSession {
   core::Transport transport;
   // 统一自适应主时钟：有真实硬件音频回调时自动由声卡主时钟接管，断流/无音频无缝回落墙钟。
   core::PlaybackClock clock;
-  std::unique_ptr<PlayerGraph> graph;
+  bool owns_graph = true;
+  std::shared_ptr<PlayerGraph> graph;
   std::weak_ptr<ControlChannel> control;
 
   std::atomic<std::size_t> consecutive_skipped{0};
@@ -133,14 +136,22 @@ struct PlayerSession {
     in_flight_cv.wait(lock, [this] { return total_in_flight_locked() == 0; });
   }
 
-  // 只能在 total_in_flight == 0 之后调用：先回调输出面释放纹理池，再拆除整张图。
-  void teardown_after_drain(bool call_surface_destroy) noexcept {
+  // 只能在 total_in_flight == 0 之后调用：先回调输出面释放纹理池，再按模式拆图或仅卸下预览汇点。
+  void teardown_after_drain(bool call_surface_destroy,
+                            bool preserve_shared_graph = false) noexcept {
     if (call_surface_destroy && surface != nullptr) {
       surface->on_flow_destroy();
     }
     surface = nullptr;
     if (graph != nullptr) {
-      graph->shutdown();
+      if (preserve_shared_graph && !owns_graph) {
+        graph->video().detach_sink();
+        if (graph->audio() != nullptr) {
+          graph->audio()->detach_sink();
+        }
+      } else {
+        graph->shutdown();
+      }
       graph.reset();
     }
   }
@@ -301,7 +312,8 @@ core::Task<void> run_audio_block(std::shared_ptr<PlayerSession> session, InFligh
 class MediaFlowPlayer::Impl {
  public:
   Impl(std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface, PlayerContent content,
-       hal::IAudioOutput* audio_output, std::shared_ptr<VideoSurface> surface_owner,
+       std::shared_ptr<PlayerGraph> shared_graph, hal::IAudioOutput* audio_output,
+       std::shared_ptr<VideoSurface> surface_owner,
        std::shared_ptr<hal::IAudioOutput> audio_output_owner,
        std::chrono::milliseconds drain_timeout, std::chrono::milliseconds refresh_timeout)
       : runtime_(std::move(runtime)),
@@ -313,7 +325,7 @@ class MediaFlowPlayer::Impl {
         content_(std::move(content)),
         control_(std::make_shared<ControlChannel>()),
         session_(std::make_shared<PlayerSession>(*runtime_, surface, audio_output != nullptr,
-                                                 control_)),
+                                                 control_, std::move(shared_graph))),
         admission_(kAdmissionCapacity),
         transport_(session_->transport),
         pump_(admission_, runtime_->clock,
@@ -325,12 +337,23 @@ class MediaFlowPlayer::Impl {
     normal_drop_threshold_ = runtime_->clock.frame_interval() * 2;
   }
 
-  ~Impl() { static_cast<void>(shutdown()); }
+  ~Impl() { static_cast<void>(shutdown(false)); }
 
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
 
   Status initialize() {
+    if (session_->surface != nullptr) {
+      if (const Status sink_ok = session_->graph->video().attach_preview_sink(*session_->surface);
+          !sink_ok.ok()) {
+        return sink_ok;
+      }
+    }
+    if (audio_output_ != nullptr && session_->graph->audio() != nullptr) {
+      if (const Status a_sink = session_->graph->audio()->attach_realtime_sink(); !a_sink.ok()) {
+        return a_sink;
+      }
+    }
     const core::VideoFlowUpdateResult result = session_->graph->compile(content_);
     if (!result.ok()) {
       return core::ErrorCode::invalid_argument;
@@ -347,6 +370,10 @@ class MediaFlowPlayer::Impl {
     }
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
+    if (!session_->owns_graph) {
+      // 复用既有热图切回预览时，用 barrier 复位 Reader/Decoder 状态并解除此前可能的打断标志。
+      static_cast<void>(sync_epoch(state.epoch, state.playhead));
+    }
     publish();
     return {};
   }
@@ -396,7 +423,7 @@ class MediaFlowPlayer::Impl {
     return std::chrono::nanoseconds{duration_ns_.load(std::memory_order_relaxed)};
   }
 
-  Status shutdown() {
+  Status shutdown(bool preserve_shared_graph = false) {
     if (shut_down_) {
       return shutdown_status_;
     }
@@ -443,7 +470,7 @@ class MediaFlowPlayer::Impl {
     if (drained) {
       static_cast<void>(admission_.wait_for_drain(drain_timeout_));
       if (session_) {
-        session_->teardown_after_drain(/*call_surface_destroy=*/true);
+        session_->teardown_after_drain(/*call_surface_destroy=*/true, preserve_shared_graph);
         session_.reset();
       }
       surface_owner_.reset();
@@ -1201,47 +1228,168 @@ class MediaFlowPlayer::Impl {
   bool has_last_progress_ = false;
 };
 
+MediaFlowPlayer::MediaFlowPlayer() = default;
+
 MediaFlowPlayer::MediaFlowPlayer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
-MediaFlowPlayer::~MediaFlowPlayer() = default;
+MediaFlowPlayer::~MediaFlowPlayer() { static_cast<void>(shutdown(false)); }
 
-core::Status MediaFlowPlayer::play() { return impl_->play(); }
-core::Status MediaFlowPlayer::pause() { return impl_->pause(); }
+core::Status MediaFlowPlayer::play() {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->play();
+}
+
+core::Status MediaFlowPlayer::pause() {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->pause();
+}
+
 core::Status MediaFlowPlayer::seek(std::chrono::nanoseconds position) {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
   return impl_->seek(position);
 }
-core::Status MediaFlowPlayer::stop() { return impl_->stop(); }
-core::Status MediaFlowPlayer::set_loop(bool enabled) { return impl_->set_loop(enabled); }
 
-core::Status MediaFlowPlayer::set_volume(float volume) { return impl_->set_volume(volume); }
-core::Status MediaFlowPlayer::set_mute(bool mute) { return impl_->set_mute(mute); }
-void MediaFlowPlayer::set_progress_callback(ProgressCallback callback) {
-  impl_->set_progress_callback(std::move(callback));
+core::Status MediaFlowPlayer::stop() {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->stop();
 }
 
-core::TransportSnapshot MediaFlowPlayer::snapshot() const { return impl_->snapshot(); }
-bool MediaFlowPlayer::loop_enabled() const noexcept { return impl_->loop_enabled(); }
-std::chrono::nanoseconds MediaFlowPlayer::duration() const noexcept { return impl_->duration(); }
+core::Status MediaFlowPlayer::set_loop(bool enabled) {
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    saved_loop_ = enabled;
+  }
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->set_loop(enabled);
+}
+
+core::Status MediaFlowPlayer::set_volume(float volume) {
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    saved_volume_ = volume < 0.0F ? 0.0F : volume;
+  }
+  if (!impl_) {
+    return {};
+  }
+  return impl_->set_volume(volume);
+}
+
+core::Status MediaFlowPlayer::set_mute(bool mute) {
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    saved_muted_ = mute;
+  }
+  if (!impl_) {
+    return {};
+  }
+  return impl_->set_mute(mute);
+}
+
+void MediaFlowPlayer::set_progress_callback(ProgressCallback callback) {
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    saved_progress_callback_ = callback;
+  }
+  if (impl_) {
+    impl_->set_progress_callback(std::move(callback));
+  }
+}
+
+core::TransportSnapshot MediaFlowPlayer::snapshot() const {
+  if (impl_) {
+    return impl_->snapshot();
+  }
+  std::lock_guard<std::mutex> lock(facade_mutex_);
+  return frozen_snapshot_;
+}
+
+bool MediaFlowPlayer::loop_enabled() const noexcept {
+  if (impl_) {
+    return impl_->loop_enabled();
+  }
+  std::lock_guard<std::mutex> lock(facade_mutex_);
+  return saved_loop_;
+}
+
+std::chrono::nanoseconds MediaFlowPlayer::duration() const noexcept {
+  if (impl_) {
+    return impl_->duration();
+  }
+  std::lock_guard<std::mutex> lock(facade_mutex_);
+  return frozen_duration_;
+}
+
+bool MediaFlowPlayer::active() const noexcept { return impl_ != nullptr; }
 
 core::Status MediaFlowPlayer::rebuild(PlayerContent content) {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
   return impl_->rebuild(std::move(content));
 }
 
-core::Status MediaFlowPlayer::shutdown() { return impl_->shutdown(); }
+core::Status MediaFlowPlayer::shutdown(bool preserve_shared_graph) {
+  if (!impl_) {
+    return {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    frozen_snapshot_ = impl_->snapshot();
+    frozen_snapshot_.state = core::TransportState::stopped;
+    frozen_duration_ = impl_->duration();
+  }
+  const core::Status st = impl_->shutdown(preserve_shared_graph);
+  impl_.reset();
+  return st;
+}
 
-core::Expected<std::unique_ptr<MediaFlowPlayer>> MediaFlowPlayer::create(
-    std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface, PlayerContent content,
-    hal::IAudioOutput* audio_output, std::shared_ptr<VideoSurface> surface_owner,
-    std::shared_ptr<hal::IAudioOutput> audio_output_owner,
-    std::chrono::milliseconds drain_timeout, std::chrono::milliseconds refresh_timeout) {
-  auto impl = std::make_unique<Impl>(std::move(runtime), surface, std::move(content), audio_output,
+core::Status MediaFlowPlayer::activate(std::shared_ptr<EditorRuntime> runtime, VideoSurface& surface,
+                                       PlayerContent content,
+                                       std::shared_ptr<PlayerGraph> shared_graph,
+                                       hal::IAudioOutput* audio_output,
+                                       std::shared_ptr<VideoSurface> surface_owner,
+                                       std::shared_ptr<hal::IAudioOutput> audio_output_owner,
+                                       std::chrono::milliseconds drain_timeout,
+                                       std::chrono::milliseconds refresh_timeout) {
+  if (impl_) {
+    return core::ErrorCode::invalid_argument;
+  }
+  auto next = std::make_unique<Impl>(std::move(runtime), surface, std::move(content),
+                                     std::move(shared_graph), audio_output,
                                      std::move(surface_owner), std::move(audio_output_owner),
                                      drain_timeout, refresh_timeout);
-  if (const core::Status initialized = impl->initialize(); !initialized.ok()) {
-    return initialized.error();
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    static_cast<void>(next->set_volume(saved_volume_));
+    static_cast<void>(next->set_mute(saved_muted_));
+    if (saved_progress_callback_) {
+      next->set_progress_callback(saved_progress_callback_);
+    }
   }
-  impl->start();
-  return std::unique_ptr<MediaFlowPlayer>(new MediaFlowPlayer(std::move(impl)));
+  if (const core::Status initialized = next->initialize(); !initialized.ok()) {
+    return initialized;
+  }
+  next->start();
+  bool loop_flag = false;
+  {
+    std::lock_guard<std::mutex> lock(facade_mutex_);
+    loop_flag = saved_loop_;
+  }
+  if (loop_flag) {
+    static_cast<void>(next->set_loop(true));
+  }
+  impl_ = std::move(next);
+  return {};
 }
 
 }  // namespace mediaflow::editor

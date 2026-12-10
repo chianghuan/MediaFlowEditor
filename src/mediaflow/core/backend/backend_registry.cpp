@@ -76,4 +76,19 @@ Expected<std::unique_ptr<Backend>> BackendRegistry::create(BackendKind kind,
   return backend;
 }
 
+void BackendRegistry::copy_to(BackendRegistry& target) const {
+  if (&target == this) {
+    return;
+  }
+  std::map<Key, BackendFactory> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    snapshot = factories_;
+  }
+  std::lock_guard<std::mutex> dst_lock(target.mutex_);
+  for (const auto& [key, factory] : snapshot) {
+    target.factories_.try_emplace(key, factory);
+  }
+}
+
 }  // namespace mediaflow::core

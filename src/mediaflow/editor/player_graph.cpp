@@ -1,10 +1,15 @@
 #include "mediaflow/editor/player_graph.hpp"
 
+#include "mediaflow/editor/surface.hpp"
+
 namespace mediaflow::editor {
 
-PlayerGraph::PlayerGraph(EditorRuntime& runtime, VideoSurface& surface, bool enable_audio,
-                         AudioFlowConfig audio_config)
-    : video_(runtime, surface),
+PlayerGraph::PlayerGraph(EditorRuntime& runtime, hal::IRenderer& renderer,
+                         core::IFramePresenter* preview_presenter, bool enable_audio,
+                         AudioFlowConfig audio_config,
+                         std::shared_ptr<hal::IRenderer> renderer_owner)
+    : renderer_owner_(std::move(renderer_owner)),
+      video_(runtime, renderer, preview_presenter),
       audio_(enable_audio ? std::make_unique<AudioFlow>(runtime, audio_config) : nullptr) {
   barrier_.add_participant(&video_);
   if (audio_ != nullptr) {
@@ -23,6 +28,10 @@ PlayerGraph::PlayerGraph(EditorRuntime& runtime, VideoSurface& surface, bool ena
         return {};
       });
 }
+
+PlayerGraph::PlayerGraph(EditorRuntime& runtime, VideoSurface& surface, bool enable_audio,
+                         AudioFlowConfig audio_config)
+    : PlayerGraph(runtime, surface.renderer(), &surface, enable_audio, audio_config) {}
 
 PlayerGraph::~PlayerGraph() { shutdown(); }
 

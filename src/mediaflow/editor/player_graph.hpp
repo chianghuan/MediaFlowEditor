@@ -13,6 +13,10 @@ namespace mediaflow::editor {
 
 class PlayerGraph {
  public:
+  PlayerGraph(EditorRuntime& runtime, hal::IRenderer& renderer,
+              core::IFramePresenter* preview_presenter = nullptr, bool enable_audio = false,
+              AudioFlowConfig audio_config = {},
+              std::shared_ptr<hal::IRenderer> renderer_owner = {});
   PlayerGraph(EditorRuntime& runtime, VideoSurface& surface, bool enable_audio = false,
               AudioFlowConfig audio_config = {});
   ~PlayerGraph();
@@ -34,6 +38,8 @@ class PlayerGraph {
   FlowEpochBarrier& barrier() noexcept { return barrier_; }
 
  private:
+  // 声明在 video_ 之前，保证超时转交后台回收时渲染代理晚于 VideoFlow 析构。
+  std::shared_ptr<hal::IRenderer> renderer_owner_;
   FlowEpochBarrier barrier_;
   VideoFlow video_;
   std::unique_ptr<AudioFlow> audio_;

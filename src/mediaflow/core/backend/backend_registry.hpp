@@ -74,6 +74,9 @@ class BackendRegistry {
   // 创建后端实例；未注册返回 not_registered，工厂失败原样传递错误码。
   Expected<std::unique_ptr<Backend>> create(BackendKind kind, std::string_view name) const;
 
+  // 把当前已注册的后端工厂浅拷贝到目标注册表（供 MediaFlowEditor::clone 继承平台能力）。
+  void copy_to(BackendRegistry& target) const;
+
  private:
   using Key = std::pair<BackendKind, std::string>;
 

@@ -11,6 +11,7 @@ endif()
 add_library(mediaflow_editor STATIC
   audio_flow.cpp
   editor.cpp
+  exporter.cpp
   media_probe.cpp
   player.cpp
   player_graph.cpp
@@ -27,5 +28,5 @@ target_include_directories(mediaflow_editor PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_compile_features(mediaflow_editor PUBLIC cxx_std_20)
 target_link_libraries(mediaflow_editor
   PUBLIC mediaflow::core mediaflow::hal mediaflow::pipeline
-  PRIVATE mediaflow::ffmpeg)
+  PRIVATE mediaflow::ffmpeg mediaflow::platform_common)
 mediaflow_set_project_options(mediaflow_editor)

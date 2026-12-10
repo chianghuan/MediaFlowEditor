@@ -24,6 +24,7 @@
 #include "mediaflow/core/trace/metrics.hpp"
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/content.hpp"
+#include "mediaflow/editor/exporter.hpp"
 #include "mediaflow/editor/player.hpp"
 
 namespace mediaflow::hal {
@@ -33,8 +34,16 @@ class IAudioOutput;
 namespace mediaflow::editor {
 
 struct EditorRuntime;
+class MediaFlowExporter;
 class MediaFlowPlayer;
+class PlayerGraph;
 class VideoSurface;
+
+enum class EditorTarget : std::uint8_t {
+  none = 0,
+  player,
+  exporter,
+};
 
 struct EditorConfig {
   // 资源根目录：草稿里的相对路径一律拼接到它下面。
@@ -76,7 +85,13 @@ class MediaFlowEditor {
   core::EffectParamsVersion& effect_params() noexcept;
   const core::EffectParamsVersion& effect_params() const noexcept;
 
-  // 绑定输出面（以及可选的音频输出设备与预览目标配置）并创建唯一的播控面板。
+  // 轻量克隆：仅复制草稿拓扑、当前 EffectParams 快照与 BackendRegistry，
+  // 返回处于 EditorTarget::none 且零重资源的新实例（供桌面端边播边后台导出）。
+  core::Expected<std::unique_ptr<MediaFlowEditor>> clone() const;
+
+  EditorTarget current_target() const noexcept { return target_; }
+
+  // 绑定输出面（以及可选的音频输出设备与预览目标配置）并激活播控面板。
   // 未加载草稿、已绑定或帧率非法时返回错误。输出面与音频设备必须比编辑器存活更久。
   core::Status attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr,
                               PlayerConfig config = {});
@@ -87,21 +102,34 @@ class MediaFlowEditor {
                               std::shared_ptr<hal::IAudioOutput> audio_output = nullptr,
                               PlayerConfig config = {});
 
-  // 停止驱动、全链路打断并等待在途工作归零、调用输出面拆除回调并销毁图。未绑定时为空操作。
-  // 若排空超时，会转交独立后台线程等待在途协程彻底退出后再安全拆除，并返回 ErrorCode::timeout。
+  // 挂载导出目标并激活导出门面（要求当前处于 EditorTarget::none 且已加载草稿）。
+  core::Status attach_exporter(ExportConfig config);
+
+  // 卸下当前输出目标（Player 解绑外部 Surface/Audio；Exporter 立即释放 Encoder/Muxer），
+  // 但保留底层已热的 Reader / Decoder / Compositor 图供后续快速 retarget。
+  core::Status detach_target();
+
+  // 彻底卸载当前目标并销毁全部底层 Reader / Decoder / 帧缓冲池（如移动端退后台、关闭工程）。
+  core::Status release_resources();
+
+  // 兼容既有接口：若当前为预览态则执行彻底释放（排空、回调 on_flow_destroy 并销毁图）。
   core::Status detach_surface();
 
-  bool surface_attached() const noexcept { return player_ != nullptr; }
+  // 原位形态切换（移动端主路径：复用热 Reader / Decoder / Compositor，不重复创建硬解会话）。
+  core::Status retarget_to_exporter(ExportConfig config);
+  core::Status retarget_to_player(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr,
+                                  PlayerConfig config = {});
+  core::Status retarget_to_player(std::shared_ptr<VideoSurface> surface,
+                                  std::shared_ptr<hal::IAudioOutput> audio_output = nullptr,
+                                  PlayerConfig config = {});
 
-  // 薄播控面板；仅在 surface_attached() 为真时有效。
-  MediaFlowPlayer& player() noexcept {
-    assert(player_ != nullptr);
-    return *player_;
-  }
-  const MediaFlowPlayer& player() const noexcept {
-    assert(player_ != nullptr);
-    return *player_;
-  }
+  bool surface_attached() const noexcept { return target_ == EditorTarget::player; }
+
+  // 终身稳定控制门面（与 Editor 同寿，跨 retarget 引用永不悬空；非激活态操作返回 not_ready）。
+  MediaFlowPlayer& player() noexcept { return *player_; }
+  const MediaFlowPlayer& player() const noexcept { return *player_; }
+  MediaFlowExporter& exporter() noexcept { return *exporter_; }
+  const MediaFlowExporter& exporter() const noexcept { return *exporter_; }
 
   // 宿主注入可观测性采集器：非空时所有 stage 自动打点；必须在 attach_surface
   // 之前设置（或在 detach 后重建图之前），下次 compile 时透传到 Flow。
@@ -112,16 +140,30 @@ class MediaFlowEditor {
   const core::BackendRegistry& backends() const noexcept;
 
  private:
+  class RendererProxy;
   explicit MediaFlowEditor(EditorConfig config);
+  core::Status ensure_shared_graph(VideoSurface* surface, bool need_audio);
+  core::Status attach_player_impl(VideoSurface& surface, hal::IAudioOutput* audio_output,
+                                  std::shared_ptr<VideoSurface> surface_owner,
+                                  std::shared_ptr<hal::IAudioOutput> audio_output_owner,
+                                  PlayerConfig config, bool restore_bookmark);
 
   EditorConfig config_;
   // 使用 shared_ptr：停机排空若遇到极端卡死转交后台回收，可保证线程池与执行器活到最后一个在途协程退出。
   std::shared_ptr<EditorRuntime> runtime_;
+  std::shared_ptr<RendererProxy> renderer_proxy_;
+  std::shared_ptr<PlayerGraph> shared_graph_;
+  bool shared_graph_has_audio_ = false;
   PlayerContent content_;
   std::vector<std::string> warnings_;
   std::vector<core::TrackId> track_order_;
   bool loaded_ = false;
+  EditorTarget target_ = EditorTarget::none;
+  std::uint64_t retarget_epoch_ = 1;
+  bool has_preview_bookmark_ = false;
+  std::chrono::nanoseconds preview_bookmark_playhead_{0};
   std::unique_ptr<MediaFlowPlayer> player_;
+  std::unique_ptr<MediaFlowExporter> exporter_;
 };
 
 }  // namespace mediaflow::editor
