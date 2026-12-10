@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // 静态图片源阶段：把静态图片素材解码并导入纹理后按 SourceId 缓存，每拍 O(1) 复用。

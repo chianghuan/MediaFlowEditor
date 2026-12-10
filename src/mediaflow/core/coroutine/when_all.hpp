@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // when_all：并发等待一组同类型 Task，按原始顺序返回结果。

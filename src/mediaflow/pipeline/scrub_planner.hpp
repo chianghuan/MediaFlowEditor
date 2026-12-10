@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // scrub 解码策略：在「顺序续解」与「跳关键帧」之间选择，并给出逐帧停止判据。

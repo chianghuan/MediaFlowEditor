@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // 测试用协程桥接：把一个 Task 投递到指定执行器上驱动，并在调用线程同步等待结果。

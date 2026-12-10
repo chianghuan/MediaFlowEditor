@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // Windows 桌面预览用 WASAPI 音频输出后端（实现 hal::IAudioOutput）。

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // 视频参数集提取：把容器 extradata 或带内关键帧里的 SPS / PPS / VPS 拆成有序列表。

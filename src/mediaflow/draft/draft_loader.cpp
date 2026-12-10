@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #include "mediaflow/draft/draft_loader.hpp"
 
 // 异常可能被关闭（Android -fno-exceptions）：解析一律走非抛出重载，字段访问

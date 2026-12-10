@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // 音频图装配单元：按音频轨道建解码与重采样链，末端混音并接入实时 SPSC 环缓或离线导出汇点。

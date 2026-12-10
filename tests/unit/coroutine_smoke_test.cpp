@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 // 协程冒烟用例：验证 C++20 协程在当前工具链下可编译、可挂起、可恢复。
 // 这里刻意手写一个最小协程类型，不依赖第 2 组将要实现的 Task<T> 运行时。
 

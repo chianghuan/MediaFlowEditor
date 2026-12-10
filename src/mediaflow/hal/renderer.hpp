@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // 渲染 / 合成抽象接口（design: 渲染/合成接口与外部纹理互操作 · D14 fence · D17 纹理载荷）。

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // DemuxStage：容器解复用阶段（design D3 / 时间戳展开与不连续 / B 帧重排 / IO 与解码并行）。

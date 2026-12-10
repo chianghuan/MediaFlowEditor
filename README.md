@@ -153,6 +153,16 @@ cmake --build build/preview
 
 - **开发模式**：本项目采用 **SDD（Spec-Driven Development，规格驱动开发）** 与 **TDD（Test-Driven Development，测试驱动开发）** 结合的方式推进——先在 [`openspec/`](openspec/) 与 [`docs/`](docs/) 明确设计契约与边界，再以单元测试（[`tests/unit/`](tests/unit/)）验证实现并保持持续回归。
 - **欢迎共建**：项目正处于持续演进阶段（WIP），欢迎提交 Issue / PR，一起参与核心引擎完善、Filament 跨平台渲染接入、移动端原生后端以及面向 AI Agent 的 CLI 设计与共建。
+- **贡献许可声明**：向本仓库提交 Pull Request 或补丁即表示您同意授权项目版权持有人（Jiang Huan）在项目的双重许可（AGPL-3.0-or-later 及商业许可）下使用与再分发您的贡献。
+
+## 许可证（Dual License）
+
+Copyright © 2026 **Jiang Huan**. All rights reserved.
+
+本项目采用 **GNU AGPLv3 + 商业授权** 双重许可（`AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial`）：
+
+- **开源使用（[`LICENSE`](LICENSE)）**：遵循 **GNU Affero General Public License v3.0 或更高版本**。个人、学习、科研及遵守 AGPLv3 开源义务（含网络/SaaS 服务开源义务）的商业项目均可免费使用。
+- **商业闭源授权（[`LICENSE-COMMERCIAL.md`](LICENSE-COMMERCIAL.md)）**：若需将本引擎集成到闭源桌面/移动端应用，或在闭源云端/AI SaaS 服务中提供能力而不按 AGPLv3 开源您的上层代码，需另行获取作者（Jiang Huan）的书面商业授权。
 
 ## 相关文档
 

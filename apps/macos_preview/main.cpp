@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 // macOS 桌面播放测试：草稿或素材 → 编辑器 → AppKit 窗口。
 //
 // 媒体模式只负责把「素材路径」翻译成一份内建草稿（画布取素材尺寸），之后

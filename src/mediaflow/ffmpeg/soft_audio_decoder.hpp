@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Jiang Huan. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
+
 #pragma once
 
 // FFmpeg 软音频解码后端（音频侧；实现位于 ffmpeg/ 子树，供音频阶段调用）。
