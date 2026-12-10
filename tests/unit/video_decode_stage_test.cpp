@@ -1016,3 +1016,57 @@ TEST(VideoDecodeStage, ForwardLongGopSeekPrunesDeadFramesToConstantPoolFootprint
   EXPECT_TRUE(decoder->peak_in_use <= std::size_t{2});
   EXPECT_TRUE(decoder->fabricated_count() <= std::size_t{2});
 }
+
+TEST(VideoDecodeStage, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotReturnEos) {
+  // 复现 60fps 长 GOP（250 帧）倒放跨 GOP / 子窗口回退时，时间线 30fps 有理数取整与源帧 PTS
+  // 存在亚微秒差（如 333ns）导致的黑帧 bug：
+  // 回退后刚解出比 target 仅小 333ns 的帧时，安全点尚未满足（frames_.back().pts < target），
+  // 但 last_decoded_pts_ + 1us >= target；若 evicted_before_target 未校验目标确实早于当前
+  // 保留窗口，会在 gop_seek_armed_==false 时误判 end_of_stream 造成每 1 秒丢 1 帧黑屏。
+  FakeSource source;
+  source.keyframes = {ms(0), ms(300)};
+  for (int i = 0; i < 40; ++i) {
+    source.packets.push_back(make_packet(i * 10));
+  }
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 8});
+  auto owned = std::make_unique<FakeDecoder>();
+
+  core::InlineExecutor executor;
+  VideoDecodeConfig config;
+  config.reorder_budget.max_frames = 6;
+  config.reorder_budget.max_bytes = 0;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+
+  auto make_ns_request = [](std::chrono::nanoseconds ts) {
+    core::ClipRequest req;
+    req.clip_id = 1;
+    req.source = 1;
+    req.source_ts = ts;
+    req.source_in = ms(350);
+    req.source_out = ms(-1);
+    req.reversed = true;
+    return req;
+  };
+
+  core::TokenId id = 1;
+  // 先从第二个 GOP（300ms）进入倒放。
+  const core::VideoResult first = core::sync_wait(
+      stage.execute(make_clip_token(1, make_ns_request(ms(300)), id++)));
+  ASSERT_EQ(first.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(first), ms(300).count());
+
+  // 跨入第一个长 GOP（0..290ms），目标比帧 280ms 大 333ns（落在 1us 容差内但未达安全点），
+  // 随后继续跨多个 6 帧淘汰边界倒放：每一帧都必须命中而非误判 EOS。
+  const std::vector<std::int64_t> ms_targets{280, 270, 220, 210, 160, 150, 100, 90, 40, 0};
+  for (std::int64_t target_ms : ms_targets) {
+    const std::chrono::nanoseconds target_ns = ms(target_ms) + std::chrono::nanoseconds(333);
+    const core::VideoResult res = core::sync_wait(
+        stage.execute(make_clip_token(1, make_ns_request(target_ns), id++)));
+    ASSERT_EQ(res.status, core::StageStatus::ok);
+    EXPECT_EQ(stamp_of(res), ms(target_ms).count());
+  }
+}

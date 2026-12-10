@@ -81,6 +81,13 @@ class FrameReorderBuffer {
   bool empty() const noexcept { return frames_.empty() && !held_.has_value(); }
   std::size_t size() const noexcept { return frames_.size(); }
   std::size_t cached_bytes() const noexcept { return cached_bytes_; }
+  // 当前重排缓冲中仍保留的最早帧 pts（用于倒放判定目标是否已被预算淘汰出窗口）。
+  std::optional<std::chrono::nanoseconds> earliest_pts() const noexcept {
+    if (frames_.empty()) {
+      return std::nullopt;
+    }
+    return frames_.front().pts;
+  }
   // 本段因预算淘汰过的帧中最大的 pts；有值表示本段前半部已被裁剪，倒放越界时需子窗口回退。
   std::optional<std::chrono::nanoseconds> evicted_max_pts() const noexcept {
     return evicted_max_pts_;

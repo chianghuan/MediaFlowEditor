@@ -187,12 +187,18 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
 
     // 倒放回退：
     // 1. 目标早于当前段实际最早产出帧（越出本 GOP）：回退到前一关键帧；
-    // 2. 长 GOP 下缓冲因内存/帧数预算淘汰了头部早帧，且本段已推进到/越过目标（或已耗尽）：
+    // 2. 长 GOP 下缓冲因内存/帧数预算淘汰了头部早帧，且目标确实落在当前保留窗口之前
+    //    （frames_ 为空或 source_ts + 容差 < earliest_pts），且本段已推进到/越过目标（或已耗尽）：
     //    触发子窗口回退，重新从当前关键帧解码到目标，只留靠近目标的有界窗口，彻底杜绝 OOM。
+    //    注意：必须确认目标早于当前保留窗口，否则回退后重新解码到目标附近、仅差几百纳秒未达
+    //    安全点时，会因 evicted_max_pts_ 非空且 gop_seek_armed_==false 误判 EOS 导致黑帧。
     const bool below_segment_start =
         segment_start_pts_.has_value() && source_ts + kSelectionTolerance < *segment_start_pts_;
+    const std::optional<std::chrono::nanoseconds> earliest_cached = reorder_.earliest_pts();
+    const bool target_below_cached =
+        !earliest_cached.has_value() || source_ts + kSelectionTolerance < *earliest_cached;
     const bool evicted_before_target =
-        reorder_.evicted_max_pts().has_value() &&
+        reorder_.evicted_max_pts().has_value() && target_below_cached &&
         (demux_exhausted_ || (last_decoded_pts_.has_value() &&
                               *last_decoded_pts_ + kSelectionTolerance >= source_ts));
     if (reversed && (below_segment_start || evicted_before_target)) {
