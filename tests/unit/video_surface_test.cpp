@@ -60,7 +60,8 @@ TEST(VideoSurface, FakeImplementationSatisfiesContract) {
   const SurfaceInfo info = surface.info();
   EXPECT_EQ(info.width, std::uint32_t{640});
   EXPECT_EQ(info.height, std::uint32_t{360});
-  EXPECT_TRUE(&surface.renderer() != nullptr);
+  const mediaflow::hal::IRenderer* const renderer = &surface.renderer();
+  EXPECT_TRUE(renderer != nullptr);
 
   VideoToken token;
   EXPECT_TRUE(surface.present(token, FrameRef{}).ok());

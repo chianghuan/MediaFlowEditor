@@ -50,11 +50,11 @@ UploadConfig make_config(hal::TextureKind input_kind) {
 
 TEST(UploadStage, ImportsTextureWithoutCopyingFrame) {
   core::InlineExecutor executor;
+  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4));
   std::unique_ptr<hal::IRenderer> renderer =
       hal::mediaflow_hal_create_mock_renderer(std::chrono::milliseconds(1));
   hal::IGpuContext& context = renderer->context();
 
-  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4));
   core::BufferHandle handle = bytes.acquire();
   ASSERT_TRUE(handle.valid());
   std::memset(handle.data(), 0x5a, handle.size());
@@ -101,10 +101,10 @@ TEST(UploadStage, ImportsTextureWithoutCopyingFrame) {
 
 TEST(UploadStage, ImportedTextureKeepsSourceAliveAfterFlowDestroyed) {
   core::InlineExecutor executor;
+  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4), 0);
   std::unique_ptr<hal::IRenderer> renderer =
       hal::mediaflow_hal_create_mock_renderer(std::chrono::milliseconds(1));
   hal::IGpuContext& context = renderer->context();
-  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4), 0);
   core::VideoResult result;
   const void* source_payload = nullptr;
 
@@ -136,11 +136,11 @@ TEST(UploadStage, ImportedTextureKeepsSourceAliveAfterFlowDestroyed) {
 
 TEST(UploadStage, ReportsFailureWhenImportPathUnsupported) {
   core::InlineExecutor executor;
+  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4));
   std::unique_ptr<hal::IRenderer> renderer =
       hal::mediaflow_hal_create_mock_renderer(std::chrono::milliseconds(1));
   hal::IGpuContext& context = renderer->context();
 
-  core::FrameBufferPool bytes(core::byte_buffer_traits(4 * 4 * 4));
   const core::FrameRef source_frame{bytes.acquire()};
 
   core::VideoFlowBuilder builder;

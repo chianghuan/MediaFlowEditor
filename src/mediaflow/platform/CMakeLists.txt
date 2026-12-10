@@ -3,6 +3,7 @@
 # 目录约定：
 #   common/   跨平台参考/CPU 实现（零 OS SDK，所有平台可编译与单测）
 #   windows/  Windows 平台后端（Win32 窗口、Surface、WASAPI 音频；未来 D3D11/MF）
+#   macos/    macOS 平台后端（AppKit 窗口、Surface、CoreAudio 音频；开发期桌面预览）
 #   ios/      iOS 平台后端预留（未来 VideoToolbox / Metal / AudioUnit）
 #   android/  Android 平台后端预留（未来 MediaCodec / Vulkan-GLES / AAudio）
 
@@ -16,6 +17,9 @@ if(WIN32 AND MEDIAFLOW_BUILD_DESKTOP_PREVIEW)
   add_subdirectory(windows)
 elseif(APPLE)
   add_subdirectory(ios)
+  if(NOT IOS AND MEDIAFLOW_BUILD_DESKTOP_PREVIEW)
+    add_subdirectory(macos)
+  endif()
 elseif(ANDROID)
   add_subdirectory(android)
 endif()

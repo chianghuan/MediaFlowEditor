@@ -30,7 +30,7 @@ class IAudioOutput;
 
 namespace mediaflow::editor {
 
-class EditorRuntime;
+struct EditorRuntime;
 class MediaFlowPlayer;
 class VideoSurface;
 

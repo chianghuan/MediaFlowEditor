@@ -528,7 +528,7 @@ class AudioTrackStage final : public core::AudioStage {
     }
   }
 
-  core::TrackId track_ = 0;
+  [[maybe_unused]] core::TrackId track_ = 0;
   const SourceTable& sources_;
 
   std::mutex reader_mutex_;

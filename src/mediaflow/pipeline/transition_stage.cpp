@@ -14,8 +14,6 @@ using core::StageError;
 using core::VideoResult;
 using core::StageStatus;
 
-constexpr std::uint32_t kChannels = 4;
-
 bool config_supported(const TransitionConfig& config) noexcept {
   return is_rgb_layout(config.frame.layout) && is_8bit_layout(config.frame.color) &&
          config.frame.width > 0 && config.frame.height > 0 &&

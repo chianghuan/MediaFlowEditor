@@ -72,6 +72,11 @@ if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
     unit/desktop_window_test.cpp
   )
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_windows)
+elseif(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND APPLE AND NOT IOS)
+  target_sources(mediaflow_unit_tests PRIVATE
+    unit/macos_window_test.cpp
+  )
+  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_macos)
 endif()
 
 # 容器与软解码用例只在检测到 FFmpeg 时注册；无 FFmpeg 环境下核心模块测试照常运行。
