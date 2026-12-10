@@ -105,6 +105,12 @@ void MediaFlowEditor::set_metrics(core::Metrics* metrics) noexcept {
   runtime_->metrics = metrics;
 }
 
+core::BackendRegistry& MediaFlowEditor::backends() noexcept { return runtime_->backends; }
+
+const core::BackendRegistry& MediaFlowEditor::backends() const noexcept {
+  return runtime_->backends;
+}
+
 Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output) {
   if (!loaded_) {
     return ErrorCode::not_ready;

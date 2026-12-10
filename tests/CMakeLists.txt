@@ -107,6 +107,13 @@ if(MEDIAFLOW_FFMPEG_FOUND)
     unit/video_surface_test.cpp
   )
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::editor)
+
+  if(APPLE)
+    target_sources(mediaflow_unit_tests PRIVATE
+      unit/videotoolbox_decoder_test.cpp
+    )
+    target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_apple)
+  endif()
 endif()
 
 add_test(NAME mediaflow_unit_tests COMMAND mediaflow_unit_tests)

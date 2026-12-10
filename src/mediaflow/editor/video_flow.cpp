@@ -101,26 +101,55 @@ constexpr hal::ColorInfo kWorkingColor{hal::ColorPrimaries::bt709, hal::Transfer
                                        hal::MatrixCoefficients::identity, hal::ColorRange::full,
                                        hal::BitDepth::bit8};
 
-std::optional<pipeline::PixelLayout> pixel_layout(ffmpeg::YuvFormat format) noexcept {
+std::optional<pipeline::PixelLayout> pixel_layout_from_decoded(
+    hal::DecodedPixelFormat format) noexcept {
   switch (format) {
-    case ffmpeg::YuvFormat::yuv420p:
+    case hal::DecodedPixelFormat::yuv420p:
       return pipeline::PixelLayout::yuv420p;
-    case ffmpeg::YuvFormat::yuv422p:
+    case hal::DecodedPixelFormat::yuv422p:
       return pipeline::PixelLayout::yuv422p;
-    case ffmpeg::YuvFormat::yuv444p:
+    case hal::DecodedPixelFormat::yuv444p:
       return pipeline::PixelLayout::yuv444p;
-    case ffmpeg::YuvFormat::nv12:
+    case hal::DecodedPixelFormat::nv12:
       return pipeline::PixelLayout::nv12;
-    case ffmpeg::YuvFormat::yuv420p10le:
+    case hal::DecodedPixelFormat::yuv420p10le:
+    case hal::DecodedPixelFormat::unknown:
       return std::nullopt;
   }
   return std::nullopt;
 }
 
+std::unique_ptr<hal::IVideoDecoder> create_decoder_by_name(const core::BackendRegistry& backends,
+                                                           std::string_view name,
+                                                           bool probe_single_thread) {
+  if (!name.empty()) {
+    core::Expected<std::unique_ptr<core::Backend>> created =
+        backends.create(core::BackendKind::decoder, name);
+    if (created && created.value() != nullptr) {
+      if (auto* adapter = dynamic_cast<hal::VideoDecoderBackend*>(created.value().get());
+          adapter != nullptr) {
+        if (std::unique_ptr<hal::IVideoDecoder> dec = adapter->take_decoder()) {
+          return dec;
+        }
+      }
+    }
+    return nullptr;
+  }
+  ffmpeg::SoftDecoderOptions options;
+  if (probe_single_thread) {
+    options.thread_count = 1;
+  }
+  return std::make_unique<ffmpeg::FFmpegSoftVideoDecoder>(options);
+}
+
 hal::DecoderConfig decoder_config(const TrackRuntime& state, std::uint32_t fps) {
   hal::DecoderConfig config;
-  const ffmpeg::FFmpegSoftVideoDecoder probe;
-  config.selected_capabilities = probe.query_capabilities();
+  config.selected_capabilities.codec =
+      state.codec_name.empty() ? std::string_view("h264") : std::string_view(state.codec_name);
+  config.selected_capabilities.max_width = 8192;
+  config.selected_capabilities.max_height = 8192;
+  config.selected_capabilities.max_session_count = 1;
+  config.selected_capabilities.supports_adaptive_resolution = true;
   config.width = state.width;
   config.height = state.height;
   config.fps_numerator = fps;
@@ -294,60 +323,86 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
     runtime.parameter_sets.emplace_back(set.begin(), set.end());
   }
 
-  // 探测首帧布局：解码输出的像素排布由解码器决定。首帧探测只需单线程，避免无谓拉起线程池。
-  ffmpeg::SoftDecoderOptions probe_options;
-  probe_options.thread_count = 1;
-  ffmpeg::FFmpegSoftVideoDecoder decoder(probe_options);
-  if (const Status configured =
-          decoder.configure(decoder_config(runtime, runtime_.clock.fps_numerator()));
-      !configured.ok()) {
-    return configured;
+  // 按能力工厂优先尝试已注册的平台硬解（如 Apple VideoToolbox），失败自动回落 FFmpeg 软解。
+  std::vector<std::string> candidates;
+  for (const core::BackendInfo& info : runtime_.backends.available(core::BackendKind::decoder)) {
+    candidates.push_back(info.name);
   }
+  candidates.emplace_back();  // 空串代表内建 FFmpeg 软解兜底
 
-  core::VideoToken token;
-  if (const Status rewound = reader->seek(std::chrono::nanoseconds::zero()); !rewound.ok()) {
-    return rewound;
-  }
-  bool decoded = false;
-  for (std::size_t attempt = 0; attempt < 4096 && !decoded; ++attempt) {
-    core::Expected<ffmpeg::EncodedPacket> packet =
-        core::sync_wait(reader->next_packet(StreamKind::video));
-    if (!packet) {
-      if (packet.error() == core::ErrorCode::container_eof) {
-        static_cast<void>(decoder.signal_end_of_stream());
-        core::Expected<hal::DecodedFrame> frame = core::sync_wait(decoder.retrieve(token));
-        if (frame && frame.value().frame.valid()) {
-          decoded = true;
-          break;
+  Status last_error = core::ErrorCode::decode_failed;
+  bool probed = false;
+  for (const std::string& candidate : candidates) {
+    std::unique_ptr<hal::IVideoDecoder> decoder =
+        create_decoder_by_name(runtime_.backends, candidate, /*probe_single_thread=*/true);
+    if (!decoder) {
+      continue;
+    }
+    const Status configured =
+        decoder->configure(decoder_config(runtime, runtime_.clock.fps_numerator()));
+    if (!configured.ok()) {
+      last_error = configured;
+      continue;
+    }
+    if (const Status rewound = reader->seek(std::chrono::nanoseconds::zero()); !rewound.ok()) {
+      return rewound;
+    }
+
+    core::VideoToken token;
+    std::optional<hal::DecodedFrame> first_frame;
+    Status probe_status{};
+    for (std::size_t attempt = 0; attempt < 4096 && !first_frame.has_value(); ++attempt) {
+      core::Expected<ffmpeg::EncodedPacket> packet =
+          core::sync_wait(reader->next_packet(StreamKind::video));
+      if (!packet) {
+        if (packet.error() == core::ErrorCode::container_eof) {
+          static_cast<void>(decoder->signal_end_of_stream());
+          core::Expected<hal::DecodedFrame> drained = core::sync_wait(decoder->retrieve(token));
+          if (drained && drained.value().frame.valid()) {
+            first_frame = std::move(drained.value());
+            break;
+          }
         }
+        probe_status = packet.error();
+        break;
       }
-      return packet.error();
+      if (const Status submitted = decoder->submit_packet(packet.value()); !submitted.ok()) {
+        probe_status = submitted;
+        break;
+      }
+      core::Expected<hal::DecodedFrame> frame = core::sync_wait(decoder->retrieve(token));
+      if (frame) {
+        if (frame.value().frame.valid()) {
+          first_frame = std::move(frame.value());
+        }
+      } else if (frame.error() != core::ErrorCode::not_ready) {
+        probe_status = frame.error();
+        break;
+      }
     }
-    if (const Status submitted = decoder.submit_packet(packet.value()); !submitted.ok()) {
-      return submitted;
+
+    if (!first_frame.has_value()) {
+      last_error = probe_status.ok() ? Status(core::ErrorCode::decode_failed) : probe_status;
+      continue;
     }
-    core::Expected<hal::DecodedFrame> frame = core::sync_wait(decoder.retrieve(token));
-    if (frame) {
-      decoded = frame.value().frame.valid();
-    } else if (frame.error() != core::ErrorCode::not_ready) {
-      return frame.error();
+    const std::optional<pipeline::PixelLayout> mapped =
+        pixel_layout_from_decoded(first_frame->pixel_format);
+    if (!mapped || first_frame->width == 0 || first_frame->height == 0) {
+      last_error = core::ErrorCode::unsupported_format;
+      continue;
     }
-  }
-  if (!decoded) {
-    return core::ErrorCode::decode_failed;
+
+    runtime.decoder_backend = candidate;
+    runtime.decoded_width = first_frame->width;
+    runtime.decoded_height = first_frame->height;
+    runtime.pixel_layout = *mapped;
+    probed = true;
+    break;
   }
 
-  const std::optional<ffmpeg::YuvLayout> layout = decoder.layout();
-  if (!layout || layout->bytes_per_sample != 1) {
-    return core::ErrorCode::unsupported_format;
+  if (!probed) {
+    return last_error;
   }
-  const std::optional<pipeline::PixelLayout> mapped = pixel_layout(layout->format);
-  if (!mapped) {
-    return core::ErrorCode::unsupported_format;
-  }
-  runtime.decoded_width = layout->width;
-  runtime.decoded_height = layout->height;
-  runtime.pixel_layout = *mapped;
 
   if (const Status rewound = reader->seek(std::chrono::nanoseconds::zero()); !rewound.ok()) {
     return rewound;
@@ -427,9 +482,13 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   const std::string name = "track." + std::to_string(track);
   core::SerialExecutor& decode_executor = runtime_.track_executor(track);
   auto& demux = *state.demux;
+  std::unique_ptr<hal::IVideoDecoder> track_decoder =
+      create_decoder_by_name(runtime_.backends, state.decoder_backend, /*probe_single_thread=*/false);
+  if (!track_decoder) {
+    track_decoder = std::make_unique<ffmpeg::FFmpegSoftVideoDecoder>();
+  }
   auto& decode = builder.add_stage<pipeline::VideoDecodeStage>(
-      name + ".decode", decode_executor,
-      std::make_unique<ffmpeg::FFmpegSoftVideoDecoder>(), demux, std::move(decode_config));
+      name + ".decode", decode_executor, std::move(track_decoder), demux, std::move(decode_config));
   // ColorConvertStage 无共享可变状态（仅线程安全缓冲池），直接挂线程池实现多轨与多帧并行色转。
   auto& color = builder.add_stage<pipeline::ColorConvertStage>(name + ".color", runtime_.pool,
                                                                std::move(color_config));

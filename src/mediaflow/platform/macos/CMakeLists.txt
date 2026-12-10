@@ -21,7 +21,7 @@ set_source_files_properties(cocoa_window.mm PROPERTIES
 
 target_include_directories(mediaflow_platform_macos PUBLIC ${PROJECT_SOURCE_DIR}/src)
 target_link_libraries(mediaflow_platform_macos
-  PUBLIC mediaflow::platform_common mediaflow::editor
+  PUBLIC mediaflow::platform_common mediaflow::platform_apple mediaflow::editor
   PRIVATE
     "-framework Cocoa"
     "-framework CoreGraphics"

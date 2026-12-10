@@ -17,6 +17,7 @@
 #include <string_view>
 #include <vector>
 
+#include "mediaflow/core/backend/backend_registry.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/effect_params.hpp"
 #include "mediaflow/core/runtime/request.hpp"
@@ -104,6 +105,10 @@ class MediaFlowEditor {
   // 宿主注入可观测性采集器：非空时所有 stage 自动打点；必须在 attach_surface
   // 之前设置（或在 detach 后重建图之前），下次 compile 时透传到 Flow。
   void set_metrics(core::Metrics* metrics) noexcept;
+
+  // 平台能力注册表：宿主在 attach_surface 前注册硬解/渲染等平台后端（如 Apple VideoToolbox）。
+  core::BackendRegistry& backends() noexcept;
+  const core::BackendRegistry& backends() const noexcept;
 
  private:
   explicit MediaFlowEditor(EditorConfig config);

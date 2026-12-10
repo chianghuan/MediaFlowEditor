@@ -44,6 +44,8 @@ struct TrackRuntime {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   std::string codec_name;
+  // 探测阶段选定的解码器后端名（空串表示使用内建 FFmpeg 软解）。
+  std::string decoder_backend;
   // 探测得到的解码输出布局；decoded_width 为 0 表示尚未准备。
   std::uint32_t decoded_width = 0;
   std::uint32_t decoded_height = 0;

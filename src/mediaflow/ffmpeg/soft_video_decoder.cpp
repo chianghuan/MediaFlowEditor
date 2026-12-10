@@ -531,6 +531,25 @@ class FFmpegSoftVideoDecoder::Impl {
     decoded.pts = frame_pts();
     decoded.completion_fence = 0;  // 同步解码：立即完成
     decoded.color = output_color_;
+    decoded.width = layout_->width;
+    decoded.height = layout_->height;
+    switch (layout_->format) {
+      case YuvFormat::yuv420p:
+        decoded.pixel_format = hal::DecodedPixelFormat::yuv420p;
+        break;
+      case YuvFormat::yuv422p:
+        decoded.pixel_format = hal::DecodedPixelFormat::yuv422p;
+        break;
+      case YuvFormat::yuv444p:
+        decoded.pixel_format = hal::DecodedPixelFormat::yuv444p;
+        break;
+      case YuvFormat::nv12:
+        decoded.pixel_format = hal::DecodedPixelFormat::nv12;
+        break;
+      case YuvFormat::yuv420p10le:
+        decoded.pixel_format = hal::DecodedPixelFormat::yuv420p10le;
+        break;
+    }
     decoded.decode_latency = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - started);
     latency_ = decoded.decode_latency;

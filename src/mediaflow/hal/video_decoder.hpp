@@ -13,11 +13,14 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "mediaflow/core/backend/backend_registry.hpp"
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
@@ -62,6 +65,17 @@ struct DecoderConfig {
   ColorInfo output_color;
 };
 
+// 解码产出的紧凑平面 YUV 格式标识（自描述，供装配层按真实解码输出建色转链，
+// 不依赖具体解码器子类）。
+enum class DecodedPixelFormat : std::uint8_t {
+  unknown = 0,
+  yuv420p,
+  yuv422p,
+  yuv444p,
+  nv12,
+  yuv420p10le,
+};
+
 // 解码输出：FrameRef + fence 完成信号 + 实际解码延迟。
 struct DecodedFrame {
   core::FrameRef frame;                                       // 只读帧视图
@@ -72,6 +86,10 @@ struct DecodedFrame {
   std::uint64_t completion_fence = 0;                         // 0 = 立即完成
   // 输出表面的色彩描述；逐跳传递，下游不得猜测。
   ColorInfo color;
+  // 解码产出的有效像素尺寸与平面布局；0 / unknown 表示由上下文推断（兼容旧 mock/测试）。
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  DecodedPixelFormat pixel_format = DecodedPixelFormat::unknown;
 };
 
 // 视频解码接口（平台后端必须实现）。
@@ -119,6 +137,25 @@ class IVideoDecoder {
 
   // 当前解码延迟估计；同步模块在播放期周期性读取。
   virtual std::chrono::nanoseconds latency() const noexcept = 0;
+};
+
+// 将任意 IVideoDecoder 包装为 core::Backend，供平台后端注册到 BackendRegistry，
+// 上层装配通过能力工厂获取解码器所有权而无需依赖具体平台头文件。
+class VideoDecoderBackend final : public core::Backend {
+ public:
+  VideoDecoderBackend(std::string name, std::unique_ptr<IVideoDecoder> decoder)
+      : name_(std::move(name)), decoder_(std::move(decoder)) {}
+
+  core::BackendKind kind() const noexcept override { return core::BackendKind::decoder; }
+  std::string_view name() const noexcept override { return name_; }
+
+  IVideoDecoder* decoder() noexcept { return decoder_.get(); }
+  const IVideoDecoder* decoder() const noexcept { return decoder_.get(); }
+  std::unique_ptr<IVideoDecoder> take_decoder() noexcept { return std::move(decoder_); }
+
+ private:
+  std::string name_;
+  std::unique_ptr<IVideoDecoder> decoder_;
 };
 
 }  // namespace mediaflow::hal

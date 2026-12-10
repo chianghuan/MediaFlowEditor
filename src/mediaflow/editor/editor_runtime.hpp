@@ -8,6 +8,7 @@
 #include <memory>
 #include <unordered_map>
 
+#include "mediaflow/core/backend/backend_registry.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/executor/thread_pool_executor.hpp"
@@ -74,6 +75,8 @@ struct EditorRuntime {
   }
   core::FixedIntervalClock clock;
   core::EffectParamsVersion params;
+  // 平台能力工厂：宿主在 attach_surface 前注册硬解/渲染等平台后端，未注册时回落 FFmpeg 软解。
+  core::BackendRegistry backends;
   // 宿主注入可观测性采集器；VideoFlow::compile 时透传到 Flow。
   core::Metrics* metrics = nullptr;
 

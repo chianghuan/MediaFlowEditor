@@ -27,6 +27,7 @@
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/media_probe.hpp"
 #include "mediaflow/editor/player.hpp"
+#include "mediaflow/platform/apple/apple_backends.hpp"
 #include "mediaflow/platform/macos/cocoa_surface.hpp"
 #include "mediaflow/platform/macos/coreaudio_output.hpp"
 
@@ -354,6 +355,8 @@ int run_editor(const Options& options) {
     return 1;
   }
   MediaFlowEditor& editor = *created.value();
+  // 注册 Apple VideoToolbox 硬件视频解码器；不支持的码流由 VideoFlow 自动回落 FFmpeg 软解。
+  static_cast<void>(mediaflow::platform::apple::register_apple_backends(editor.backends()));
 
   ConsoleMetricsSink metrics_sink;
   Metrics metrics(metrics_sink);
