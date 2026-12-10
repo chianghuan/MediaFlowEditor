@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "mediaflow/core/error.hpp"
@@ -50,6 +51,10 @@ struct MuxOptions {
   // true：由封装器按解码时间缓冲并排出交错顺序（MP4/MOV 默认）。
   // false：按调用方提交顺序原样写出，顺序合法性由调用方负责（分片/流式）。
   bool interleave = true;
+  // true：对 MP4/MOV 启用 +faststart，在 write_trailer 时将 moov 索引移至文件头支持流式秒开。
+  bool fast_start = false;
+  // 可选容器级元数据（如 title / comment / creation_time）。
+  std::vector<std::pair<std::string, std::string>> metadata;
 };
 
 // 容器封装接口（平台无关；容器库后端实现）。

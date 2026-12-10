@@ -15,6 +15,7 @@ extern "C" {
 #include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/pixfmt.h>
@@ -248,8 +249,8 @@ class MuxStage::Impl {
   struct StreamState {
     hal::StreamKind kind = hal::StreamKind::video;
     std::chrono::nanoseconds frame_duration{0};
-    bool has_last_pts = false;
-    std::chrono::nanoseconds last_pts{0};
+    bool has_last_dts = false;
+    std::chrono::nanoseconds last_dts{0};
     std::int64_t duration_ticks = 0;
   };
 
@@ -275,6 +276,7 @@ class MuxStage::Impl {
   bool header_written_ = false;
   bool trailer_written_ = false;
   bool interleave_ = true;
+  bool fast_start_ = false;
 };
 
 core::Status MuxStage::Impl::configure_video(AVStream* stream,
@@ -422,6 +424,12 @@ core::Status MuxStage::Impl::open(const std::string& path, std::string_view form
   }
 
   interleave_ = mux_options.interleave;
+  fast_start_ = mux_options.fast_start;
+  for (const auto& [key, value] : mux_options.metadata) {
+    if (!key.empty()) {
+      av_dict_set(&format_->metadata, key.c_str(), value.c_str(), 0);
+    }
+  }
   return {};
 }
 
@@ -432,7 +440,12 @@ core::Status MuxStage::Impl::write_header() {
   if (header_written_) {
     return reject("write_header called twice");
   }
-  const int result = avformat_write_header(format_, nullptr);
+  AVDictionary* options = nullptr;
+  if (fast_start_) {
+    av_dict_set(&options, "movflags", "+faststart", 0);
+  }
+  const int result = avformat_write_header(format_, options != nullptr ? &options : nullptr);
+  av_dict_free(&options);
   if (result < 0) {
     return fail("avformat_write_header", result);
   }
@@ -470,9 +483,15 @@ core::Status MuxStage::Impl::submit_packet(const EncodedPacket& packet) {
   if (state.kind != packet.kind) {
     return reject("packet kind does not match its stream parameters");
   }
-  if (state.has_last_pts && packet.pts <= state.last_pts) {
+  // 同流按解码序（DTS）严格递增校验：兼容含 B 帧的合法重排码流，同时拒绝乱序/重复包。
+  if (packet.pts < packet.dts) {
     tracer_.logf(core::LogLevel::warn, core::TraceContext{},
-                 "mux: stream %u pts is not strictly increasing", packet.stream_index);
+                 "mux: stream %u packet pts < dts", packet.stream_index);
+    return core::ErrorCode::mux_pts_not_monotonic;
+  }
+  if (state.has_last_dts && packet.dts <= state.last_dts) {
+    tracer_.logf(core::LogLevel::warn, core::TraceContext{},
+                 "mux: stream %u dts is not strictly increasing", packet.stream_index);
     return core::ErrorCode::mux_pts_not_monotonic;
   }
   if (packet.kind == hal::StreamKind::video) {
@@ -517,8 +536,8 @@ core::Status MuxStage::Impl::submit_packet(const EncodedPacket& packet) {
     return fail(interleave_ ? "av_interleaved_write_frame" : "av_write_frame", result);
   }
 
-  state.last_pts = packet.pts;
-  state.has_last_pts = true;
+  state.last_dts = packet.dts;
+  state.has_last_dts = true;
   return {};
 }
 
@@ -554,6 +573,7 @@ void MuxStage::Impl::close() noexcept {
   header_written_ = false;
   trailer_written_ = false;
   interleave_ = true;
+  fast_start_ = false;
 }
 
 MuxStage::MuxStage(core::TokenTracer tracer)

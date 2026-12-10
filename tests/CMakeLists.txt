@@ -90,6 +90,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
     unit/sample_converter_test.cpp
     unit/soft_audio_decoder_test.cpp
     unit/soft_video_decoder_test.cpp
+    unit/soft_video_encoder_test.cpp
     unit/time_mapping_test.cpp
   )
   # 容器测试直接构造原生包验证所有权；FFmpeg 头按 SYSTEM 引入，避免触发 -Werror。

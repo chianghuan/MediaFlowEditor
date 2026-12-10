@@ -30,10 +30,11 @@ enum class ErrorCode : std::uint16_t {
   not_registered = 8,
   backend_creation_failed = 9,
 
-  // 解码：100-199
+  // 编解码：100-199
   decode_failed = 100,
   unsupported_format = 101,
   missing_parameter_sets = 102,  // configure 硬解码器时缺少 SPS/PPS/VPS（MediaCodec 强制）
+  encode_failed = 103,
 
   // 渲染：200-299
   render_failed = 200,
@@ -84,6 +85,8 @@ constexpr std::string_view error_message(ErrorCode code) noexcept {
       return "unsupported format";
     case ErrorCode::missing_parameter_sets:
       return "missing parameter sets (SPS/PPS/VPS required by backend)";
+    case ErrorCode::encode_failed:
+      return "encode failed";
     case ErrorCode::render_failed:
       return "render failed";
     case ErrorCode::audio_failed:

@@ -27,6 +27,7 @@ add_library(mediaflow_ffmpeg STATIC
   sample_converter.cpp
   soft_audio_decoder.cpp
   soft_video_decoder.cpp
+  soft_video_encoder.cpp
   time_base.cpp
   timestamp_unwrapper.cpp
 )

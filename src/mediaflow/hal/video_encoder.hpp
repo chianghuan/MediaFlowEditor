@@ -30,6 +30,35 @@ enum class VideoCodec : std::uint8_t {
   av1,
 };
 
+enum class VideoQualityPreset : std::uint8_t {
+  low = 0,
+  standard,
+  high,
+  ultra,
+};
+
+enum class VideoRateControlMode : std::uint8_t {
+  preset_auto = 0,   // 按 quality_preset + 分辨率/帧率/codec 自动推导（若 bitrate > 0 则按 vbr）
+  constant_quality,  // 恒定画质（quality in [0.0, 1.0]，各后端内部映射 CRF/QP/Quality）
+  vbr,               // 可变码率（bitrate + max_bitrate VBV 上限）
+  cbr,               // 恒定码率
+};
+
+enum class EncoderSpeedPreset : std::uint8_t {
+  fast = 0,
+  balanced,
+  quality,
+};
+
+enum class VideoProfile : std::uint8_t {
+  auto_select = 0,
+  h264_baseline,
+  h264_main,
+  h264_high,
+  hevc_main,
+  hevc_main10,
+};
+
 // 编码能力描述（导出图编译期经后端工厂查询）。
 struct VideoEncoderCapabilities {
   VideoCodec codec = VideoCodec::h264;
@@ -46,9 +75,20 @@ struct VideoEncoderConfig {
   std::uint32_t height = 0;
   std::uint32_t fps_numerator = 30;
   std::uint32_t fps_denominator = 1;
-  std::uint32_t bitrate = 0;  // bit/s；0 表示由后端按质量目标决定
+  std::uint64_t bitrate = 0;  // bit/s；0 表示由后端按质量预设决定
   // 期望输入色彩描述；与后端能力不匹配时 configure 返回 unsupported_format。
   ColorInfo input_color;
+
+  // 码控与画质扩展参数：
+  VideoProfile profile = VideoProfile::auto_select;
+  EncoderSpeedPreset speed_preset = EncoderSpeedPreset::balanced;
+  VideoRateControlMode rate_control = VideoRateControlMode::preset_auto;
+  VideoQualityPreset quality_preset = VideoQualityPreset::high;
+  float quality = 0.8F;                              // constant_quality 归一化画质 [0.0, 1.0]
+  std::uint64_t max_bitrate = 0;                     // vbr 峰值上限；0 表示默认 1.5x bitrate
+  std::chrono::milliseconds keyframe_interval{2000}; // 0 表示 All-Intra 全关键帧
+  int max_b_frames = -1;                             // < 0 按后端与 profile 默认；0 禁用 B 帧
+  bool closed_gop = true;
 };
 
 // 视频流参数：编码阶段产出、封装阶段消费的流级元信息。
