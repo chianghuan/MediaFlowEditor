@@ -65,13 +65,19 @@ class PacketPrefetcher {
   // 更新读取代次：旧代次的在途读与缓存一律作废（design D4 双重校验）。
   void set_epoch(std::uint64_t epoch);
 
+  // 同 GOP 前向续解：将读取代次推进至新 epoch，解除打断并保留尚未消费的预读缓存。
+  void continue_epoch(std::uint64_t epoch);
+
+  // 当前预读器是否保持流连续（无丢包、无 EOF、无错误、无在途 IO），可安全前向续解。
+  bool can_continue() const noexcept;
+
   // barrier 已物理定位后重新武装：清掉旧代次的耗尽/错误状态并补位，
   // 不调用 source（定位由 SourceGate 完成）。
   void restart();
 
   // 主动打断预读并立即唤醒挂起在 next() 上的消费端协程（使其返回 cancelled）。
-  // 可跨线程调用；后续 restart/seek/flush/clear_abort 会解除打断状态。
-  void abort() noexcept;
+  // preserve_cache=true 时仅停止新预读并唤醒等待者，保留已缓存的未消费包供同 GOP 续解判断。
+  void abort(bool preserve_cache = false) noexcept;
 
   // 解除由 abort() 置位的打断状态（供新代次恢复时使用）。
   void clear_abort() noexcept;

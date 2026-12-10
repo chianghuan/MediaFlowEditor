@@ -9,13 +9,18 @@
 #include <string>
 #include <vector>
 
+#include "mediaflow/core/coroutine/sync_wait.hpp"
+#include "mediaflow/core/runtime/epoch_source.hpp"
+#include "mediaflow/core/runtime/frame_output.hpp"
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/editor.hpp"
+#include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/exporter.hpp"
 #include "mediaflow/editor/grabber.hpp"
 #include "mediaflow/editor/media_extract.hpp"
 #include "mediaflow/editor/media_probe.hpp"
 #include "mediaflow/editor/surface.hpp"
+#include "mediaflow/editor/video_flow.hpp"
 #include "mediaflow/ffmpeg/soft_image_decoder.hpp"
 #include "mediaflow/ffmpeg/soft_image_encoder.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
@@ -505,4 +510,102 @@ TEST(MediaExtract, KeyframeOnlyModesExtractAllKeyframesAndNearestKeyframeFast) {
   const auto p_sheet = probe_media(near_sheet.string());
   ASSERT_TRUE(p_sheet.has_value());
   EXPECT_TRUE(p_sheet.value().width > 700U);
+}
+
+TEST(VideoFlow, SameGopForwardSeekSkipsReaderSeekAndDecoderFlush) {
+  const std::filesystem::path bbb = data_path("media-720p/BigBuckBunny-720p.mp4");
+  ASSERT_TRUE(std::filesystem::exists(bbb));
+
+  mediaflow::editor::PlayerContent content;
+  content.canvas_width = 1280;
+  content.canvas_height = 720;
+  content.duration = std::chrono::seconds(10);
+  content.sources[1] = mediaflow::editor::SourceEntry{bbb.string()};
+  content.track_kinds[1] = mediaflow::editor::TrackKind::video;
+  mediaflow::core::Clip clip;
+  clip.id = 1;
+  clip.track = 1;
+  clip.source = 1;
+  clip.timeline_start = std::chrono::nanoseconds::zero();
+  clip.source_in = std::chrono::nanoseconds::zero();
+  clip.source_out = std::chrono::seconds(10);
+  clip.speed = 1.0;
+  ASSERT_TRUE(content.timeline.add_clip(clip).ok());
+
+  mediaflow::editor::EditorRuntime runtime(mediaflow::core::RationalFps{24, 1});
+  DesktopCpuRenderer renderer;
+  mediaflow::editor::VideoFlow video(runtime, renderer);
+
+  struct NullCommitter final : public mediaflow::core::IFrameCommitter {
+    mediaflow::core::FrameRef last;
+    Status commit(const mediaflow::core::VideoToken& /*token*/,
+                  const mediaflow::core::FrameRef& frame) override {
+      last = frame;
+      return {};
+    }
+  } committer;
+
+  ASSERT_TRUE(video.compile(content).ok());
+  ASSERT_TRUE(video.attach_export_sink(committer).ok());
+
+  mediaflow::core::EpochSource epochs;
+  mediaflow::core::TokenId token_id = 1;
+
+  auto seek_and_decode = [&](std::chrono::nanoseconds pts) {
+    const std::uint64_t epoch = epochs.advance();
+    video.quiesce(epoch, pts);
+    ASSERT_TRUE(video.position_sources(epoch, pts).ok());
+    ASSERT_TRUE(video.reset_local(epoch, pts).ok());
+    video.resume(epoch);
+
+    const mediaflow::core::TokenId id = token_id++;
+    ASSERT_TRUE(video.export_sink() != nullptr);
+    video.export_sink()->resume(id, std::chrono::nanoseconds::zero(), false);
+
+    committer.last.reset();
+    mediaflow::core::VideoToken token;
+    token.context.id = id;
+    token.context.epoch = epoch;
+    token.context.speed = 1.0;
+    token.context.output_kind = mediaflow::core::OutputKind::export_;
+    token.context.cancel = epochs.view();
+    token.timeline_ts = pts;
+    token.clip_plan = true;
+    token.clips = mediaflow::core::resolve_clip_requests(content.timeline, pts);
+    token.active_tracks.push_back(1);
+
+    const mediaflow::core::VideoResult res =
+        mediaflow::core::sync_wait(video.flow().execute(token));
+    ASSERT_EQ(res.status, mediaflow::core::StageStatus::ok);
+    ASSERT_TRUE(committer.last.valid());
+  };
+
+  // BigBuckBunny-720p.mp4 关键帧位于 0.000s / 4.167s / 8.333s。
+  // 1) 首帧 1.0s：执行初始定位。
+  seek_and_decode(std::chrono::milliseconds(1000));
+  const std::uint64_t seeks_after_1s = video.total_reader_seeks();
+  const std::uint64_t flushes_after_1s = video.total_decoder_flushes();
+
+  // 2) 同 GOP 内正向 seek 1.0s -> 2.5s -> 3.8s（跨度 2.8s > 2s，仍在第 1 个 GOP 内）：
+  //    零额外 reader seek、零 decoder flush！
+  seek_and_decode(std::chrono::milliseconds(2500));
+  EXPECT_EQ(video.total_reader_seeks(), seeks_after_1s);
+  EXPECT_EQ(video.total_decoder_flushes(), flushes_after_1s);
+
+  seek_and_decode(std::chrono::milliseconds(3800));
+  EXPECT_EQ(video.total_reader_seeks(), seeks_after_1s);
+  EXPECT_EQ(video.total_decoder_flushes(), flushes_after_1s);
+
+  // 3) 跨 GOP 正向 seek 3.8s -> 5.0s（仅差 1.2s 但跨越 4.167s 关键帧）：
+  //    立即硬 seek 直跳 4.167s 关键帧并 flush 1 次。
+  seek_and_decode(std::chrono::milliseconds(5000));
+  EXPECT_EQ(video.total_reader_seeks(), seeks_after_1s + 1U);
+  EXPECT_EQ(video.total_decoder_flushes(), flushes_after_1s + 1U);
+
+  // 4) 反向 seek 5.0s -> 1.5s：必须硬 seek + flush 1 次。
+  seek_and_decode(std::chrono::milliseconds(1500));
+  EXPECT_EQ(video.total_reader_seeks(), seeks_after_1s + 2U);
+  EXPECT_EQ(video.total_decoder_flushes(), flushes_after_1s + 2U);
+
+  video.shutdown();
 }

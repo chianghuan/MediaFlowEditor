@@ -92,6 +92,8 @@ class MultiStreamReader::Impl {
     // 素材时间轴零点 = 容器呈现起点：编辑列表可裁掉开头（start_time > 0），
     // B 帧预滚与编码器 priming 也可能让首帧 pts 为负。
     origin_ = resolve_origin();
+    fill_video_keyframes();
+    io_interrupted_.store(false, std::memory_order_relaxed);
 
     std::fill(std::begin(has_kind_), std::end(has_kind_), false);
     for (const auto& state : streams_) {
@@ -158,6 +160,8 @@ class MultiStreamReader::Impl {
     avformat_flush(format_);
     clear_queues();
     eof_ = false;
+    io_interrupted_.store(false, std::memory_order_relaxed);
+    ++stats_.seek_count;
     ++epoch_;
     reset_delivered_positions();
     for (auto& state : streams_) {
@@ -207,7 +211,9 @@ class MultiStreamReader::Impl {
           return core::ErrorCode::container_eof;
         }
         if (result == AVERROR_EXIT) {
-          // barrier 主动打断：不是 EOF，也不是硬错误，交给上游按取消收束。
+          // barrier 主动打断：不是 EOF，也不是硬错误，交给上游按取消收束；
+          // 标记 IO 已中断，确保后续定位走硬 seek 重新同步解复用器内部状态。
+          io_interrupted_.store(true, std::memory_order_relaxed);
           return core::ErrorCode::cancelled;
         }
         log_error("av_read_frame", result);
@@ -233,15 +239,19 @@ class MultiStreamReader::Impl {
     eof_ = false;
     epoch_ = 0;
     origin_ = std::chrono::nanoseconds{0};
+    video_keyframes_.clear();
+    io_interrupted_.store(false, std::memory_order_relaxed);
     std::fill(std::begin(has_kind_), std::end(has_kind_), false);
   }
 
   const ContainerInfo& info() const noexcept { return info_; }
   const ReaderStats& stats() const noexcept { return stats_; }
+  const core::KeyframeIndex& video_keyframes() const noexcept { return video_keyframes_; }
   std::uint64_t epoch() const noexcept { return epoch_; }
 
   void set_abort(bool abort) noexcept { abort_.store(abort, std::memory_order_relaxed); }
   bool aborting() const noexcept { return abort_.load(std::memory_order_relaxed); }
+  bool io_interrupted() const noexcept { return io_interrupted_.load(std::memory_order_relaxed); }
 
  private:
   // libav 的打断回调：返回非 0 让阻塞中的容器 IO 立即返回 AVERROR_EXIT。
@@ -356,6 +366,44 @@ class MultiStreamReader::Impl {
         info_.audio_stream_index = public_index;
       }
     }
+  }
+
+  // 从容器内存索引表（如 MP4 stss）零 IO 提取主视频流关键帧时间戳，供同 GOP 前向续解判定。
+  void fill_video_keyframes() {
+    video_keyframes_.clear();
+    if (format_ == nullptr || !info_.video_stream_index.has_value()) {
+      return;
+    }
+    const unsigned stream_idx = info_.video_stream_index.value();
+    if (stream_idx >= format_->nb_streams || format_->streams[stream_idx] == nullptr) {
+      return;
+    }
+    AVStream* stream = format_->streams[stream_idx];
+    const Rational tb{stream->time_base.num, stream->time_base.den};
+    if (tb.num <= 0 || tb.den <= 0) {
+      return;
+    }
+    const int count = avformat_index_get_entries_count(stream);
+    if (count <= 0) {
+      return;
+    }
+    std::vector<core::Keyframe> keyframes;
+    keyframes.reserve(static_cast<std::size_t>(std::min(count, 4096)));
+    for (int i = 0; i < count; ++i) {
+      const AVIndexEntry* entry = avformat_index_get_entry(stream, i);
+      if (entry == nullptr || (entry->flags & AVINDEX_KEYFRAME) == 0 ||
+          entry->timestamp == AV_NOPTS_VALUE) {
+        continue;
+      }
+      const auto ts = to_nanoseconds(entry->timestamp, tb);
+      if (!ts.has_value()) {
+        continue;
+      }
+      keyframes.push_back(core::Keyframe{ts->value - origin_,
+                                         entry->pos >= 0 ? static_cast<std::uint64_t>(entry->pos)
+                                                         : 0ULL});
+    }
+    video_keyframes_.assign(std::move(keyframes));
   }
 
   // 素材时间轴零点：容器呈现起点。编辑列表裁掉开头时大于 0；B 帧预滚 /
@@ -524,6 +572,8 @@ class MultiStreamReader::Impl {
     }
     clear_queues();
     eof_ = false;
+    io_interrupted_.store(false, std::memory_order_relaxed);
+    ++stats_.seek_count;
     ++epoch_;
     reset_delivered_positions();
     for (auto& state : streams_) {
@@ -566,8 +616,10 @@ class MultiStreamReader::Impl {
   std::uint64_t epoch_ = 0;
   // 素材时间轴零点在容器时间轴上的位置（ns）；对外包时间戳统一减去该值。
   std::chrono::nanoseconds origin_{0};
+  core::KeyframeIndex video_keyframes_;
   // 打断标志：由 SourceGate 在 barrier 定位前置位，可跨线程读写。
   std::atomic<bool> abort_{false};
+  std::atomic<bool> io_interrupted_{false};
 };
 
 MultiStreamReader::MultiStreamReader(ReaderOptions options)
@@ -604,6 +656,12 @@ const ContainerInfo& MultiStreamReader::info() const noexcept { return impl_->in
 
 const ReaderStats& MultiStreamReader::stats() const noexcept { return impl_->stats(); }
 
+const core::KeyframeIndex& MultiStreamReader::video_keyframes() const noexcept {
+  return impl_->video_keyframes();
+}
+
 std::uint64_t MultiStreamReader::epoch() const noexcept { return impl_->epoch(); }
+
+bool MultiStreamReader::io_interrupted() const noexcept { return impl_->io_interrupted(); }
 
 }  // namespace mediaflow::ffmpeg

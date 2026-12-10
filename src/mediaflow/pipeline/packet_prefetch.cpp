@@ -30,6 +30,9 @@ struct PacketPrefetcher::State {
   bool aborted = false;
   // 当前代次读被底层源直接打断返回 cancelled 时的一次性唤醒标记（不污染永久 error）。
   bool cancelled_once = false;
+  // 是否曾丢弃已从底层读取的包（清缓存/丢弃过期在途包/底层读被中途打断）；
+  // 为 true 时禁止同 GOP 续解，强制硬 seek 重建流连续性。
+  bool stream_dropped = false;
   ErrorCode error = ErrorCode::none;
 
   IEncodedPacketSource* source = nullptr;
@@ -62,6 +65,9 @@ void PacketPrefetcher::set_epoch(std::uint64_t epoch) {
     state_->context.epoch = epoch;
     // 旧代次的在途读与缓存全部作废；同时唤醒挂起等待者按新代次重 arm，避免 0 在途时挂死。
     ++state_->generation;
+    if (!state_->cache.empty()) {
+      state_->stream_dropped = true;
+    }
     state_->cache.clear();
     state_->cancelled_once = false;
     if (!state_->seeking) {
@@ -73,6 +79,22 @@ void PacketPrefetcher::set_epoch(std::uint64_t epoch) {
   }
 }
 
+void PacketPrefetcher::continue_epoch(std::uint64_t epoch) {
+  {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->context.epoch = epoch;
+    state_->aborted = false;
+    state_->cancelled_once = false;
+  }
+  arm(state_);
+}
+
+bool PacketPrefetcher::can_continue() const noexcept {
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  return !state_->stopped && !state_->stream_dropped && !state_->seeking &&
+         state_->error == ErrorCode::none && state_->in_flight == 0;
+}
+
 void PacketPrefetcher::restart() {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
@@ -82,20 +104,26 @@ void PacketPrefetcher::restart() {
     state_->eof = false;
     state_->aborted = false;
     state_->cancelled_once = false;
+    state_->stream_dropped = false;
     state_->error = ErrorCode::none;
     state_->seeking = false;
   }
   arm(state_);
 }
 
-void PacketPrefetcher::abort() noexcept {
+void PacketPrefetcher::abort(bool preserve_cache) noexcept {
   std::shared_ptr<core::CallbackAwaiter> waiter;
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->aborted = true;
     state_->cancelled_once = false;
-    ++state_->generation;
-    state_->cache.clear();
+    if (!preserve_cache) {
+      ++state_->generation;
+      if (!state_->cache.empty()) {
+        state_->stream_dropped = true;
+      }
+      state_->cache.clear();
+    }
     waiter = std::move(state_->waiter);
   }
   if (waiter) {
@@ -189,15 +217,16 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
     if (state->in_flight > 0) {
       --state->in_flight;
     }
-    // 完成时双重校验：停机、打断、代数或代次变化都说明结果属于旧事务，必须丢弃。
-    const bool stale = state->stopped || state->aborted || generation != state->generation ||
-                       context.epoch != state->context.epoch;
+    // 完成时双重校验：停机、打断、代数或代次变化都说明结果属于旧事务，必须妥善处理。
+    const bool same_stream = !state->stopped && generation == state->generation &&
+                             context.epoch == state->context.epoch;
     const bool source_cancelled = !result && result.error() == ErrorCode::cancelled;
-    if (!stale) {
+    if (same_stream && !state->aborted) {
       if (source_cancelled) {
         // 当前代次读被底层源直接打断：标记一次性取消并唤醒等待者，
         // 绝不能在 in_flight 归零后把消费者永远晾在 waiter 上。
         state->cancelled_once = true;
+        state->stream_dropped = true;
       } else if (!result) {
         if (result.error() == ErrorCode::container_eof) {
           state->eof = true;
@@ -208,6 +237,18 @@ core::Task<void> PacketPrefetcher::read_once(std::shared_ptr<State> state,
         state->cache.push_back(std::move(result.value()));
         refill = true;
       }
+    } else if (same_stream && state->aborted) {
+      // preserve_cache=true 的软打断期间，在途读若完整返回下一包则无损收入缓存（不续 arm）；
+      // 若底层读被中断或失败，则标记可能丢包，后续强制硬 seek 重建流连续性。
+      if (result) {
+        state->cache.push_back(std::move(result.value()));
+      } else if (result.error() == ErrorCode::container_eof) {
+        state->eof = true;
+      } else {
+        state->stream_dropped = true;
+      }
+    } else if (result || source_cancelled) {
+      state->stream_dropped = true;
     }
     // 只要不在 seek/flush 过程中，一律唤醒挂起的等待者重新求值：
     // - stopped / aborted / cancelled_once -> next() 立即返回 cancelled；
@@ -279,6 +320,7 @@ core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timelin
     state_->seeking = true;
     state_->aborted = false;
     state_->cancelled_once = false;
+    state_->stream_dropped = false;
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;
@@ -290,6 +332,7 @@ core::Task<core::Status> PacketPrefetcher::seek(std::chrono::nanoseconds timelin
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->seeking = false;
+    state_->stream_dropped = false;
     // 清除 seek 执行前误入缓存的旧位置包。
     state_->cache.clear();
   }
@@ -309,6 +352,7 @@ core::Task<core::Status> PacketPrefetcher::flush() {
     state_->seeking = true;
     state_->aborted = false;
     state_->cancelled_once = false;
+    state_->stream_dropped = false;
     state_->cache.clear();
     state_->eof = false;
     state_->error = ErrorCode::none;
@@ -320,6 +364,7 @@ core::Task<core::Status> PacketPrefetcher::flush() {
   {
     std::lock_guard<std::mutex> lock(state_->mutex);
     state_->seeking = false;
+    state_->stream_dropped = false;
     state_->cache.clear();
   }
   co_await core::schedule_on(*state_->consumer_executor);

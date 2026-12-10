@@ -75,14 +75,23 @@ class DemuxStage {
   // 不操作 reader；记录本代次的定位目标供解码阶段判断是否需要再 seek。
   void reset_after_reposition(std::uint64_t epoch, std::chrono::nanoseconds source_target) noexcept;
 
+  // 同 GOP 前向续解：不清空 lookahead 与预读缓存，仅推进代次并标记本代次允许免 flush 续解。
+  void continue_after_epoch(std::uint64_t epoch, std::chrono::nanoseconds source_target) noexcept;
+
+  // 当前解复用器与预读器是否保持流连续，可安全在同 GOP 内前向续解。
+  bool can_continue() const noexcept;
+
   // 本代次是否已由 barrier 定位到该 source_target；是则解码阶段只需本地重置。
   bool positioned_for(std::uint64_t epoch, std::chrono::nanoseconds source_target) const noexcept;
+
+  // 本代次是否标记为「同 GOP 前向续解」（免 flush、免清空重排缓冲）。
+  bool continued_for(std::uint64_t epoch) const noexcept;
 
   // 清空预读与范围尾部计数，不移动源、不改变段号。
   void reset() noexcept;
 
   // 主动打断预读器并立即唤醒挂起在 next() 上的消费端协程。可跨线程调用。
-  void abort() noexcept;
+  void abort(bool preserve_cache = false) noexcept;
 
   // 解除打断状态（供新代次恢复时调用）。
   void clear_abort() noexcept;
@@ -90,6 +99,7 @@ class DemuxStage {
   bool exhausted() const noexcept { return exhausted_; }
   std::uint64_t segment() const noexcept { return segment_; }
   std::size_t pending_lookahead() const noexcept { return lookahead_.size(); }
+  std::size_t in_flight() const noexcept { return prefetch_.in_flight(); }
 
  private:
   // 预读至 lookahead 深度，遇到不连续点即停，不跨段预读。
@@ -108,6 +118,9 @@ class DemuxStage {
   std::uint64_t positioned_epoch_ = 0;
   std::chrono::nanoseconds positioned_target_{0};
   bool positioned_ = false;
+  // 同 GOP 前向续解代次记录。
+  std::uint64_t continued_epoch_ = 0;
+  bool continued_ = false;
 };
 
 }  // namespace mediaflow::pipeline

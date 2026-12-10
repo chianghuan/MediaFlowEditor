@@ -248,7 +248,6 @@ class MediaFlowGrabber::Impl {
     epochs_.advance();
     next_token_id_ = 1;
     has_grabbed_ = false;
-    last_pts_ = std::chrono::nanoseconds::zero();
     active_ = true;
     return {};
   }
@@ -308,23 +307,20 @@ class MediaFlowGrabber::Impl {
       return ErrorCode::invalid_argument;
     }
 
-    // 关键帧模式或非顺序跳转时推进代次并定位视频源；
-    // 精确模式短距离递增抓取复用热解码会话，避免同 GOP 内重复 seek。
-    constexpr std::chrono::seconds kForwardSeekThreshold{2};
-    const bool need_seek = options.keyframe_only || !has_grabbed_ || pts <= last_pts_ ||
-                           (pts - last_pts_) > kForwardSeekThreshold;
-    if (need_seek) {
-      current_epoch_ = epochs_.advance();
-      graph_->video().quiesce(current_epoch_, pts);
-      if (const Status positioned = graph_->video().position_sources(current_epoch_, pts);
-          !positioned.ok()) {
-        return positioned.error();
-      }
-      if (const Status reset = graph_->video().reset_local(current_epoch_, pts); !reset.ok()) {
-        return reset.error();
-      }
-      graph_->video().resume(current_epoch_);
+    // 统一走 VideoFlow 代次屏障：由 VideoFlow 结合容器关键帧索引与解码器游标自动判定
+    // 同 GOP 前向续解（免 seek/免 flush）或跨 GOP/回退硬定位；首次抓取与关键帧模式强制定位。
+    current_epoch_ = epochs_.advance();
+    const bool force_reposition = !has_grabbed_ || options.keyframe_only;
+    graph_->video().quiesce(current_epoch_, pts);
+    if (const Status positioned =
+            graph_->video().position_sources(current_epoch_, pts, force_reposition);
+        !positioned.ok()) {
+      return positioned.error();
     }
+    if (const Status reset = graph_->video().reset_local(current_epoch_, pts); !reset.ok()) {
+      return reset.error();
+    }
+    graph_->video().resume(current_epoch_);
 
     const core::TokenId token_id = next_token_id_++;
     if (auto* sink = graph_->video().export_sink(); sink != nullptr) {
@@ -404,7 +400,6 @@ class MediaFlowGrabber::Impl {
 
     committer_.captured.reset();
     has_grabbed_ = !options.keyframe_only;
-    last_pts_ = pts;
     return out;
   }
 
@@ -612,7 +607,6 @@ class MediaFlowGrabber::Impl {
   std::uint64_t current_epoch_ = 1;
   core::TokenId next_token_id_ = 1;
   bool has_grabbed_ = false;
-  std::chrono::nanoseconds last_pts_{0};
 };
 
 MediaFlowGrabber::MediaFlowGrabber() : impl_(std::make_unique<Impl>()) {}

@@ -30,6 +30,7 @@ class MultiStreamReader;
 namespace mediaflow::pipeline {
 class DemuxStage;
 class IEncodedPacketSource;
+class VideoDecodeStage;
 }  // namespace mediaflow::pipeline
 
 namespace mediaflow::editor {
@@ -45,6 +46,10 @@ struct TrackRuntime {
   std::unique_ptr<ffmpeg::MultiStreamReader> reader;
   std::unique_ptr<TrackVideoPacketSource> packets;
   std::unique_ptr<pipeline::DemuxStage> demux;
+  // 指向当前已编译图中的 VideoDecodeStage（非拥有，编译/销毁时同步维护）。
+  pipeline::VideoDecodeStage* decode = nullptr;
+  // 若非 0 且等于当前屏障 epoch，表示本轨该代次走同 GOP 前向续解（免 seek/flush）。
+  std::uint64_t continued_epoch = 0;
   std::vector<std::vector<std::uint8_t>> parameter_sets;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
@@ -95,14 +100,17 @@ class VideoFlow final : public FlowEpochParticipant {
   core::PreviewSinkStage* sink() const noexcept { return sink_; }
   core::ExportSinkStage* export_sink() const noexcept { return export_sink_; }
   std::size_t track_count() const noexcept { return tracks_.size(); }
+  std::uint64_t total_reader_seeks() const noexcept;
+  std::uint64_t total_decoder_flushes() const noexcept;
 
   // ---- FlowEpochParticipant -------------------------------------------
   void quiesce(std::uint64_t epoch, std::chrono::nanoseconds target) override;
   core::Status reset_local(std::uint64_t epoch, std::chrono::nanoseconds target) override;
   void resume(std::uint64_t epoch) override;
 
-  // 新代次落点经时间线解析到各活动视频轨，每轨独立打断在途读并定位自己的 Reader。
-  core::Status position_sources(std::uint64_t epoch, std::chrono::nanoseconds target);
+  // 新代次落点经时间线解析到各活动视频轨：同 GOP 正向落点免 seek 续解，其余打断在途读并定位 Reader。
+  core::Status position_sources(std::uint64_t epoch, std::chrono::nanoseconds target,
+                                bool force_reposition = false);
 
  private:
   core::VideoStage* create_chain(core::VideoFlowBuilder& builder, core::TrackId track);

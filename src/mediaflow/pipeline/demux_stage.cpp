@@ -16,6 +16,7 @@ DemuxStage::DemuxStage(IEncodedPacketSource& source, core::Executor& io_executor
 
 void DemuxStage::set_epoch(std::uint64_t epoch) noexcept {
   // 代次只影响读取事务归属；DemuxStage 本身不保存，预读器负责作废旧代次。
+  continued_ = false;
   prefetch_.set_epoch(epoch);
 }
 
@@ -28,11 +29,30 @@ void DemuxStage::reset_after_reposition(std::uint64_t epoch,
   positioned_epoch_ = epoch;
   positioned_target_ = source_target;
   positioned_ = true;
+  continued_ = false;
+}
+
+void DemuxStage::continue_after_epoch(std::uint64_t epoch,
+                                      std::chrono::nanoseconds source_target) noexcept {
+  prefetch_.continue_epoch(epoch);
+  positioned_epoch_ = epoch;
+  positioned_target_ = source_target;
+  positioned_ = true;
+  continued_epoch_ = epoch;
+  continued_ = true;
+}
+
+bool DemuxStage::can_continue() const noexcept {
+  return !exhausted_ && prefetch_.can_continue();
 }
 
 bool DemuxStage::positioned_for(std::uint64_t epoch,
                                 std::chrono::nanoseconds source_target) const noexcept {
   return positioned_ && positioned_epoch_ == epoch && positioned_target_ == source_target;
+}
+
+bool DemuxStage::continued_for(std::uint64_t epoch) const noexcept {
+  return continued_ && continued_epoch_ == epoch;
 }
 
 core::Task<core::Status> DemuxStage::fill(core::CancelView cancel, std::uint64_t cancel_epoch) {
@@ -109,6 +129,7 @@ core::Task<core::Status> DemuxStage::seek(std::chrono::nanoseconds timeline_ts) 
   reset();
   // 主动 seek 会移动 reader，此前的 barrier 定位记录随即失效。
   positioned_ = false;
+  continued_ = false;
   const core::Status status = co_await prefetch_.seek(timeline_ts);
   if (!status.ok()) {
     co_return status;
@@ -124,7 +145,7 @@ void DemuxStage::reset() noexcept {
   out_of_range_tail_ = 0;
 }
 
-void DemuxStage::abort() noexcept { prefetch_.abort(); }
+void DemuxStage::abort(bool preserve_cache) noexcept { prefetch_.abort(preserve_cache); }
 
 void DemuxStage::clear_abort() noexcept { prefetch_.clear_abort(); }
 

@@ -70,6 +70,13 @@ class TrackVideoPacketSource final : public pipeline::IEncodedPacketSource {
 
   void clear_abort() noexcept { reader_.set_abort(false); }
 
+  // 同 GOP 前向续解：仅推进代次并解除打断，不移动底层 Reader 游标。
+  void adopt_epoch(std::uint64_t epoch) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    reader_.set_abort(false);
+    epoch_ = epoch;
+  }
+
   core::Status reposition(std::uint64_t epoch, std::chrono::nanoseconds target) {
     std::lock_guard<std::mutex> lock(mutex_);
     reader_.set_abort(false);
@@ -198,6 +205,41 @@ std::chrono::nanoseconds seek_target(const core::ClipRequest& request) noexcept 
   return request.source_ts;
 }
 
+bool can_continue_in_gop(const TrackRuntime& state, const core::ClipRequest& request) noexcept {
+  if (request.reversed || state.decode == nullptr || state.reader == nullptr ||
+      state.demux == nullptr) {
+    return false;
+  }
+  if (state.reader->io_interrupted() || !state.demux->can_continue()) {
+    return false;
+  }
+  const pipeline::DecodeCursorSnapshot cur = state.decode->cursor_snapshot();
+  if (!cur.active || !cur.can_continue_forward || !cur.has_clip || cur.reversed || cur.exhausted ||
+      cur.has_evicted || cur.clip_id != request.clip_id || cur.source != request.source ||
+      !cur.last_decoded_pts.has_value()) {
+    return false;
+  }
+  const std::chrono::nanoseconds lower_bound =
+      cur.earliest_cached_pts.has_value() ? *cur.earliest_cached_pts : *cur.last_decoded_pts;
+  if (request.source_ts < lower_bound) {
+    return false;
+  }
+  // 目标落在当前重排缓冲覆盖区间内（[earliest_cached_pts, last_decoded_pts]）：
+  // 帧已在缓冲中，免 seek/免 flush 直接命中。
+  if (request.source_ts <= *cur.last_decoded_pts) {
+    return true;
+  }
+  // 目标在 last_decoded_pts 之后：借助容器关键帧索引判断两者是否属于同一 GOP。
+  const core::KeyframeIndex& kf = state.reader->video_keyframes();
+  if (!kf.empty()) {
+    const auto k_cur = kf.at_or_before(*cur.last_decoded_pts);
+    const auto k_dst = kf.at_or_before(request.source_ts);
+    return k_cur.has_value() && k_dst.has_value() && k_cur->pts == k_dst->pts;
+  }
+  // 容器无关键帧索引表时的保守短窗口兜底。
+  return (request.source_ts - *cur.last_decoded_pts) <= std::chrono::seconds(1);
+}
+
 }  // namespace
 
 VideoFlow::VideoFlow(EditorRuntime& runtime, hal::IRenderer& renderer,
@@ -296,9 +338,29 @@ void VideoFlow::abort_in_flight(bool permanent) noexcept {
       state.packets->abort_in_flight();
     }
     if (state.demux != nullptr) {
-      state.demux->abort();
+      state.demux->abort(/*preserve_cache=*/!permanent);
     }
   }
+}
+
+std::uint64_t VideoFlow::total_reader_seeks() const noexcept {
+  std::uint64_t total = 0;
+  for (const auto& [track, state] : tracks_) {
+    if (state.reader != nullptr) {
+      total += state.reader->stats().seek_count;
+    }
+  }
+  return total;
+}
+
+std::uint64_t VideoFlow::total_decoder_flushes() const noexcept {
+  std::uint64_t total = 0;
+  for (const auto& [track, state] : tracks_) {
+    if (state.decode != nullptr) {
+      total += state.decode->flush_count();
+    }
+  }
+  return total;
 }
 
 void VideoFlow::shutdown() noexcept {
@@ -308,6 +370,10 @@ void VideoFlow::shutdown() noexcept {
   sink_ = nullptr;
   export_sink_ = nullptr;
   preview_presenter_ = nullptr;
+  for (auto& [track, state] : tracks_) {
+    state.decode = nullptr;
+    state.continued_epoch = 0;
+  }
   compiler_.reset();
 
   std::vector<core::TrackId> prefetch_tracks;
@@ -331,6 +397,12 @@ core::VideoFlowUpdateResult VideoFlow::compile(const PlayerContent& content) {
   content_snapshot_ = content;
   const core::Timeline video_timeline = content.video_timeline();
   core::VideoFlowUpdateResult result = compiler_->compile(video_timeline);
+  for (auto& [track, state] : tracks_) {
+    if (std::find(result.tracks.begin(), result.tracks.end(), track) == result.tracks.end()) {
+      state.decode = nullptr;
+      state.continued_epoch = 0;
+    }
+  }
   if (preview_presenter_ != nullptr) {
     sink_ = static_cast<core::PreviewSinkStage*>(compiler_->sink());
     export_sink_ = nullptr;
@@ -345,25 +417,36 @@ core::VideoFlowUpdateResult VideoFlow::compile(const PlayerContent& content) {
   return result;
 }
 
-void VideoFlow::quiesce(std::uint64_t epoch, std::chrono::nanoseconds /*target*/) {
+void VideoFlow::quiesce(std::uint64_t /*epoch*/, std::chrono::nanoseconds /*target*/) {
   for (auto& [track, state] : tracks_) {
+    state.continued_epoch = 0;
     if (state.demux != nullptr) {
-      state.demux->set_epoch(epoch);
+      // 软停预读器并保留已缓存包，待 position_sources 根据关键帧索引判定是否同 GOP 续解。
+      state.demux->abort(/*preserve_cache=*/true);
     }
   }
 }
 
 core::Status VideoFlow::reset_local(std::uint64_t epoch, std::chrono::nanoseconds target) {
+  std::vector<core::TrackId> handled;
   for (const core::ClipRequest& request :
        core::resolve_clip_requests(content_snapshot_.timeline, target)) {
     if (content_snapshot_.track_kind(request.track) != TrackKind::video) {
+      continue;
+    }
+    if (std::find(handled.begin(), handled.end(), request.track) != handled.end()) {
       continue;
     }
     auto found = tracks_.find(request.track);
     if (found == tracks_.end() || found->second.demux == nullptr) {
       continue;
     }
-    found->second.demux->reset_after_reposition(epoch, seek_target(request));
+    handled.push_back(request.track);
+    if (found->second.continued_epoch == epoch) {
+      found->second.demux->continue_after_epoch(epoch, seek_target(request));
+    } else {
+      found->second.demux->reset_after_reposition(epoch, seek_target(request));
+    }
   }
   return {};
 }
@@ -379,22 +462,60 @@ void VideoFlow::resume(std::uint64_t /*epoch*/) {
   }
 }
 
-core::Status VideoFlow::position_sources(std::uint64_t epoch, std::chrono::nanoseconds target) {
+core::Status VideoFlow::position_sources(std::uint64_t epoch, std::chrono::nanoseconds target,
+                                         bool force_reposition) {
+  std::vector<core::TrackId> active_tracks;
   // 每条活动视频轨定位自己独占的 Reader，即使多轨引用同一文件的不同时间点也互不覆盖。
   for (const core::ClipRequest& request :
        core::resolve_clip_requests(content_snapshot_.timeline, target)) {
     if (content_snapshot_.track_kind(request.track) != TrackKind::video) {
       continue;
     }
+    if (std::find(active_tracks.begin(), active_tracks.end(), request.track) !=
+        active_tracks.end()) {
+      continue;
+    }
     auto found = tracks_.find(request.track);
     if (found == tracks_.end() || found->second.packets == nullptr) {
       continue;
     }
-    found->second.packets->abort_in_flight();
-    if (const core::Status positioned =
-            found->second.packets->reposition(epoch, seek_target(request));
+    active_tracks.push_back(request.track);
+    TrackRuntime& state = found->second;
+
+    if (state.demux != nullptr) {
+      state.demux->abort(/*preserve_cache=*/true);
+      if (state.demux->in_flight() > 0) {
+        core::sync_wait(yield_io(runtime_.track_io_executor(request.track)));
+      }
+    }
+
+    if (!force_reposition && can_continue_in_gop(state, request)) {
+      state.continued_epoch = epoch;
+      state.packets->adopt_epoch(epoch);
+      continue;
+    }
+
+    state.continued_epoch = 0;
+    state.packets->abort_in_flight();
+    if (state.demux != nullptr) {
+      state.demux->set_epoch(epoch);
+      if (state.demux->in_flight() > 0) {
+        core::sync_wait(yield_io(runtime_.track_io_executor(request.track)));
+      }
+    }
+    if (const core::Status positioned = state.packets->reposition(epoch, seek_target(request));
         !positioned.ok()) {
       return positioned;
+    }
+  }
+
+  for (auto& [track, state] : tracks_) {
+    if (std::find(active_tracks.begin(), active_tracks.end(), track) != active_tracks.end()) {
+      continue;
+    }
+    state.continued_epoch = 0;
+    if (state.demux != nullptr) {
+      state.demux->set_epoch(epoch);
     }
   }
   return {};
@@ -547,6 +668,10 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
 
   // 静态图片轨：跳过 Demux/VideoDecode/ColorConvert/Upload，由 ImageSourceStage 单次解码并缓存纹理。
   if (all_images) {
+    if (auto it = tracks_.find(track); it != tracks_.end()) {
+      it->second.decode = nullptr;
+      it->second.continued_epoch = 0;
+    }
     if (image_paths.empty()) {
       return nullptr;
     }
@@ -623,6 +748,8 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   }
   auto& decode = builder.add_stage<pipeline::VideoDecodeStage>(
       name + ".decode", decode_executor, std::move(track_decoder), demux, std::move(decode_config));
+  state.decode = &decode;
+  state.continued_epoch = 0;
   // ColorConvertStage 无共享可变状态（仅线程安全缓冲池），直接挂线程池实现多轨与多帧并行色转。
   auto& color = builder.add_stage<pipeline::ColorConvertStage>(name + ".color", runtime_.pool,
                                                                std::move(color_config));

@@ -16,12 +16,14 @@
 // 5. 倒放复用正放的选择规则（pts <= source_ts 最近一帧），数据获取按 GOP 回退；
 //    重排缓冲始终保留当前帧：倒放、变速 < 1 与源帧率低于输出帧率都会重复请求同一帧。
 
+#include <atomic>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 
@@ -42,6 +44,20 @@ struct VideoDecodeConfig {
   FrameReorderBuffer::Budget reorder_budget{};
 };
 
+// 解码器游标快照（线程安全只读）：供控制面判断新代次是否与当前解码流处于同一 GOP 内。
+struct DecodeCursorSnapshot {
+  bool active = false;
+  bool can_continue_forward = false;
+  bool has_clip = false;
+  core::ClipId clip_id = 0;
+  core::SourceId source = 0;
+  bool reversed = false;
+  bool exhausted = false;
+  bool has_evicted = false;
+  std::optional<std::chrono::nanoseconds> earliest_cached_pts;
+  std::optional<std::chrono::nanoseconds> last_decoded_pts;
+};
+
 class VideoDecodeStage final : public core::VideoStage {
  public:
   VideoDecodeStage(std::string_view name, core::Executor& executor,
@@ -56,11 +72,17 @@ class VideoDecodeStage final : public core::VideoStage {
   hal::IVideoDecoder& decoder() noexcept { return *decoder_; }
   std::size_t reorder_cached_frames() const noexcept { return reorder_.size(); }
   std::size_t reorder_cached_bytes() const noexcept { return reorder_.cached_bytes(); }
+  DecodeCursorSnapshot cursor_snapshot() const noexcept;
+  std::uint64_t flush_count() const noexcept {
+    return flush_count_.load(std::memory_order_relaxed);
+  }
 
  protected:
   core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
 
  private:
+  void publish_cursor() noexcept;
+
   std::unique_ptr<hal::IVideoDecoder> decoder_;
   DemuxStage& demux_;
   VideoDecodeConfig config_;
@@ -70,6 +92,12 @@ class VideoDecodeStage final : public core::VideoStage {
   bool have_epoch_ = false;
   std::uint64_t epoch_ = 0;
   bool demux_exhausted_ = false;
+  // 流连续性是否已被破坏（已取包但取消丢弃、已进入 EOS drain、解码提交/取帧中途失败等）；
+  // 为 true 时禁止同 GOP 免 flush 续解，下一次代次变更强制硬复位。
+  bool stream_continuity_broken_ = false;
+  std::atomic<std::uint64_t> flush_count_{0};
+  mutable std::mutex cursor_mutex_;
+  DecodeCursorSnapshot cursor_snapshot_{};
   // 当前素材请求：换片段 / 换素材 / 换方向时重置解码会话。
   std::optional<core::ClipRequest> request_;
   // 当前段（seek 或换段后）解码器实际产出的最小呈现时刻；用于判定目标时刻早于本段，

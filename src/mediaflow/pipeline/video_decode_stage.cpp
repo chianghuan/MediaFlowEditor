@@ -55,6 +55,29 @@ VideoDecodeStage::VideoDecodeStage(std::string_view name, core::Executor& execut
       config_(config),
       reorder_(config.reorder_budget) {}
 
+DecodeCursorSnapshot VideoDecodeStage::cursor_snapshot() const noexcept {
+  std::lock_guard<std::mutex> lock(cursor_mutex_);
+  return cursor_snapshot_;
+}
+
+void VideoDecodeStage::publish_cursor() noexcept {
+  DecodeCursorSnapshot snap;
+  snap.active = have_epoch_;
+  snap.can_continue_forward = have_epoch_ && !stream_continuity_broken_ && !demux_exhausted_;
+  if (request_.has_value()) {
+    snap.has_clip = true;
+    snap.clip_id = request_->clip_id;
+    snap.source = request_->source;
+    snap.reversed = request_->reversed;
+  }
+  snap.exhausted = demux_exhausted_;
+  snap.has_evicted = reorder_.evicted_max_pts().has_value();
+  snap.earliest_cached_pts = reorder_.earliest_pts();
+  snap.last_decoded_pts = last_decoded_pts_;
+  std::lock_guard<std::mutex> lock(cursor_mutex_);
+  cursor_snapshot_ = snap;
+}
+
 core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& token) {
   if (token.cancelled()) {
     co_return VideoResult::cancelled();
@@ -64,6 +87,10 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
   // 排在后面的 token 不会阻塞其它 strand 上的渲染/呈现。
   co_await execution_lock_.acquire();
   ExecutionLock::Guard lock_guard(execution_lock_);
+  struct CursorPublisher {
+    VideoDecodeStage* self;
+    ~CursorPublisher() { self->publish_cursor(); }
+  } cursor_publisher{this};
   if (token.cancelled()) {
     co_return VideoResult::cancelled();
   }
@@ -109,46 +136,59 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
   // 多一个探测窗口更稳地确认 target 真的没帧了。
   const std::size_t kReorderProbeLimit = reversed ? 3 : 2;
 
-  // 代次切换（seek）、换片段/素材/方向都必须重置会话：flush 是唯一的状态重置入口，
-  // 并让 demux 重新定位建段。
+  // 代次切换（seek）、换片段/素材/方向时检查是否满足同 GOP 前向续解；
+  // 若满足则保留热解码器 DPB 与重排缓冲免 flush 向前追帧，否则走完整 flush + 重定位。
   const bool clip_changed =
       request.has_value() != request_.has_value() ||
       (request.has_value() && (request->clip_id != request_->clip_id ||
                                request->source != request_->source ||
                                request->reversed != request_->reversed));
   if (!have_epoch_ || token.context.epoch != epoch_ || clip_changed) {
-    if (have_epoch_) {
-      const core::Status flushed = decoder_->flush();
-      if (!flushed.ok()) {
-        co_return VideoResult::failed(StageError::execution_failed);
-      }
-    }
-    reorder_.clear();
-    demux_exhausted_ = false;
-    segment_start_pts_.reset();
-    last_decoded_pts_.reset();
-    gop_seek_armed_ = true;
-    // 正放与倒放都从当前目标定位：reader 使用 BACKWARD，倒放会落到目标前的
-    // 最近关键帧，随后只解码该 GOP 内到目标的帧。目标继续递减越过关键帧时，
-    // 由下方回退分支 seek 到前一 GOP，不再一次性解码整个片段。
-    const auto seek_target = source_ts;
-    // 先发布本 token 的代次，旧代次的在途预读随之作废（design D4）。
-    demux_.set_epoch(token.context.epoch);
-    // barrier 已把 Source 物理定位到本次落点时，消费者只做本地重置，
-    // 禁止每条链各自再 seek reader（design D5）。
-    if (!demux_.positioned_for(token.context.epoch, seek_target)) {
-      // demux 取包/定位可能在 IO 执行器上推进；用 await_on 保证恢复后仍在解码 strand。
-      const core::Status sought = co_await core::await_on(executor(), demux_.seek(seek_target));
-      if (!sought.ok()) {
-        if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
-          co_return VideoResult::cancelled();
+    const bool can_continue_same_gop =
+        have_epoch_ && !clip_changed && !reversed && !demux_exhausted_ &&
+        !stream_continuity_broken_ && !token.keyframe_only &&
+        demux_.continued_for(token.context.epoch);
+    if (can_continue_same_gop) {
+      reorder_.prune_forward(source_ts + kSelectionTolerance);
+      epoch_ = token.context.epoch;
+      request_ = request;
+    } else {
+      if (have_epoch_) {
+        const core::Status flushed = decoder_->flush();
+        if (!flushed.ok()) {
+          stream_continuity_broken_ = true;
+          co_return VideoResult::failed(StageError::execution_failed);
         }
-        co_return VideoResult::failed(StageError::execution_failed);
+        flush_count_.fetch_add(1, std::memory_order_relaxed);
       }
+      reorder_.clear();
+      demux_exhausted_ = false;
+      stream_continuity_broken_ = false;
+      segment_start_pts_.reset();
+      last_decoded_pts_.reset();
+      gop_seek_armed_ = true;
+      // 正放与倒放都从当前目标定位：reader 使用 BACKWARD，倒放会落到目标前的
+      // 最近关键帧，随后只解码该 GOP 内到目标的帧。目标继续递减越过关键帧时，
+      // 由下方回退分支 seek 到前一 GOP，不再一次性解码整个片段。
+      const auto seek_target = source_ts;
+      // 先发布本 token 的代次，旧代次的在途预读随之作废（design D4）。
+      demux_.set_epoch(token.context.epoch);
+      // barrier 已把 Source 物理定位到本次落点时，消费者只做本地重置，
+      // 禁止每条链各自再 seek reader（design D5）。
+      if (!demux_.positioned_for(token.context.epoch, seek_target)) {
+        // demux 取包/定位可能在 IO 执行器上推进；用 await_on 保证恢复后仍在解码 strand。
+        const core::Status sought = co_await core::await_on(executor(), demux_.seek(seek_target));
+        if (!sought.ok()) {
+          if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
+            co_return VideoResult::cancelled();
+          }
+          co_return VideoResult::failed(StageError::execution_failed);
+        }
+      }
+      epoch_ = token.context.epoch;
+      have_epoch_ = true;
+      request_ = request;
     }
-    epoch_ = token.context.epoch;
-    have_epoch_ = true;
-    request_ = request;
   }
 
   if (!configured_) {
@@ -161,6 +201,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
 
   // 极速关键帧模式：仅提交目标前最近 1 个关键帧包并必要时 drain 出帧即返回，跳过全部 P/B 帧。
   if (token.keyframe_only) {
+    stream_continuity_broken_ = true;
     for (std::size_t scanned = 0; scanned < config_.max_packets_per_token; ++scanned) {
       if (token.cancelled()) {
         co_return VideoResult::cancelled();
@@ -179,7 +220,11 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       if (!packet.value().packet.is_key_frame) {
         continue;
       }
-      if (!decoder_->flush().ok() || !decoder_->submit_packet(packet.value().packet).ok()) {
+      if (!decoder_->flush().ok()) {
+        co_return VideoResult::failed(StageError::execution_failed);
+      }
+      flush_count_.fetch_add(1, std::memory_order_relaxed);
+      if (!decoder_->submit_packet(packet.value().packet).ok()) {
         co_return VideoResult::failed(StageError::execution_failed);
       }
       core::Expected<hal::DecodedFrame> decoded = co_await decoder_->retrieve(token);
@@ -187,7 +232,9 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         static_cast<void>(decoder_->signal_end_of_stream());
         decoded = co_await decoder_->retrieve(token);
       }
-      static_cast<void>(decoder_->flush());
+      if (decoder_->flush().ok()) {
+        flush_count_.fetch_add(1, std::memory_order_relaxed);
+      }
       // 后续若切换回精确播放/抽帧，强制重新建段避免残留状态。
       have_epoch_ = false;
       if (!decoded) {
@@ -254,10 +301,13 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       gop_seek_armed_ = false;
       const core::Status flushed = decoder_->flush();
       if (!flushed.ok()) {
+        stream_continuity_broken_ = true;
         co_return VideoResult::failed(StageError::execution_failed);
       }
+      flush_count_.fetch_add(1, std::memory_order_relaxed);
       reorder_.clear();
       demux_exhausted_ = false;
+      stream_continuity_broken_ = false;
       segment_start_pts_.reset();
       last_decoded_pts_.reset();
       packets = 0;
@@ -300,6 +350,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       if (packet.error() == ErrorCode::container_eof) {
         // 容器到达末尾：通知解码器进入排空模式（如 avcodec_send_packet(nullptr)），
         // 把内部 DPB 缓冲的尾帧全部刷出送进 reorder_，再标记流结束。
+        stream_continuity_broken_ = true;
         if (const core::Status signalled = decoder_->signal_end_of_stream(); !signalled.ok()) {
           co_return VideoResult::failed(StageError::execution_failed);
         }
@@ -339,6 +390,8 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     }
 
     if (token.cancelled()) {
+      // 该包已从 demux 取出但未提交解码器：流出现缺口，禁止免 flush 续解。
+      stream_continuity_broken_ = true;
       co_return VideoResult::cancelled();
     }
 
@@ -346,14 +399,18 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       // 不连续：旧参考帧不可再用，flush + 清空重排缓冲后从新段继续。
       const core::Status flushed = decoder_->flush();
       if (!flushed.ok()) {
+        stream_continuity_broken_ = true;
         co_return VideoResult::failed(StageError::execution_failed);
       }
+      flush_count_.fetch_add(1, std::memory_order_relaxed);
       reorder_.clear();
+      stream_continuity_broken_ = false;
       segment_start_pts_.reset();
       last_decoded_pts_.reset();
     }
 
     if (!decoder_->submit_packet(packet.value().packet).ok()) {
+      stream_continuity_broken_ = true;
       co_return VideoResult::failed(StageError::execution_failed);
     }
 
@@ -366,6 +423,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
             error == ErrorCode::container_eof) {
           break;
         }
+        stream_continuity_broken_ = true;
         if (error == ErrorCode::cancelled) {
           co_return VideoResult::cancelled();
         }
@@ -384,6 +442,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         reorder_.prune_forward(source_ts + kSelectionTolerance);
       }
       if (token.cancelled()) {
+        stream_continuity_broken_ = true;
         co_return VideoResult::cancelled();
       }
     }

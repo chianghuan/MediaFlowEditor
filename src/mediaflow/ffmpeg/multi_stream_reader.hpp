@@ -25,6 +25,7 @@
 
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/error.hpp"
+#include "mediaflow/core/runtime/keyframe_index.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 #include "mediaflow/ffmpeg/encoded_packet.hpp"
 
@@ -81,6 +82,7 @@ struct ReaderStats {
   std::uint64_t packets_skipped = 0;
   std::uint64_t budget_overruns = 0;
   std::uint64_t discontinuities = 0;
+  std::uint64_t seek_count = 0;
 };
 
 // 定位方式。
@@ -136,6 +138,8 @@ class MultiStreamReader {
 
   const ContainerInfo& info() const noexcept;
   const ReaderStats& stats() const noexcept;
+  // 主视频流的关键帧索引（零 IO 直接读取容器内存索引表；无索引的流为空）。
+  const core::KeyframeIndex& video_keyframes() const noexcept;
 
   // seek / flush 会递增；用于上层判断包是否属于旧一代。
   std::uint64_t epoch() const noexcept;
@@ -144,6 +148,8 @@ class MultiStreamReader {
   // 读取以 cancelled 收束，供 barrier 在定位前打断阻塞 IO。可跨线程调用。
   void set_abort(bool abort) noexcept;
   bool aborting() const noexcept;
+  // 最近一次读是否因 AVERROR_EXIT 被中途打断（若为 true 则下一次定位必须硬 seek 重同步）。
+  bool io_interrupted() const noexcept;
 
  private:
   class Impl;

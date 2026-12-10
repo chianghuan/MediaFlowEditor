@@ -1073,3 +1073,122 @@ TEST(VideoDecodeStage, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotRet
     EXPECT_EQ(stamp_of(res), ms(target_ms).count());
   }
 }
+
+TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
+  FakeSource source;
+  source.keyframes = {ms(0), ms(100)};
+  for (int i = 0; i < 20; ++i) {
+    source.packets.push_back(make_packet(i * 10));
+  }
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 4, 8});
+  auto owned = std::make_unique<FakeDecoder>();
+  FakeDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+
+  auto make_fwd_request = [](std::int64_t ts_ms) {
+    core::ClipRequest req;
+    req.clip_id = 1;
+    req.source = 1;
+    req.source_ts = ms(ts_ms);
+    req.source_in = ms(0);
+    req.source_out = ms(200);
+    req.reversed = false;
+    return req;
+  };
+
+  // 代次 1：解码至 30ms（位于第 1 个 GOP 0..90ms 内）。
+  const core::VideoResult r1 =
+      core::sync_wait(stage.execute(make_clip_token(1, make_fwd_request(30), 1)));
+  ASSERT_EQ(r1.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(r1), ms(30).count());
+  EXPECT_EQ(source.seek_calls, 1);
+  EXPECT_EQ(decoder->flush_calls, 0);
+  EXPECT_EQ(stage.flush_count(), std::uint64_t{0});
+
+  const auto snap1 = stage.cursor_snapshot();
+  EXPECT_TRUE(snap1.active);
+  EXPECT_TRUE(snap1.can_continue_forward);
+  ASSERT_TRUE(snap1.last_decoded_pts.has_value());
+  EXPECT_TRUE(*snap1.last_decoded_pts >= ms(30));
+
+  // 代次 2：软打断保留缓存后走同 GOP 前向续解到 70ms -> 0 次额外 seek，0 次 flush。
+  demux.abort(/*preserve_cache=*/true);
+  EXPECT_TRUE(demux.can_continue());
+  demux.continue_after_epoch(2, ms(70));
+  demux.clear_abort();
+
+  const core::VideoResult r2 =
+      core::sync_wait(stage.execute(make_clip_token(2, make_fwd_request(70), 2)));
+  ASSERT_EQ(r2.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(r2), ms(70).count());
+  EXPECT_EQ(source.seek_calls, 1);
+  EXPECT_EQ(decoder->flush_calls, 0);
+  EXPECT_EQ(stage.flush_count(), std::uint64_t{0});
+
+  // 代次 3：跨 GOP 硬定位到 140ms -> 正常执行 1 次 flush 并准确出帧。
+  ASSERT_TRUE(source.seek(SourceReadContext{0, 3}, ms(140)).ok());
+  demux.reset_after_reposition(3, ms(140));
+  const core::VideoResult r3 =
+      core::sync_wait(stage.execute(make_clip_token(3, make_fwd_request(140), 3)));
+  ASSERT_EQ(r3.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(r3), ms(140).count());
+  EXPECT_EQ(source.seek_calls, 2);
+  EXPECT_EQ(decoder->flush_calls, 1);
+  EXPECT_EQ(stage.flush_count(), std::uint64_t{1});
+}
+
+TEST(VideoDecodeStage, DroppedCachePreventsContinuationAndForcesSafeReset) {
+  FakeSource source;
+  source.keyframes = {ms(0), ms(100)};
+  for (int i = 0; i < 20; ++i) {
+    source.packets.push_back(make_packet(i * 10));
+  }
+
+  core::InlineExecutor io;
+  core::InlineExecutor consumer;
+  DemuxStage demux(source, io, consumer,
+                   DemuxStage::Config{StreamKind::video, 0, DemuxRange{}, 4, 8});
+  auto owned = std::make_unique<FakeDecoder>();
+  FakeDecoder* decoder = owned.get();
+
+  core::InlineExecutor executor;
+  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+
+  auto make_fwd_request = [](std::int64_t ts_ms) {
+    core::ClipRequest req;
+    req.clip_id = 1;
+    req.source = 1;
+    req.source_ts = ms(ts_ms);
+    req.source_in = ms(0);
+    req.source_out = ms(200);
+    req.reversed = false;
+    return req;
+  };
+
+  const core::VideoResult r1 =
+      core::sync_wait(stage.execute(make_clip_token(1, make_fwd_request(30), 1)));
+  ASSERT_EQ(r1.status, core::StageStatus::ok);
+  EXPECT_TRUE(demux.can_continue());
+
+  // 硬打断清空预读缓存后，can_continue 必须变 false，防止丢包续解。
+  demux.abort(/*preserve_cache=*/false);
+  EXPECT_FALSE(demux.can_continue());
+
+  // 走硬定位恢复后，can_continue 恢复 true 且帧精确。
+  ASSERT_TRUE(source.seek(SourceReadContext{0, 2}, ms(70)).ok());
+  demux.reset_after_reposition(2, ms(70));
+  demux.clear_abort();
+  EXPECT_TRUE(demux.can_continue());
+
+  const core::VideoResult r2 =
+      core::sync_wait(stage.execute(make_clip_token(2, make_fwd_request(70), 2)));
+  ASSERT_EQ(r2.status, core::StageStatus::ok);
+  EXPECT_EQ(stamp_of(r2), ms(70).count());
+  EXPECT_EQ(decoder->flush_calls, 1);
+}
