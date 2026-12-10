@@ -149,11 +149,9 @@ cmake --build build/preview
 
 快捷键：`Space` 播放/暂停、`S` 停止并回到开头、`R` 回到开头、`E` 后台导出 MP4（Windows 预览程序，输出到当前目录 `exports/<文件名>_export.mp4`）、`M` 静音切换、`Left/Right` 后退/前进 1s。
 
-## 开发模式与共建
+## 开发模式
 
-- **开发模式**：本项目采用 **SDD（Spec-Driven Development，规格驱动开发）** 与 **TDD（Test-Driven Development，测试驱动开发）** 结合的方式推进——先在 [`openspec/`](openspec/) 与 [`docs/`](docs/) 明确设计契约与边界，再以单元测试（[`tests/unit/`](tests/unit/)）验证实现并保持持续回归。
-- **欢迎共建**：项目正处于持续演进阶段（WIP），欢迎提交 Issue / PR，一起参与核心引擎完善、Filament 跨平台渲染接入、移动端原生后端以及面向 AI Agent 的 CLI 设计与共建。
-- **贡献许可声明**：向本仓库提交 Pull Request 或补丁即表示您同意授权项目版权持有人（Jiang Huan）在项目的双重许可（AGPL-3.0-or-later 及商业许可）下使用与再分发您的贡献。
+本项目采用 **SDD（Spec-Driven Development，规格驱动开发）** 与 **TDD（Test-Driven Development，测试驱动开发）** 结合的方式推进——先在 [`openspec/`](openspec/) 与 [`docs/`](docs/) 明确设计契约与边界，再以单元测试（[`tests/unit/`](tests/unit/)）验证实现并保持持续回归。
 
 ## 许可证（Dual License）
 
