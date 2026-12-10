@@ -12,7 +12,7 @@
 - **声明式草稿与时间线**：支持 JSON 草稿加载、多轨视频/音频/静态图片编排、片段裁剪、变速、倒放、层级排序、平移/缩放变换（`transform` 附件）与离线容错。
 - **素材探测与单素材感知提取**：
   - `probe_media` 统一探测视频、纯音频与静态图片（自动忽略音频内嵌封面，输出旋转角 `rotation_cw`、展示宽高、`RationalFps`、编码、透明通道与音频参数）；
-  - `extract_frame` / `extract_frames` / `extract_contact_sheet` 支持免草稿单素材抽帧与网格拼图；
+  - `extract_frame` / `extract_frames` / `extract_contact_sheet` 支持免草稿单素材抽帧与网格拼图（支持 `exact` 精确解码与 `nearest_keyframe` 极速只解关键帧模式），`extract_keyframes` 支持跳过 P/B 帧顺序扫描导出全片关键帧（带 `min_interval` 与 `max_frames` 防爆上限）；
   - `extract_audio` 只订阅音频流跳过视频解码，快速提取为 **WAV（默认 16kHz 单声道 PCM 供 ASR/Whisper）** 或 **M4A（AAC）**，支持起止区间裁剪。
 - **视频解码与合成**：
   - 支持 FFmpeg 软解与 Apple VideoToolbox 硬件解码（经 `BackendRegistry` 能力插拔与自动回落）；

@@ -36,10 +36,13 @@ using mediaflow::editor::EditorTarget;
 using mediaflow::editor::ExportConfig;
 using mediaflow::editor::ExportState;
 using mediaflow::editor::ExtractAudioOptions;
+using mediaflow::editor::ExtractedFrameInfo;
 using mediaflow::editor::FillMode;
+using mediaflow::editor::FrameExtractMode;
 using mediaflow::editor::GrabOptions;
 using mediaflow::editor::GrabSaveOptions;
 using mediaflow::editor::GrabSize;
+using mediaflow::editor::KeyframeExtractOptions;
 using mediaflow::editor::MediaFlowEditor;
 using mediaflow::editor::MediaKind;
 using mediaflow::editor::MediaProbe;
@@ -49,6 +52,7 @@ using mediaflow::editor::VideoSurface;
 using mediaflow::editor::extract_audio;
 using mediaflow::editor::extract_contact_sheet;
 using mediaflow::editor::extract_frame;
+using mediaflow::editor::extract_keyframes;
 using mediaflow::editor::probe_media;
 using mediaflow::editor::resolve_grab_size;
 using mediaflow::ffmpeg::FFmpegSoftImageDecoder;
@@ -439,4 +443,66 @@ TEST(MediaExtract, ExtractsSingleAssetAudioWavM4aAndTimelineWavExport) {
   EXPECT_EQ(p_tl_wav.value().kind, MediaKind::audio);
   EXPECT_EQ(p_tl_wav.value().audio->sample_rate, 16000U);
   EXPECT_EQ(p_tl_wav.value().audio->channel_count, 1U);
+}
+
+TEST(MediaExtract, KeyframeOnlyModesExtractAllKeyframesAndNearestKeyframeFast) {
+  TempDir dir("keyframe_only");
+  // Sintel-720p.mp4 共有 6 个关键帧（0.00, 2.42, 3.67, 4.92, 6.96, 8.25s）。
+  const std::string sintel = data_path("media-720p/Sintel-720p.mp4").string();
+
+  // 1) 全关键帧扫描导出（跳过全部 P/B 帧）
+  KeyframeExtractOptions kf_opts;
+  kf_opts.save.grab.width = 320;
+  kf_opts.save.grab.height = 0;
+  kf_opts.save.format = ImageEncodeFormat::jpeg;
+  kf_opts.min_interval = std::chrono::milliseconds(500);
+  kf_opts.max_frames = 32;
+  const Expected<std::vector<ExtractedFrameInfo>> all_kf =
+      extract_keyframes(sintel, (dir.path / "all_kf").string(), "kf_", kf_opts);
+  ASSERT_TRUE(all_kf.has_value());
+  EXPECT_EQ(all_kf.value().size(), std::size_t{6});
+  for (std::size_t i = 0; i < all_kf.value().size(); ++i) {
+    EXPECT_TRUE(std::filesystem::exists(all_kf.value()[i].path));
+    EXPECT_EQ(all_kf.value()[i].width, 320U);
+    EXPECT_EQ(all_kf.value()[i].height, 180U);
+    if (i > 0) {
+      EXPECT_TRUE(all_kf.value()[i].pts > all_kf.value()[i - 1].pts);
+    }
+  }
+
+  // 2) 验证 min_interval 与 max_frames 防爆上限生效
+  KeyframeExtractOptions capped_opts = kf_opts;
+  capped_opts.min_interval = std::chrono::seconds(3);
+  capped_opts.max_frames = 2;
+  const Expected<std::vector<ExtractedFrameInfo>> capped_kf =
+      extract_keyframes(sintel, (dir.path / "capped_kf").string(), "kf_", capped_opts);
+  ASSERT_TRUE(capped_kf.has_value());
+  EXPECT_EQ(capped_kf.value().size(), std::size_t{2});
+  EXPECT_TRUE(capped_kf.value()[1].pts - capped_kf.value()[0].pts >= std::chrono::seconds(3));
+
+  // 3) nearest_keyframe 单帧与网格拼图模式
+  const std::filesystem::path near_png = dir.path / "nearest.png";
+  GrabSaveOptions near_opts;
+  near_opts.grab.width = 0;
+  near_opts.grab.height = 240;
+  near_opts.format = ImageEncodeFormat::png;
+  ASSERT_TRUE(extract_frame(sintel, std::chrono::seconds(4), near_png.string(), near_opts,
+                            FrameExtractMode::nearest_keyframe)
+                  .ok());
+  const auto p_near = probe_media(near_png.string());
+  ASSERT_TRUE(p_near.has_value());
+  EXPECT_EQ(p_near.value().height, 240U);
+
+  const std::filesystem::path near_sheet = dir.path / "nearest_sheet.jpg";
+  ContactSheetOptions cs_opts;
+  cs_opts.columns = 3;
+  cs_opts.rows = 2;
+  cs_opts.cell_width = 240;
+  cs_opts.draw_timecode = true;
+  ASSERT_TRUE(extract_contact_sheet(sintel, near_sheet.string(), cs_opts,
+                                    FrameExtractMode::nearest_keyframe)
+                  .ok());
+  const auto p_sheet = probe_media(near_sheet.string());
+  ASSERT_TRUE(p_sheet.has_value());
+  EXPECT_TRUE(p_sheet.value().width > 700U);
 }
