@@ -255,7 +255,20 @@ TEST(Grabber, CapturesMultiTrackDraftInPngBmpYuvAndContactSheet) {
   EXPECT_EQ(editor.current_target(), EditorTarget::grabber);
   EXPECT_TRUE(editor.grabber().active());
 
-  // 1) 0x0 默认沿用 canvas 输出 PNG
+  // 1) 0x0 默认沿用 canvas 输出 PNG，并验证画面非全黑（确保 active_tracks 已正确驱动渲染）
+  const auto raw_frame = editor.grabber().grab(std::chrono::milliseconds(1000));
+  ASSERT_TRUE(raw_frame.has_value());
+  EXPECT_EQ(raw_frame.value().width, 1280U);
+  EXPECT_EQ(raw_frame.value().height, 720U);
+  std::uint64_t non_black_pixels = 0;
+  for (std::size_t i = 0; i < raw_frame.value().pixels.size(); i += 4U) {
+    if (raw_frame.value().pixels[i] > 10U || raw_frame.value().pixels[i + 1] > 10U ||
+        raw_frame.value().pixels[i + 2] > 10U) {
+      ++non_black_pixels;
+    }
+  }
+  EXPECT_TRUE(non_black_pixels > 10000U);
+
   const std::filesystem::path png_out = dir.path / "full.png";
   ASSERT_TRUE(editor.grabber().save(std::chrono::milliseconds(1000), png_out.string()).ok());
   const auto p_png = probe_media(png_out.string());

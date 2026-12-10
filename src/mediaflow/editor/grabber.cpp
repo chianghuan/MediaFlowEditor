@@ -435,10 +435,20 @@ class MediaFlowGrabber::Impl {
     core::VideoToken token;
     token.context.id = token_id;
     token.context.epoch = current_epoch_;
+    token.context.speed = 1.0;
+    token.context.output_kind = core::OutputKind::export_;
     token.context.cancel = epochs_.view();
+    token.context.clock = nullptr;
+    token.context.late_drop_threshold = std::chrono::nanoseconds::zero();
     token.timeline_ts = pts;
     token.clip_plan = true;
     token.clips = core::resolve_clip_requests(content_.timeline, pts);
+    for (const core::ClipRequest& req : token.clips) {
+      if (std::find(token.active_tracks.begin(), token.active_tracks.end(), req.track) ==
+          token.active_tracks.end()) {
+        token.active_tracks.push_back(req.track);
+      }
+    }
 
     const core::VideoResult result = core::sync_wait(graph_->video().flow().execute(token));
     if (result.status == core::StageStatus::cancelled) {
