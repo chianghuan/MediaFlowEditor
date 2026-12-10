@@ -10,6 +10,7 @@ endif()
 
 add_library(mediaflow_editor STATIC
   audio_flow.cpp
+  bgra_utils.cpp
   editor.cpp
   exporter.cpp
   grabber.cpp

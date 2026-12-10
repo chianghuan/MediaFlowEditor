@@ -159,6 +159,48 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     configured_ = true;
   }
 
+  // 极速关键帧模式：仅提交目标前最近 1 个关键帧包并必要时 drain 出帧即返回，跳过全部 P/B 帧。
+  if (token.keyframe_only) {
+    for (std::size_t scanned = 0; scanned < config_.max_packets_per_token; ++scanned) {
+      if (token.cancelled()) {
+        co_return VideoResult::cancelled();
+      }
+      core::Expected<SourcePacket> packet = co_await core::await_on(
+          executor(), demux_.next(token.context.cancel, token.context.epoch));
+      if (!packet) {
+        if (packet.error() == ErrorCode::cancelled || token.cancelled()) {
+          co_return VideoResult::cancelled();
+        }
+        if (packet.error() == ErrorCode::container_eof) {
+          co_return VideoResult::end_of_stream();
+        }
+        co_return VideoResult::failed(StageError::execution_failed);
+      }
+      if (!packet.value().packet.is_key_frame) {
+        continue;
+      }
+      if (!decoder_->flush().ok() || !decoder_->submit_packet(packet.value().packet).ok()) {
+        co_return VideoResult::failed(StageError::execution_failed);
+      }
+      core::Expected<hal::DecodedFrame> decoded = co_await decoder_->retrieve(token);
+      if (!decoded && decoded.error() == ErrorCode::not_ready) {
+        static_cast<void>(decoder_->signal_end_of_stream());
+        decoded = co_await decoder_->retrieve(token);
+      }
+      static_cast<void>(decoder_->flush());
+      // 后续若切换回精确播放/抽帧，强制重新建段避免残留状态。
+      have_epoch_ = false;
+      if (!decoded) {
+        if (decoded.error() == ErrorCode::cancelled || token.cancelled()) {
+          co_return VideoResult::cancelled();
+        }
+        co_return VideoResult::failed(StageError::execution_failed);
+      }
+      co_return VideoResult::success(std::move(decoded.value().frame));
+    }
+    co_return VideoResult::missing();
+  }
+
   std::size_t packets = 0;
   std::size_t probes = 0;
   std::size_t inline_packets = 0;

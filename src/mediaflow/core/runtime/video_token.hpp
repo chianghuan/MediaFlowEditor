@@ -19,6 +19,8 @@ struct VideoToken {
   bool clip_plan = false;
   std::vector<ClipRequest> clips;
   ScrubHint scrub;
+  // 极速关键帧模式：解码阶段仅解目标前最近 1 个关键帧即返回（跳过 P/B 帧），供快速缩略图/网格拼图使用。
+  bool keyframe_only = false;
 
   bool cancelled() const noexcept { return context.cancelled(); }
   bool stale() const noexcept { return context.stale(); }

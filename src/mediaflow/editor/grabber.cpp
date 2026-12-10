@@ -21,9 +21,9 @@
 #include "mediaflow/core/runtime/epoch_source.hpp"
 #include "mediaflow/core/runtime/frame_output.hpp"
 #include "mediaflow/core/runtime/video_token.hpp"
+#include "mediaflow/editor/bgra_utils.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/player_graph.hpp"
-#include "mediaflow/ffmpeg/soft_image_encoder.hpp"
 #include "mediaflow/hal/renderer.hpp"
 
 namespace mediaflow::editor {
@@ -70,60 +70,6 @@ core::BufferTraits black_texture_traits(std::uint32_t width, std::uint32_t heigh
   };
   traits.destroy = [](void* ptr) { delete static_cast<GrabCpuTexture*>(ptr); };
   return traits;
-}
-
-void resample_bgra_frame(const std::uint8_t* src, std::uint32_t src_w, std::uint32_t src_h,
-                         std::uint8_t* dst, std::uint32_t dst_w, std::uint32_t dst_h,
-                         FillMode fill_mode) noexcept {
-  const PresentMapping m = compute_present_mapping(src_w, src_h, dst_w, dst_h, fill_mode);
-  auto* dst_u32 = reinterpret_cast<std::uint32_t*>(dst);
-  if (m.dst.x > 0 || m.dst.y > 0 || m.dst.width < dst_w || m.dst.height < dst_h) {
-    std::fill_n(dst_u32, static_cast<std::size_t>(dst_w) * dst_h, 0xFF000000U);
-  }
-  if (m.src.width == 0 || m.src.height == 0 || m.dst.width == 0 || m.dst.height == 0) {
-    return;
-  }
-
-  const double scale_x = static_cast<double>(m.src.width) / static_cast<double>(m.dst.width);
-  const double scale_y = static_cast<double>(m.src.height) / static_cast<double>(m.dst.height);
-  for (std::uint32_t dy = 0; dy < m.dst.height; ++dy) {
-    const double sy = static_cast<double>(m.src.y) + (static_cast<double>(dy) + 0.5) * scale_y - 0.5;
-    const double clamped_y = std::clamp(sy, 0.0, static_cast<double>(src_h - 1U));
-    const auto y0 = static_cast<std::uint32_t>(std::floor(clamped_y));
-    const std::uint32_t y1 = std::min(y0 + 1U, src_h - 1U);
-    const double fy = clamped_y - static_cast<double>(y0);
-
-    const std::uint8_t* row0 = src + static_cast<std::size_t>(y0) * src_w * 4U;
-    const std::uint8_t* row1 = src + static_cast<std::size_t>(y1) * src_w * 4U;
-    std::uint8_t* out_row =
-        dst + (static_cast<std::size_t>(m.dst.y + dy) * dst_w + m.dst.x) * 4U;
-
-    for (std::uint32_t dx = 0; dx < m.dst.width; ++dx) {
-      const double sx =
-          static_cast<double>(m.src.x) + (static_cast<double>(dx) + 0.5) * scale_x - 0.5;
-      const double clamped_x = std::clamp(sx, 0.0, static_cast<double>(src_w - 1U));
-      const auto x0 = static_cast<std::uint32_t>(std::floor(clamped_x));
-      const std::uint32_t x1 = std::min(x0 + 1U, src_w - 1U);
-      const double fx = clamped_x - static_cast<double>(x0);
-
-      const std::uint8_t* p00 = row0 + x0 * 4U;
-      const std::uint8_t* p10 = row0 + x1 * 4U;
-      const std::uint8_t* p01 = row1 + x0 * 4U;
-      const std::uint8_t* p11 = row1 + x1 * 4U;
-
-      const double w00 = (1.0 - fx) * (1.0 - fy);
-      const double w10 = fx * (1.0 - fy);
-      const double w01 = (1.0 - fx) * fy;
-      const double w11 = fx * fy;
-
-      std::uint8_t* out_px = out_row + dx * 4U;
-      for (int c = 0; c < 4; ++c) {
-        const double val = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
-        out_px[c] = static_cast<std::uint8_t>(std::clamp<int>(static_cast<int>(std::lround(val)),
-                                                              0, 255));
-      }
-    }
-  }
 }
 
 // 极简 5×7 点阵字模（0-9、':'、'.'），用于网格拼图左上角时间码，零字体库依赖。
@@ -216,52 +162,6 @@ void draw_timecode_badge(std::uint8_t* canvas, std::uint32_t canvas_w, std::uint
   }
 }
 
-std::string format_extension(hal::ImageEncodeFormat fmt) {
-  switch (fmt) {
-    case hal::ImageEncodeFormat::png:
-      return ".png";
-    case hal::ImageEncodeFormat::jpeg:
-      return ".jpg";
-    case hal::ImageEncodeFormat::bmp:
-      return ".bmp";
-    case hal::ImageEncodeFormat::yuv420p:
-      return ".yuv";
-  }
-  return ".png";
-}
-
-std::unique_ptr<hal::IImageEncoder> create_image_encoder(const core::BackendRegistry& registry,
-                                                         std::string_view preferred) {
-  auto try_create = [&](std::string_view name) -> std::unique_ptr<hal::IImageEncoder> {
-    if (name.empty()) {
-      return nullptr;
-    }
-    Expected<std::unique_ptr<core::Backend>> created =
-        registry.create(core::BackendKind::image_encoder, name);
-    if (!created || !created.value()) {
-      return nullptr;
-    }
-    auto* raw = dynamic_cast<hal::IImageEncoder*>(created.value().get());
-    if (raw == nullptr) {
-      return nullptr;
-    }
-    created.value().release();
-    return std::unique_ptr<hal::IImageEncoder>(raw);
-  };
-
-  if (!preferred.empty()) {
-    if (auto enc = try_create(preferred)) {
-      return enc;
-    }
-  }
-  for (const core::BackendInfo& info : registry.available(core::BackendKind::image_encoder)) {
-    if (auto enc = try_create(info.name)) {
-      return enc;
-    }
-  }
-  return std::make_unique<ffmpeg::FFmpegSoftImageEncoder>();
-}
-
 }  // namespace
 
 GrabSize resolve_grab_size(std::uint32_t req_width, std::uint32_t req_height,
@@ -320,8 +220,8 @@ class MediaFlowGrabber::Impl {
       return ErrorCode::invalid_argument;
     }
 
-    encoder_ = create_image_encoder(runtime->backends, config.preferred_image_encoder);
-    if (!encoder_) {
+    encoders_ = detail::create_image_encoders(&runtime->backends, config.preferred_image_encoder);
+    if (encoders_.empty()) {
       return ErrorCode::not_ready;
     }
 
@@ -336,7 +236,7 @@ class MediaFlowGrabber::Impl {
         });
     if (!attached.ok()) {
       black_pool_.reset();
-      encoder_.reset();
+      encoders_.clear();
       return attached;
     }
 
@@ -385,7 +285,7 @@ class MediaFlowGrabber::Impl {
     }
     committer_.captured.reset();
     black_pool_.reset();
-    encoder_.reset();
+    encoders_.clear();
     graph_.reset();
     runtime_.reset();
     has_grabbed_ = false;
@@ -408,11 +308,11 @@ class MediaFlowGrabber::Impl {
       return ErrorCode::invalid_argument;
     }
 
-    // 非顺序（首次、回跳或大跨度跳转）时推进代次并定位视频源；
-    // 短距离递增抓取复用热解码会话，避免同 GOP 内重复 seek。
+    // 关键帧模式或非顺序跳转时推进代次并定位视频源；
+    // 精确模式短距离递增抓取复用热解码会话，避免同 GOP 内重复 seek。
     constexpr std::chrono::seconds kForwardSeekThreshold{2};
-    const bool need_seek =
-        !has_grabbed_ || pts <= last_pts_ || (pts - last_pts_) > kForwardSeekThreshold;
+    const bool need_seek = options.keyframe_only || !has_grabbed_ || pts <= last_pts_ ||
+                           (pts - last_pts_) > kForwardSeekThreshold;
     if (need_seek) {
       current_epoch_ = epochs_.advance();
       graph_->video().quiesce(current_epoch_, pts);
@@ -442,6 +342,7 @@ class MediaFlowGrabber::Impl {
     token.context.late_drop_threshold = std::chrono::nanoseconds::zero();
     token.timeline_ts = pts;
     token.clip_plan = true;
+    token.keyframe_only = options.keyframe_only;
     token.clips = core::resolve_clip_requests(content_.timeline, pts);
     for (const core::ClipRequest& req : token.clips) {
       if (std::find(token.active_tracks.begin(), token.active_tracks.end(), req.track) ==
@@ -497,12 +398,12 @@ class MediaFlowGrabber::Impl {
     if (src_w == target_size.width && src_h == target_size.height) {
       std::memcpy(out.pixels.data(), bgra_ptr, out.pixels.size());
     } else {
-      resample_bgra_frame(bgra_ptr, src_w, src_h, out.pixels.data(), target_size.width,
-                          target_size.height, options.fill_mode);
+      detail::resample_bgra_frame(bgra_ptr, src_w, src_h, out.pixels.data(), target_size.width,
+                                  target_size.height, options.fill_mode);
     }
 
     committer_.captured.reset();
-    has_grabbed_ = true;
+    has_grabbed_ = !options.keyframe_only;
     last_pts_ = pts;
     return out;
   }
@@ -514,7 +415,7 @@ class MediaFlowGrabber::Impl {
 
   Status save_locked(std::chrono::nanoseconds pts, std::string_view output_path,
                      const GrabSaveOptions& options) {
-    if (!active_ || !encoder_) {
+    if (!active_ || encoders_.empty()) {
       return ErrorCode::not_ready;
     }
     if (output_path.empty()) {
@@ -539,7 +440,7 @@ class MediaFlowGrabber::Impl {
     enc_opts.format = options.format;
     enc_opts.jpeg_quality = options.jpeg_quality;
     enc_opts.color = options.color;
-    return encoder_->encode_to_file(input, output_path, enc_opts);
+    return detail::encode_image_to_file(encoders_, input, output_path, enc_opts);
   }
 
   Status save(std::chrono::nanoseconds pts, std::string_view output_path,
@@ -552,7 +453,7 @@ class MediaFlowGrabber::Impl {
       const std::vector<std::chrono::nanoseconds>& timestamps, std::string_view output_dir,
       std::string_view prefix, const GrabSaveOptions& options) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!active_ || !encoder_) {
+    if (!active_ || encoders_.empty()) {
       return ErrorCode::not_ready;
     }
     if (output_dir.empty() || timestamps.empty()) {
@@ -566,7 +467,7 @@ class MediaFlowGrabber::Impl {
       return timestamps[a] < timestamps[b];
     });
 
-    const std::string ext = format_extension(options.format);
+    const std::string ext = detail::image_format_extension(options.format);
     std::vector<std::string> paths(timestamps.size());
     for (const std::size_t idx : order) {
       char num_buf[32];
@@ -589,7 +490,7 @@ class MediaFlowGrabber::Impl {
 
   Status save_contact_sheet(std::string_view output_path, const ContactSheetOptions& options) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!active_ || !encoder_) {
+    if (!active_ || encoders_.empty()) {
       return ErrorCode::not_ready;
     }
     if (output_path.empty() || options.columns == 0 || options.rows == 0) {
@@ -658,6 +559,7 @@ class MediaFlowGrabber::Impl {
     cell_grab.width = cell_size.width;
     cell_grab.height = cell_size.height;
     cell_grab.fill_mode = options.fill_mode;
+    cell_grab.keyframe_only = options.keyframe_only;
 
     for (const std::size_t idx : order) {
       Expected<GrabbedFrame> frame = grab_locked(sample_ts[idx], cell_grab);
@@ -693,7 +595,7 @@ class MediaFlowGrabber::Impl {
     hal::ImageEncodeOptions enc_opts;
     enc_opts.format = options.format;
     enc_opts.jpeg_quality = options.jpeg_quality;
-    return encoder_->encode_to_file(input, output_path, enc_opts);
+    return detail::encode_image_to_file(encoders_, input, output_path, enc_opts);
   }
 
  private:
@@ -703,7 +605,7 @@ class MediaFlowGrabber::Impl {
   std::shared_ptr<PlayerGraph> graph_;
   PlayerContent content_;
   GrabberConfig config_;
-  std::unique_ptr<hal::IImageEncoder> encoder_;
+  std::vector<std::unique_ptr<hal::IImageEncoder>> encoders_;
   std::unique_ptr<core::FrameBufferPool> black_pool_;
   CaptureCommitter committer_;
   core::EpochSource epochs_;

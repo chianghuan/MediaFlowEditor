@@ -58,6 +58,8 @@ struct GrabOptions {
   std::uint32_t height = 0;
   FillMode fill_mode = FillMode::aspect_fit;
   bool align_even = false;
+  // 极速关键帧模式：跳过 P/B 帧仅解目标前最近 1 个关键帧，适合快速缩略图与粗看网格。
+  bool keyframe_only = false;
 };
 
 struct GrabSaveOptions {
@@ -80,6 +82,7 @@ struct ContactSheetOptions {
   std::uint32_t cell_height = 0;  // 0 表示按 canvas 宽高比推导
   std::uint32_t padding = 4;
   bool draw_timecode = true;
+  bool keyframe_only = false;
   FillMode fill_mode = FillMode::aspect_fit;
   hal::ImageEncodeFormat format = hal::ImageEncodeFormat::jpeg;
   int jpeg_quality = 88;
