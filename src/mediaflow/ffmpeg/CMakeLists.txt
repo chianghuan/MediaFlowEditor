@@ -21,12 +21,14 @@ set(MEDIAFLOW_FFMPEG_INCLUDE_DIRS "${FFMPEG_INCLUDE_DIRS}" CACHE INTERNAL "FFmpe
 add_library(mediaflow_ffmpeg STATIC
   audio_encoder.cpp
   encoded_packet.cpp
+  file_probe.cpp
   multi_stream_reader.cpp
   muxer.cpp
   parameter_sets.cpp
   sample_converter.cpp
   soft_audio_decoder.cpp
   soft_image_decoder.cpp
+  soft_image_encoder.cpp
   soft_video_decoder.cpp
   soft_video_encoder.cpp
   time_base.cpp

@@ -3,38 +3,67 @@
 
 #include "mediaflow/editor/media_probe.hpp"
 
-#include <string>
+#include <utility>
 
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/file_probe.hpp"
 
 namespace mediaflow::editor {
 
-using core::ErrorCode;
 using core::Expected;
 
 Expected<MediaProbe> probe_media(std::string_view path) {
-  ffmpeg::MultiStreamReader reader;
-  Expected<ffmpeg::ContainerInfo> opened = reader.open(std::string(path));
-  if (!opened) {
-    return opened.error();
+  Expected<ffmpeg::ProbedFileInfo> probed = ffmpeg::probe_file(path);
+  if (!probed) {
+    return probed.error();
   }
 
-  const ffmpeg::ContainerInfo& container = opened.value();
-  if (!container.video_stream_index.has_value()) {
-    return ErrorCode::unsupported_format;
+  const ffmpeg::ProbedFileInfo& src = probed.value();
+  MediaProbe out;
+  switch (src.kind) {
+    case ffmpeg::ProbedMediaKind::video:
+      out.kind = MediaKind::video;
+      break;
+    case ffmpeg::ProbedMediaKind::audio:
+      out.kind = MediaKind::audio;
+      break;
+    case ffmpeg::ProbedMediaKind::image:
+      out.kind = MediaKind::image;
+      break;
+    default:
+      out.kind = MediaKind::unknown;
+      break;
   }
-  for (const ffmpeg::StreamInfo& stream : container.streams) {
-    if (stream.kind != ffmpeg::StreamKind::video ||
-        stream.stream_index != container.video_stream_index.value()) {
-      continue;
-    }
-    MediaProbe probe;
-    probe.width = stream.video.width;
-    probe.height = stream.video.height;
-    probe.duration = container.duration;
-    return probe;
+  out.container_format = src.container_format;
+  out.file_size_bytes = src.file_size_bytes;
+  out.bitrate_bps = src.bitrate_bps;
+  out.duration = src.duration;
+
+  if (src.video.has_value()) {
+    VideoStreamProbe v;
+    v.width = src.video->width;
+    v.height = src.video->height;
+    v.rotation_cw = src.video->rotation_cw;
+    v.display_width = src.video->display_width;
+    v.display_height = src.video->display_height;
+    v.fps = src.video->fps;
+    v.codec_name = src.video->codec_name;
+    v.pixel_format = src.video->pixel_format;
+    v.bitrate_bps = src.video->bitrate_bps;
+    v.has_alpha = src.video->has_alpha;
+    out.width = v.display_width;
+    out.height = v.display_height;
+    out.video = std::move(v);
   }
-  return ErrorCode::unsupported_format;
+  if (src.audio.has_value()) {
+    AudioStreamProbe a;
+    a.sample_rate = src.audio->sample_rate;
+    a.channel_count = src.audio->channel_count;
+    a.codec_name = src.audio->codec_name;
+    a.bitrate_bps = src.audio->bitrate_bps;
+    a.duration = src.audio->duration;
+    out.audio = std::move(a);
+  }
+  return out;
 }
 
 }  // namespace mediaflow::editor

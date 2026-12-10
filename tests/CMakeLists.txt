@@ -60,6 +60,8 @@ add_executable(mediaflow_unit_tests
 )
 
 target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow::pipeline mediaflow_hal_mock)
+target_compile_definitions(mediaflow_unit_tests PRIVATE
+  MEDIAFLOW_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 mediaflow_set_project_options(mediaflow_unit_tests)
 
 target_sources(mediaflow_unit_tests PRIVATE
@@ -72,8 +74,6 @@ if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
     unit/desktop_window_test.cpp
     unit/wic_image_decoder_test.cpp
   )
-  target_compile_definitions(mediaflow_unit_tests PRIVATE
-    MEDIAFLOW_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_windows)
 elseif(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND APPLE AND NOT IOS)
   target_sources(mediaflow_unit_tests PRIVATE
@@ -105,6 +105,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
     unit/audio_flow_test.cpp
     unit/editor_test.cpp
     unit/exporter_test.cpp
+    unit/grabber_and_extract_test.cpp
     unit/present_geometry_test.cpp
     unit/soft_image_decoder_test.cpp
     unit/source_gate_test.cpp

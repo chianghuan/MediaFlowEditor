@@ -3,6 +3,7 @@
 
 #include "mediaflow/editor/editor.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "mediaflow/draft/draft_path.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/exporter.hpp"
+#include "mediaflow/editor/grabber.hpp"
 #include "mediaflow/editor/player.hpp"
 #include "mediaflow/editor/player_graph.hpp"
 #include "mediaflow/editor/surface.hpp"
@@ -136,7 +138,8 @@ MediaFlowEditor::MediaFlowEditor(EditorConfig config)
       runtime_(std::make_shared<EditorRuntime>()),
       renderer_proxy_(std::make_shared<RendererProxy>()),
       player_(std::unique_ptr<MediaFlowPlayer>(new MediaFlowPlayer())),
-      exporter_(std::unique_ptr<MediaFlowExporter>(new MediaFlowExporter())) {}
+      exporter_(std::unique_ptr<MediaFlowExporter>(new MediaFlowExporter())),
+      grabber_(std::unique_ptr<MediaFlowGrabber>(new MediaFlowGrabber())) {}
 
 Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig config) {
   if (config.asset_opener == nullptr) {
@@ -208,6 +211,9 @@ Status MediaFlowEditor::load(std::string_view json) {
 
   auto params = std::make_shared<core::EffectParams>(std::move(result.effect_params));
   runtime_->params.publish(std::move(params));
+  if (target_ == EditorTarget::grabber) {
+    grabber_->update_content(content_);
+  }
   return {};
 }
 
@@ -287,10 +293,11 @@ Status MediaFlowEditor::attach_player_impl(VideoSurface& surface, hal::IAudioOut
   }
   target_ = EditorTarget::player;
 
-  if (restore_bookmark && has_preview_bookmark_ &&
-      preview_bookmark_playhead_ > std::chrono::nanoseconds::zero() &&
-      preview_bookmark_playhead_ <= content_.duration) {
-    static_cast<void>(player_->seek(preview_bookmark_playhead_));
+  if (restore_bookmark && has_preview_bookmark_) {
+    // 即使原书签在 0ms，也必须显式 seek 复位经 Exporter/Grabber 移动过的共享源游标并刷新首帧。
+    const std::chrono::nanoseconds clamped =
+        std::clamp(preview_bookmark_playhead_, std::chrono::nanoseconds::zero(), content_.duration);
+    static_cast<void>(player_->seek(clamped));
   }
   return {};
 }
@@ -343,6 +350,29 @@ Status MediaFlowEditor::attach_exporter(ExportConfig config) {
   return {};
 }
 
+Status MediaFlowEditor::attach_grabber(GrabberConfig config) {
+  if (!loaded_) {
+    return ErrorCode::not_ready;
+  }
+  if (target_ != EditorTarget::none) {
+    return ErrorCode::invalid_argument;
+  }
+
+  if (const Status graph_ok = ensure_shared_graph(/*surface=*/nullptr, /*need_audio=*/false);
+      !graph_ok.ok()) {
+    return graph_ok;
+  }
+
+  ++retarget_epoch_;
+  const Status activated =
+      grabber_->activate(runtime_, shared_graph_, content_, std::move(config), retarget_epoch_);
+  if (!activated.ok()) {
+    return activated;
+  }
+  target_ = EditorTarget::grabber;
+  return {};
+}
+
 Status MediaFlowEditor::detach_target() {
   if (target_ == EditorTarget::none) {
     return {};
@@ -354,6 +384,14 @@ Status MediaFlowEditor::detach_target() {
     renderer_proxy_->bind_internal();
     target_ = EditorTarget::none;
     return st;
+  }
+  if (target_ == EditorTarget::grabber) {
+    const Status st = grabber_->deactivate();
+    if (!st.ok()) {
+      return st;
+    }
+    target_ = EditorTarget::none;
+    return {};
   }
   // EditorTarget::exporter
   const Status st = exporter_->deactivate();
@@ -374,6 +412,9 @@ Status MediaFlowEditor::release_resources() {
       static_cast<void>(exporter_->cancel());
     }
     status = exporter_->deactivate();
+    target_ = EditorTarget::none;
+  } else if (target_ == EditorTarget::grabber) {
+    status = grabber_->deactivate();
     target_ = EditorTarget::none;
   }
   if (status.error() == ErrorCode::timeout) {
@@ -404,14 +445,10 @@ Status MediaFlowEditor::retarget_to_exporter(ExportConfig config) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
-  if (target_ == EditorTarget::exporter) {
-    if (exporter_->running()) {
-      return ErrorCode::invalid_argument;
-    }
-    if (const Status detached = detach_target(); !detached.ok()) {
-      return detached;
-    }
-  } else if (target_ == EditorTarget::player) {
+  if (target_ == EditorTarget::exporter && exporter_->running()) {
+    return ErrorCode::invalid_argument;
+  }
+  if (target_ != EditorTarget::none) {
     if (const Status detached = detach_target(); !detached.ok()) {
       return detached;
     }
@@ -419,19 +456,30 @@ Status MediaFlowEditor::retarget_to_exporter(ExportConfig config) {
   return attach_exporter(std::move(config));
 }
 
+Status MediaFlowEditor::retarget_to_grabber(GrabberConfig config) {
+  if (!loaded_) {
+    return ErrorCode::not_ready;
+  }
+  if (target_ == EditorTarget::exporter && exporter_->running()) {
+    return ErrorCode::invalid_argument;
+  }
+  if (target_ != EditorTarget::none) {
+    if (const Status detached = detach_target(); !detached.ok()) {
+      return detached;
+    }
+  }
+  return attach_grabber(std::move(config));
+}
+
 Status MediaFlowEditor::retarget_to_player(VideoSurface& surface, hal::IAudioOutput* audio_output,
                                            PlayerConfig config) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
-  if (target_ == EditorTarget::exporter) {
-    if (exporter_->running()) {
-      return ErrorCode::invalid_argument;
-    }
-    if (const Status detached = detach_target(); !detached.ok()) {
-      return detached;
-    }
-  } else if (target_ == EditorTarget::player) {
+  if (target_ == EditorTarget::exporter && exporter_->running()) {
+    return ErrorCode::invalid_argument;
+  }
+  if (target_ != EditorTarget::none) {
     if (const Status detached = detach_target(); !detached.ok()) {
       return detached;
     }
@@ -449,14 +497,10 @@ Status MediaFlowEditor::retarget_to_player(std::shared_ptr<VideoSurface> surface
   if (surface == nullptr) {
     return ErrorCode::invalid_argument;
   }
-  if (target_ == EditorTarget::exporter) {
-    if (exporter_->running()) {
-      return ErrorCode::invalid_argument;
-    }
-    if (const Status detached = detach_target(); !detached.ok()) {
-      return detached;
-    }
-  } else if (target_ == EditorTarget::player) {
+  if (target_ == EditorTarget::exporter && exporter_->running()) {
+    return ErrorCode::invalid_argument;
+  }
+  if (target_ != EditorTarget::none) {
     if (const Status detached = detach_target(); !detached.ok()) {
       return detached;
     }

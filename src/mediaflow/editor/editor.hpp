@@ -28,6 +28,7 @@
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/content.hpp"
 #include "mediaflow/editor/exporter.hpp"
+#include "mediaflow/editor/grabber.hpp"
 #include "mediaflow/editor/player.hpp"
 
 namespace mediaflow::hal {
@@ -38,6 +39,7 @@ namespace mediaflow::editor {
 
 struct EditorRuntime;
 class MediaFlowExporter;
+class MediaFlowGrabber;
 class MediaFlowPlayer;
 class PlayerGraph;
 class VideoSurface;
@@ -46,6 +48,7 @@ enum class EditorTarget : std::uint8_t {
   none = 0,
   player,
   exporter,
+  grabber,
 };
 
 struct EditorConfig {
@@ -108,8 +111,11 @@ class MediaFlowEditor {
   // 挂载导出目标并激活导出门面（要求当前处于 EditorTarget::none 且已加载草稿）。
   core::Status attach_exporter(ExportConfig config);
 
-  // 卸下当前输出目标（Player 解绑外部 Surface/Audio；Exporter 立即释放 Encoder/Muxer），
-  // 但保留底层已热的 Reader / Decoder / Compositor 图供后续快速 retarget。
+  // 挂载抽帧截图目标并激活 grabber() 门面（要求当前处于 EditorTarget::none 且已加载草稿）。
+  core::Status attach_grabber(GrabberConfig config = {});
+
+  // 卸下当前输出目标（Player 解绑外部 Surface/Audio；Exporter 立即释放 Encoder/Muxer；
+  // Grabber 卸下抓取 Sink），保留底层已热的 Reader / Decoder / Compositor 图供快速 retarget。
   core::Status detach_target();
 
   // 彻底卸载当前目标并销毁全部底层 Reader / Decoder / 帧缓冲池（如移动端退后台、关闭工程）。
@@ -118,8 +124,10 @@ class MediaFlowEditor {
   // 兼容既有接口：若当前为预览态则执行彻底释放（排空、回调 on_flow_destroy 并销毁图）。
   core::Status detach_surface();
 
-  // 原位形态切换（移动端主路径：复用热 Reader / Decoder / Compositor，不重复创建硬解会话）。
+  // 原位形态切换（移动端主路径：复用热 Reader / Decoder / Compositor，不重复创建硬解会话；
+  // 切回 player 时自动恢复离开 player 时记录的 playhead 书签）。
   core::Status retarget_to_exporter(ExportConfig config);
+  core::Status retarget_to_grabber(GrabberConfig config = {});
   core::Status retarget_to_player(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr,
                                   PlayerConfig config = {});
   core::Status retarget_to_player(std::shared_ptr<VideoSurface> surface,
@@ -133,6 +141,8 @@ class MediaFlowEditor {
   const MediaFlowPlayer& player() const noexcept { return *player_; }
   MediaFlowExporter& exporter() noexcept { return *exporter_; }
   const MediaFlowExporter& exporter() const noexcept { return *exporter_; }
+  MediaFlowGrabber& grabber() noexcept { return *grabber_; }
+  const MediaFlowGrabber& grabber() const noexcept { return *grabber_; }
 
   // 宿主注入可观测性采集器：非空时所有 stage 自动打点；必须在 attach_surface
   // 之前设置（或在 detach 后重建图之前），下次 compile 时透传到 Flow。
@@ -167,6 +177,7 @@ class MediaFlowEditor {
   std::chrono::nanoseconds preview_bookmark_playhead_{0};
   std::unique_ptr<MediaFlowPlayer> player_;
   std::unique_ptr<MediaFlowExporter> exporter_;
+  std::unique_ptr<MediaFlowGrabber> grabber_;
 };
 
 }  // namespace mediaflow::editor

@@ -12,6 +12,8 @@ add_library(mediaflow_editor STATIC
   audio_flow.cpp
   editor.cpp
   exporter.cpp
+  grabber.cpp
+  media_extract.cpp
   media_probe.cpp
   player.cpp
   player_graph.cpp

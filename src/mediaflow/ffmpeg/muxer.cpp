@@ -380,7 +380,8 @@ core::Status MuxStage::Impl::open(const std::string& path, std::string_view form
     }
   }
 
-  const std::string format_name(format);
+  // FFmpeg 中 .m4a 音频容器对应的 muxer 短名为 "ipod"；统一在此映射，上层可直接传 "m4a"。
+  const std::string format_name = (format == "m4a") ? std::string("ipod") : std::string(format);
   if (avformat_alloc_output_context2(&format_, nullptr, format_name.c_str(), path.c_str()) < 0 ||
       format_ == nullptr) {
     format_ = nullptr;

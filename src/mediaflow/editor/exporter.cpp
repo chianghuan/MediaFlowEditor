@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -19,15 +20,9 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include "mediaflow/core/coroutine/detached.hpp"
 #include "mediaflow/core/coroutine/sync_wait.hpp"
+#include "mediaflow/core/platform/atomic_file.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/epoch_source.hpp"
 #include "mediaflow/core/runtime/frame_output.hpp"
@@ -37,6 +32,7 @@
 #include "mediaflow/editor/player_graph.hpp"
 #include "mediaflow/ffmpeg/audio_encoder.hpp"
 #include "mediaflow/ffmpeg/muxer.hpp"
+#include "mediaflow/ffmpeg/sample_converter.hpp"
 #include "mediaflow/ffmpeg/soft_video_encoder.hpp"
 #include "mediaflow/hal/renderer.hpp"
 
@@ -194,25 +190,7 @@ std::filesystem::path make_staging_path(const std::filesystem::path& output_path
   return staged;
 }
 
-core::Status atomic_replace_file(const std::filesystem::path& staged,
-                                 const std::filesystem::path& target) noexcept {
-#if defined(_WIN32)
-  const std::wstring src_w = staged.wstring();
-  const std::wstring dst_w = target.wstring();
-  if (MoveFileExW(src_w.c_str(), dst_w.c_str(),
-                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-    return core::ErrorCode::container_write_failed;
-  }
-  return {};
-#else
-  std::error_code ec;
-  std::filesystem::rename(staged, target, ec);
-  if (ec) {
-    return core::ErrorCode::container_write_failed;
-  }
-  return {};
-#endif
-}
+using core::atomic_replace_file;
 
 struct ExportTokenSignal {
   std::mutex mutex;
@@ -569,6 +547,192 @@ class MediaFlowExporter::Impl {
     // 2. 配置音频编码器（当启用音频且草稿存在有效音轨时）。
     const bool has_audio =
         config.audio.enabled && graph->audio() != nullptr && graph->audio()->has_tracks();
+
+    // 2a. 纯音频 WAV（PCM s16le / f32le）直写路径：支持任意采样率/声道（如 16kHz 单声道给 ASR）。
+    if (!has_video && has_audio && config.container.format == "wav") {
+      const bool use_f32 = (config.audio.codec == AudioExportCodec::pcm_f32le);
+      const std::uint32_t out_rate =
+          config.audio.sample_rate > 0 ? config.audio.sample_rate : 48000U;
+      const std::uint32_t out_ch =
+          config.audio.channel_count > 0 ? config.audio.channel_count : 2U;
+      const std::uint16_t bits_per_sample = use_f32 ? 32U : 16U;
+      const std::uint16_t audio_fmt_tag = use_f32 ? 3U : 1U;  // 3=IEEE_FLOAT, 1=PCM
+
+      const core::AudioFormat afmt = graph->audio()->format();
+      ffmpeg::SampleConverter converter;
+      if (const core::Status conv_ok = converter.configure(
+              ffmpeg::SampleFormat::f32_interleaved, afmt.sample_rate, afmt.channel_count,
+              ffmpeg::SampleFormat::f32_interleaved, out_rate, out_ch);
+          !conv_ok.ok()) {
+        finish_with(ExportState::failed, conv_ok);
+        return;
+      }
+
+      std::ofstream wav(staged_path, std::ios::binary | std::ios::trunc);
+      if (!wav) {
+        finish_with(ExportState::failed, core::ErrorCode::container_open_failed);
+        return;
+      }
+      // 预留 44 字节 RIFF/WAV 头，写完后回填 chunk 长度。
+      std::uint8_t wav_hdr[44]{};
+      wav.write(reinterpret_cast<const char*>(wav_hdr), sizeof(wav_hdr));
+
+      std::uint64_t data_bytes = 0;
+      struct WavCommitter final : public core::IAudioCommitter {
+        ffmpeg::SampleConverter& conv;
+        std::ofstream& out;
+        std::uint32_t out_channels;
+        bool f32;
+        std::uint64_t& written_bytes;
+        std::vector<float> resampled;
+        std::vector<std::int16_t> pcm16;
+
+        WavCommitter(ffmpeg::SampleConverter& c, std::ofstream& o, std::uint32_t ch, bool is_f32,
+                     std::uint64_t& wb)
+            : conv(c), out(o), out_channels(ch), f32(is_f32), written_bytes(wb) {}
+
+        core::Status commit(const core::AudioRequest&, std::span<const float> interleaved_pcm,
+                            std::size_t frames) override {
+          if (frames == 0 || interleaved_pcm.empty()) {
+            return {};
+          }
+          const std::size_t max_out = std::max<std::size_t>(conv.max_output_frames(frames), 1U);
+          resampled.resize(max_out * out_channels);
+          core::Expected<std::size_t> got = conv.convert(interleaved_pcm, frames, resampled, max_out);
+          if (!got) {
+            return got.error();
+          }
+          const std::size_t total_samples = got.value() * out_channels;
+          if (total_samples == 0) {
+            return {};
+          }
+          if (f32) {
+            const std::size_t bytes = total_samples * sizeof(float);
+            out.write(reinterpret_cast<const char*>(resampled.data()),
+                      static_cast<std::streamsize>(bytes));
+            written_bytes += bytes;
+          } else {
+            pcm16.resize(total_samples);
+            for (std::size_t i = 0; i < total_samples; ++i) {
+              const float clamped = std::clamp(resampled[i], -1.0F, 1.0F);
+              pcm16[i] = static_cast<std::int16_t>(std::lrint(clamped * 32767.0F));
+            }
+            const std::size_t bytes = total_samples * sizeof(std::int16_t);
+            out.write(reinterpret_cast<const char*>(pcm16.data()),
+                      static_cast<std::streamsize>(bytes));
+            written_bytes += bytes;
+          }
+          return out.good() ? core::Status{} : core::Status(core::ErrorCode::container_write_failed);
+        }
+      };
+
+      WavCommitter wav_committer(converter, wav, out_ch, use_f32, data_bytes);
+      if (const core::Status attached = graph->audio()->attach_offline_sink(wav_committer);
+          !attached.ok()) {
+        wav.close();
+        std::error_code ec;
+        std::filesystem::remove(staged_path, ec);
+        finish_with(ExportState::failed, attached);
+        return;
+      }
+      if (const core::Status synced = graph->barrier().run(run_epoch, export_in); !synced.ok()) {
+        graph->audio()->detach_sink();
+        wav.close();
+        std::error_code ec;
+        std::filesystem::remove(staged_path, ec);
+        finish_with(ExportState::failed, synced);
+        return;
+      }
+
+      {
+        ExportSnapshot init_snap = snapshot();
+        notify_progress(init_snap);
+      }
+
+      const std::int64_t end_sample = core::time_to_sample(export_out, afmt.sample_rate);
+      std::int64_t cur_sample = core::time_to_sample(export_in, afmt.sample_rate);
+      core::Status wav_err{};
+      while (cur_sample < end_sample) {
+        if (cancel_requested_.load(std::memory_order_acquire)) {
+          wav_err = core::ErrorCode::cancelled;
+          break;
+        }
+        const std::int64_t count = std::min<std::int64_t>(kAudioBlockFrames, end_sample - cur_sample);
+        core::AudioRequest req = graph->audio()->make_request(
+            core::SampleRange{cur_sample, count}, run_epoch, epochs_.view(), 1.0, 1.0F, false);
+        const core::AudioResult res = core::sync_wait(graph->audio()->flow().execute(req));
+        if (res.status == core::StageStatus::cancelled) {
+          wav_err = core::ErrorCode::cancelled;
+          break;
+        }
+        if (res.status == core::StageStatus::failed) {
+          wav_err = core::ErrorCode::audio_encode_failed;
+          break;
+        }
+        cur_sample += count;
+        ExportSnapshot snap = snapshot();
+        snap.exported_pts = std::min(core::sample_to_time(cur_sample, afmt.sample_rate), export_out);
+        if (export_duration.count() > 0) {
+          snap.progress = std::clamp(static_cast<double>((snap.exported_pts - export_in).count()) /
+                                         static_cast<double>(export_duration.count()),
+                                     0.0, 0.99);
+        }
+        notify_progress(snap);
+      }
+
+      graph->audio()->detach_sink();
+      if (wav_err.ok()) {
+        const auto data_u32 = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(data_bytes, 0xFFFFFFFFULL - 36ULL));
+        const std::uint32_t riff_size = 36U + data_u32;
+        const std::uint32_t fmt_size = 16U;
+        const std::uint16_t ch_u16 = static_cast<std::uint16_t>(out_ch);
+        const std::uint16_t block_align = static_cast<std::uint16_t>(out_ch * (bits_per_sample / 8U));
+        const std::uint32_t byte_rate = out_rate * block_align;
+        std::memcpy(wav_hdr + 0, "RIFF", 4);
+        std::memcpy(wav_hdr + 4, &riff_size, 4);
+        std::memcpy(wav_hdr + 8, "WAVE", 4);
+        std::memcpy(wav_hdr + 12, "fmt ", 4);
+        std::memcpy(wav_hdr + 16, &fmt_size, 4);
+        std::memcpy(wav_hdr + 20, &audio_fmt_tag, 2);
+        std::memcpy(wav_hdr + 22, &ch_u16, 2);
+        std::memcpy(wav_hdr + 24, &out_rate, 4);
+        std::memcpy(wav_hdr + 28, &byte_rate, 4);
+        std::memcpy(wav_hdr + 32, &block_align, 2);
+        std::memcpy(wav_hdr + 34, &bits_per_sample, 2);
+        std::memcpy(wav_hdr + 36, "data", 4);
+        std::memcpy(wav_hdr + 40, &data_u32, 4);
+        wav.seekp(0, std::ios::beg);
+        wav.write(reinterpret_cast<const char*>(wav_hdr), sizeof(wav_hdr));
+        wav.flush();
+        if (!wav.good()) {
+          wav_err = core::ErrorCode::container_write_failed;
+        }
+      }
+      wav.close();
+
+      if (wav_err.ok() && !cancel_requested_.load(std::memory_order_acquire)) {
+        const core::Status replaced = atomic_replace_file(staged_path, output_path);
+        if (replaced.ok()) {
+          std::error_code ec;
+          const std::uint64_t final_bytes =
+              static_cast<std::uint64_t>(std::filesystem::file_size(output_path, ec));
+          finish_with(ExportState::completed, {}, final_bytes, /*force_complete_progress=*/true);
+          return;
+        }
+        wav_err = replaced;
+      }
+      std::error_code ec;
+      std::filesystem::remove(staged_path, ec);
+      if (cancel_requested_.load(std::memory_order_acquire) ||
+          wav_err.error() == core::ErrorCode::cancelled) {
+        finish_with(ExportState::cancelled, core::ErrorCode::cancelled);
+      } else {
+        finish_with(ExportState::failed, wav_err);
+      }
+      return;
+    }
+
     std::unique_ptr<ffmpeg::AudioEncoder> audio_encoder;
     hal::AudioStreamParams audio_stream_params{};
     if (has_audio) {
