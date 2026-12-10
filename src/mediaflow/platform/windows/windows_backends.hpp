@@ -14,8 +14,9 @@
 namespace mediaflow::platform::windows {
 
 inline constexpr std::string_view kWicImageDecoderName = "wic";
+inline constexpr std::string_view kWicImageEncoderName = "wic";
 
-// 向 registry 注册 Windows 平台能力（当前包含 "wic" 静态图片解码后端）。
+// 向 registry 注册 Windows 平台能力（包含 "wic" 静态图片解码与编码后端）。
 core::Status register_windows_backends(core::BackendRegistry& registry);
 
 }  // namespace mediaflow::platform::windows

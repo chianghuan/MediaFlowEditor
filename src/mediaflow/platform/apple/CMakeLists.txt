@@ -4,6 +4,7 @@
 add_library(mediaflow_platform_apple STATIC
   videotoolbox_decoder.cpp
   imageio_image_decoder.cpp
+  imageio_image_encoder.cpp
   apple_backends.cpp
 )
 

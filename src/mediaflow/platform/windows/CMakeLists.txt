@@ -4,6 +4,7 @@
 add_library(mediaflow_platform_windows STATIC
   wasapi_audio_output.cpp
   wic_image_decoder.cpp
+  wic_image_encoder.cpp
   win32_window.cpp
   win32_surface.cpp
   windows_backends.cpp

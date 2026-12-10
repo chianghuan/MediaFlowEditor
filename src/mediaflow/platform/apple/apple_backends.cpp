@@ -8,6 +8,7 @@
 
 #include "mediaflow/hal/video_decoder.hpp"
 #include "mediaflow/platform/apple/imageio_image_decoder.hpp"
+#include "mediaflow/platform/apple/imageio_image_encoder.hpp"
 #include "mediaflow/platform/apple/videotoolbox_decoder.hpp"
 
 namespace mediaflow::platform::apple {
@@ -26,9 +27,16 @@ core::Status register_apple_backends(core::BackendRegistry& registry) {
     return s;
   }
 
+  if (const core::Status s = registry.register_backend(
+          BackendKind::image_decoder, std::string(kImageIOImageDecoderName),
+          []() -> Result { return Result(std::make_unique<ImageIOImageDecoder>()); });
+      !s.ok()) {
+    return s;
+  }
+
   return registry.register_backend(
-      BackendKind::image_decoder, std::string(kImageIOImageDecoderName),
-      []() -> Result { return Result(std::make_unique<ImageIOImageDecoder>()); });
+      BackendKind::image_encoder, std::string(kImageIOImageEncoderName),
+      []() -> Result { return Result(std::make_unique<ImageIOImageEncoder>()); });
 }
 
 }  // namespace mediaflow::platform::apple

@@ -15,8 +15,9 @@ namespace mediaflow::platform::apple {
 
 inline constexpr std::string_view kVideoToolboxDecoderName = "videotoolbox";
 inline constexpr std::string_view kImageIOImageDecoderName = "imageio";
+inline constexpr std::string_view kImageIOImageEncoderName = "imageio";
 
-// 向 registry 注册 Apple 平台能力（包含 "videotoolbox" 视频硬解与 "imageio" 静态图片解码）。
+// 向 registry 注册 Apple 平台能力（包含 "videotoolbox" 视频硬解与 "imageio" 静态图片编解码）。
 core::Status register_apple_backends(core::BackendRegistry& registry);
 
 }  // namespace mediaflow::platform::apple
