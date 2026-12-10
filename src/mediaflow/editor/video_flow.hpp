@@ -11,11 +11,13 @@
 #include <string>
 #include <vector>
 
+#include "mediaflow/core/runtime/export_sink_stage.hpp"
 #include "mediaflow/core/runtime/preview_sink_stage.hpp"
 #include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/editor/content.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/epoch_barrier.hpp"
+#include "mediaflow/hal/renderer.hpp"
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::ffmpeg {
@@ -59,6 +61,10 @@ struct TrackRuntime {
 
 class VideoFlow final : public FlowEpochParticipant {
  public:
+  // 渲染器与输出形态解耦构造：预览/导出共享前半段解码与合成链，末端 Sink 可原位热替换。
+  VideoFlow(EditorRuntime& runtime, hal::IRenderer& renderer,
+            core::IFramePresenter* preview_presenter = nullptr);
+  // 兼容既有单测与旧路径：从 VideoSurface 取用其渲染器并绑定预览呈现面。
   VideoFlow(EditorRuntime& runtime, VideoSurface& surface);
   ~VideoFlow() override;
 
@@ -67,6 +73,13 @@ class VideoFlow final : public FlowEpochParticipant {
 
   // 首次构建或按内容结构增量重建；轨道链按 TrackId 复用。
   core::VideoFlowUpdateResult compile(const PlayerContent& content);
+
+  // 末端 Sink 原位热替换（不销毁任何轨道 Reader / Decoder / ColorConvert / Upload / Compositor）。
+  core::Status attach_preview_sink(core::IFramePresenter& presenter);
+  core::Status attach_export_sink(
+      core::IFrameCommitter& committer,
+      core::ExportSinkStage::TransparentFrameFactory transparent_frame = {});
+  void detach_sink() noexcept;
 
   // 控制面停止请求后调用；先拆阶段并收束预读 IO，再关闭各轨独占 Reader，可重复调用。
   void shutdown() noexcept;
@@ -77,6 +90,8 @@ class VideoFlow final : public FlowEpochParticipant {
 
   core::VideoFlow& flow() noexcept { return compiler_->flow(); }
   core::PreviewSinkStage* sink() const noexcept { return sink_; }
+  core::ExportSinkStage* export_sink() const noexcept { return export_sink_; }
+  std::size_t track_count() const noexcept { return tracks_.size(); }
 
   // ---- FlowEpochParticipant -------------------------------------------
   void quiesce(std::uint64_t epoch, std::chrono::nanoseconds target) override;
@@ -97,13 +112,15 @@ class VideoFlow final : public FlowEpochParticipant {
                              const SourceEntry& entry);
 
   EditorRuntime& runtime_;
-  VideoSurface& surface_;
+  hal::IRenderer& renderer_;
+  core::IFramePresenter* preview_presenter_ = nullptr;
   // 内容快照：编译期建链与运行期 barrier 定位都需要解析轨道时刻。
   PlayerContent content_snapshot_;
   // 必须先于 compiler_ 声明：阶段析构时需要读取源仍然存活。
   std::map<core::TrackId, TrackRuntime> tracks_;
   std::unique_ptr<core::VideoFlowCompiler> compiler_;
   core::PreviewSinkStage* sink_ = nullptr;
+  core::ExportSinkStage* export_sink_ = nullptr;
 };
 
 }  // namespace mediaflow::editor

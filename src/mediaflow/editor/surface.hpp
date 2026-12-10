@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include "mediaflow/core/runtime/frame_output.hpp"
+#include "mediaflow/editor/present_geometry.hpp"
 #include "mediaflow/hal/renderer.hpp"
 
 namespace mediaflow::editor {
@@ -31,6 +32,10 @@ class VideoSurface : public core::IFramePresenter {
 
   // 上传与合成使用的渲染设备；后端保证它与视口属于同一上下文。
   virtual hal::IRenderer& renderer() noexcept = 0;
+
+  // 视口画幅填充模式（默认 FillMode::aspect_fit）；具体平台 Surface 可覆写以支持实时切换。
+  virtual void set_fill_mode(FillMode /*mode*/) noexcept {}
+  virtual FillMode fill_mode() const noexcept { return FillMode::aspect_fit; }
 
   // 图析构前的拆除回调：释放渲染设备中持有上游 FrameRef 的纹理池。
   // 播放器保证在此之前已完成停播与在途排空。

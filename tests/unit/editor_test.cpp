@@ -11,6 +11,7 @@
 #include <string_view>
 #include <thread>
 
+#include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
@@ -152,7 +153,7 @@ class FakeSurface final : public VideoSurface {
 };
 
 struct Fixture {
-  explicit Fixture(std::string root) : config{std::move(root), &opener, 30} {}
+  explicit Fixture(std::string root) : config{std::move(root), &opener} {}
 
   FakeOpener opener;
   EditorConfig config;
@@ -763,7 +764,6 @@ TEST(EditorPlayer, DetachTimeoutReapsSafelyOnBlockedRender) {
   EditorConfig config;
   config.resource_root = std::string(root_utf8.begin(), root_utf8.end());
   config.asset_opener = &opener;
-  config.output_fps = 30;
   config.drain_timeout = std::chrono::milliseconds(80);
   config.refresh_timeout = std::chrono::milliseconds(80);
 
@@ -808,7 +808,6 @@ TEST(EditorPlayer, RefreshFrameTimeoutTrackedAndReapedSafely) {
   EditorConfig config;
   config.resource_root = std::string(root_utf8.begin(), root_utf8.end());
   config.asset_opener = &opener;
-  config.output_fps = 30;
   config.drain_timeout = std::chrono::milliseconds(80);
   config.refresh_timeout = std::chrono::milliseconds(80);
 
@@ -854,7 +853,6 @@ TEST(EditorPlayer, SeekAndRebuildFailWithTimeoutWhenDrainBlocked) {
   EditorConfig config;
   config.resource_root = std::string(root_utf8.begin(), root_utf8.end());
   config.asset_opener = &opener;
-  config.output_fps = 30;
   config.drain_timeout = std::chrono::milliseconds(80);
   config.refresh_timeout = std::chrono::milliseconds(80);
 
@@ -935,4 +933,117 @@ TEST(EditorPlayer, StopAndStoppedSeekRefreshDisplayedFrame) {
   ASSERT_TRUE(player.play().ok());
   ASSERT_TRUE(wait_until(player, &playing_advanced));
   ASSERT_TRUE(editor.detach_surface().ok());
+}
+
+TEST(EditorPlayer, ProgressCallbackReachesExactOneOnNaturalCompletion) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  FakeSurface surface;
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  // 250ms 短草稿：快速自然播放到片尾，验证 RationalFps(30000/1001) 与终态 progress == 1.0。
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 250)).ok());
+
+  mediaflow::editor::PlayerConfig player_cfg;
+  player_cfg.fps = mediaflow::core::RationalFps{30000, 1001};
+  player_cfg.fill_mode = mediaflow::editor::FillMode::aspect_fill;
+  ASSERT_TRUE(editor.attach_surface(surface, nullptr, player_cfg).ok());
+
+  std::mutex cb_mutex;
+  std::condition_variable cb_cv;
+  std::vector<mediaflow::editor::PlayerProgress> events;
+  bool reached_end = false;
+
+  MediaFlowPlayer& player = editor.player();
+  player.set_progress_callback([&](const mediaflow::editor::PlayerProgress& p) {
+    {
+      std::lock_guard<std::mutex> lock(cb_mutex);
+      events.push_back(p);
+      if (p.progress >= 1.0 && p.state == TransportState::paused) {
+        reached_end = true;
+      }
+    }
+    cb_cv.notify_all();
+  });
+
+  ASSERT_TRUE(player.play().ok());
+  {
+    std::unique_lock<std::mutex> lock(cb_mutex);
+    ASSERT_TRUE(cb_cv.wait_for(lock, std::chrono::seconds(5), [&] { return reached_end; }));
+  }
+
+  ASSERT_FALSE(events.empty());
+  const mediaflow::editor::PlayerProgress& last = events.back();
+  EXPECT_EQ(last.duration.count(), static_cast<std::int64_t>(250'000'000));
+  EXPECT_EQ(last.playhead.count(), static_cast<std::int64_t>(250'000'000));
+  EXPECT_EQ(last.progress, 1.0);
+  EXPECT_TRUE(last.state == TransportState::paused);
+  ASSERT_TRUE(editor.detach_surface().ok());
+}
+
+TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+
+  mediaflow::editor::EditorRuntime runtime{mediaflow::core::RationalFps{30, 1}};
+  CpuTestRenderer renderer;
+  FakeSurface preview_surface;
+
+  struct CountingCommitter final : public mediaflow::core::IFrameCommitter {
+    Status commit(const mediaflow::core::VideoToken&, const mediaflow::core::FrameRef&) override {
+      ++committed;
+      return {};
+    }
+    std::size_t committed = 0;
+  } committer;
+
+  mediaflow::editor::VideoFlow flow(runtime, renderer, &preview_surface);
+  mediaflow::editor::PlayerContent content;
+  content.canvas_width = 320;
+  content.canvas_height = 180;
+  content.duration = std::chrono::milliseconds(500);
+  content.sources.emplace(1, mediaflow::editor::SourceEntry{media->string()});
+  mediaflow::core::Clip clip;
+  clip.id = 1;
+  clip.track = 10;
+  clip.source = 1;
+  clip.timeline_start = std::chrono::nanoseconds::zero();
+  clip.source_in = std::chrono::nanoseconds::zero();
+  clip.source_out = std::chrono::milliseconds(500);
+  ASSERT_TRUE(content.timeline.add_clip(clip).ok());
+  content.track_kinds.emplace(10, mediaflow::editor::TrackKind::video);
+
+  ASSERT_TRUE(flow.compile(content).ok());
+  ASSERT_EQ(flow.track_count(), std::size_t{1});
+  ASSERT_TRUE(flow.sink() != nullptr);
+  ASSERT_TRUE(flow.export_sink() == nullptr);
+
+  // 原位热切换到 ExportSinkStage：保留既有轨道链（track_count 不变），可执行导出帧提交。
+  ASSERT_TRUE(flow.attach_export_sink(committer).ok());
+  EXPECT_EQ(flow.track_count(), std::size_t{1});
+  EXPECT_TRUE(flow.sink() == nullptr);
+  ASSERT_TRUE(flow.export_sink() != nullptr);
+
+  mediaflow::core::VideoToken token;
+  token.context.id = 0;
+  token.context.epoch = 1;
+  token.context.output_kind = mediaflow::core::OutputKind::export_;
+  token.timeline_ts = std::chrono::nanoseconds::zero();
+  token.clip_plan = true;
+  token.clips = mediaflow::core::resolve_clip_requests(content.timeline, token.timeline_ts);
+  token.active_tracks = {10};
+  const auto res = mediaflow::core::sync_wait(flow.flow().execute(token));
+  EXPECT_TRUE(res.status == mediaflow::core::StageStatus::ok);
+  EXPECT_EQ(committer.committed, std::size_t{1});
+
+  // 再热切回 PreviewSinkStage：轨道链依然原位保留。
+  ASSERT_TRUE(flow.attach_preview_sink(preview_surface).ok());
+  EXPECT_EQ(flow.track_count(), std::size_t{1});
+  EXPECT_TRUE(flow.sink() != nullptr);
+  EXPECT_TRUE(flow.export_sink() == nullptr);
 }

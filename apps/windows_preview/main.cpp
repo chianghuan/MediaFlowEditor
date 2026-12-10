@@ -360,7 +360,7 @@ int run_editor(const Options& options) {
 
   DesktopAssetOpener opener;
   Expected<std::unique_ptr<MediaFlowEditor>> created =
-      MediaFlowEditor::create(EditorConfig{resource_root, &opener, options.fps});
+      MediaFlowEditor::create(EditorConfig{resource_root, &opener});
   if (!created) {
     std::cerr << "无法创建编辑器。\n";
     return 1;
@@ -394,10 +394,11 @@ int run_editor(const Options& options) {
   }
 
   DesktopAudioOutput audio_output;
-  Status attached = editor.attach_surface(surface, &audio_output);
+  const mediaflow::editor::PlayerConfig player_config{mediaflow::core::RationalFps{options.fps, 1}};
+  Status attached = editor.attach_surface(surface, &audio_output, player_config);
   if (!attached.ok() && attached.error() == ErrorCode::audio_failed) {
     std::cerr << "[音频告警] 无法打开默认 Windows 音频设备，降级为静音视频预览。\n";
-    attached = editor.attach_surface(surface);
+    attached = editor.attach_surface(surface, nullptr, player_config);
   }
   if (!attached.ok()) {
     std::cerr << "无法创建播放器，素材可能已损坏或使用了不支持的编码。\n";

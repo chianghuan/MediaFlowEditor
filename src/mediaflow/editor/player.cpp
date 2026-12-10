@@ -379,6 +379,12 @@ class MediaFlowPlayer::Impl {
     return {};
   }
 
+  void set_progress_callback(MediaFlowPlayer::ProgressCallback callback) {
+    std::lock_guard<std::mutex> lock(snapshot_mutex_);
+    progress_callback_ = std::move(callback);
+    has_last_progress_ = false;
+  }
+
   core::TransportSnapshot snapshot() const {
     std::lock_guard<std::mutex> lock(snapshot_mutex_);
     return published_;
@@ -1118,8 +1124,41 @@ class MediaFlowPlayer::Impl {
         state.playhead = std::min(master.playhead, content_.duration);
       }
     }
-    std::lock_guard<std::mutex> lock(snapshot_mutex_);
-    published_ = state;
+    const std::chrono::nanoseconds clamped_playhead =
+        std::clamp(state.playhead, std::chrono::nanoseconds::zero(), content_.duration);
+    PlayerProgress progress;
+    progress.playhead = clamped_playhead;
+    progress.duration = content_.duration;
+    progress.state = state.state;
+    if (content_.duration > std::chrono::nanoseconds::zero()) {
+      progress.progress = (clamped_playhead >= content_.duration)
+                              ? 1.0
+                              : std::clamp(static_cast<double>(clamped_playhead.count()) /
+                                               static_cast<double>(content_.duration.count()),
+                                           0.0, 1.0);
+    }
+
+    MediaFlowPlayer::ProgressCallback callback;
+    bool should_notify = false;
+    {
+      std::lock_guard<std::mutex> lock(snapshot_mutex_);
+      published_ = state;
+      if (progress_callback_) {
+        const bool changed = !has_last_progress_ ||
+                             last_progress_.playhead != progress.playhead ||
+                             last_progress_.duration != progress.duration ||
+                             last_progress_.state != progress.state;
+        if (changed) {
+          last_progress_ = progress;
+          has_last_progress_ = true;
+          callback = progress_callback_;
+          should_notify = true;
+        }
+      }
+    }
+    if (should_notify && callback) {
+      callback(progress);
+    }
   }
 
   std::shared_ptr<EditorRuntime> runtime_;
@@ -1157,6 +1196,9 @@ class MediaFlowPlayer::Impl {
 
   mutable std::mutex snapshot_mutex_;
   core::TransportSnapshot published_;
+  MediaFlowPlayer::ProgressCallback progress_callback_;
+  PlayerProgress last_progress_{};
+  bool has_last_progress_ = false;
 };
 
 MediaFlowPlayer::MediaFlowPlayer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -1173,6 +1215,9 @@ core::Status MediaFlowPlayer::set_loop(bool enabled) { return impl_->set_loop(en
 
 core::Status MediaFlowPlayer::set_volume(float volume) { return impl_->set_volume(volume); }
 core::Status MediaFlowPlayer::set_mute(bool mute) { return impl_->set_mute(mute); }
+void MediaFlowPlayer::set_progress_callback(ProgressCallback callback) {
+  impl_->set_progress_callback(std::move(callback));
+}
 
 core::TransportSnapshot MediaFlowPlayer::snapshot() const { return impl_->snapshot(); }
 bool MediaFlowPlayer::loop_enabled() const noexcept { return impl_->loop_enabled(); }

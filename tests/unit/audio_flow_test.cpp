@@ -371,7 +371,7 @@ TEST(AudioFlow, IndependentReadersDecodeForwardReverseAndCoexistWithVideo) {
   DummySurface surface;
   MockAudioOutput audio_output(std::chrono::milliseconds(10));
 
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(editor.load(draft).ok());
@@ -423,7 +423,7 @@ TEST(AudioFlow, VideoTrackImplicitlyProducesAudioWithSpeedReverseUnlessVolumeZer
   DummySurface surface;
   MockAudioOutput audio_output(std::chrono::milliseconds(10));
 
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(editor.load(video_only_draft).ok());
@@ -473,7 +473,7 @@ TEST(AudioFlow, Draft09ReverseEditPlaysAudioTrackForwardAndReverse) {
   DummySurface surface;
   MockAudioOutput audio_output(std::chrono::milliseconds(10));
 
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(editor.load(json).ok());
@@ -541,7 +541,7 @@ TEST(AudioFlow, Draft10EmbeddedMp4AudioFollowsVideoSpeedAndReverse) {
   DummySurface surface;
   MockAudioOutput audio_output(std::chrono::milliseconds(10));
 
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(editor.load(json).ok());
@@ -592,7 +592,7 @@ TEST(AudioFlow, Draft11ClipCMonoAudioSpeedAndReverse) {
   DummySurface surface;
   MockAudioOutput audio_output(std::chrono::milliseconds(10));
 
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(editor.load(json).ok());
@@ -779,7 +779,7 @@ TEST(AudioFlow, PlayerAudioMasterDrainsBluetoothLatencyAtEosAndKeepsClockWhileMu
   DummySurface surface;
   MockAudioOutput audio_output(std::chrono::milliseconds(200));
 
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(editor.load(draft).ok());

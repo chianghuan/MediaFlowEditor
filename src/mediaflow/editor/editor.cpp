@@ -44,10 +44,10 @@ class PathRecordingOpener final : public draft::AssetOpener {
 }  // namespace
 
 MediaFlowEditor::MediaFlowEditor(EditorConfig config)
-    : config_(std::move(config)), runtime_(std::make_shared<EditorRuntime>(config_.output_fps)) {}
+    : config_(std::move(config)), runtime_(std::make_shared<EditorRuntime>()) {}
 
 Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig config) {
-  if (config.asset_opener == nullptr || config.output_fps == 0) {
+  if (config.asset_opener == nullptr) {
     return ErrorCode::invalid_argument;
   }
   auto editor = std::unique_ptr<MediaFlowEditor>(new MediaFlowEditor(std::move(config)));
@@ -111,14 +111,17 @@ const core::BackendRegistry& MediaFlowEditor::backends() const noexcept {
   return runtime_->backends;
 }
 
-Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output) {
+Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output,
+                                       PlayerConfig config) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
-  if (player_ != nullptr) {
+  if (player_ != nullptr || !config.fps.valid()) {
     return ErrorCode::invalid_argument;
   }
 
+  runtime_->clock.set_fps(config.fps);
+  surface.set_fill_mode(config.fill_mode);
   Expected<std::unique_ptr<MediaFlowPlayer>> created = MediaFlowPlayer::create(
       runtime_, surface, content_, audio_output, nullptr, nullptr, config_.drain_timeout,
       config_.refresh_timeout);
@@ -130,14 +133,17 @@ Status MediaFlowEditor::attach_surface(VideoSurface& surface, hal::IAudioOutput*
 }
 
 Status MediaFlowEditor::attach_surface(std::shared_ptr<VideoSurface> surface,
-                                       std::shared_ptr<hal::IAudioOutput> audio_output) {
+                                       std::shared_ptr<hal::IAudioOutput> audio_output,
+                                       PlayerConfig config) {
   if (!loaded_) {
     return ErrorCode::not_ready;
   }
-  if (player_ != nullptr || surface == nullptr) {
+  if (player_ != nullptr || surface == nullptr || !config.fps.valid()) {
     return ErrorCode::invalid_argument;
   }
 
+  runtime_->clock.set_fps(config.fps);
+  surface->set_fill_mode(config.fill_mode);
   VideoSurface& surface_ref = *surface;
   hal::IAudioOutput* audio_ptr = audio_output.get();
   Expected<std::unique_ptr<MediaFlowPlayer>> created = MediaFlowPlayer::create(

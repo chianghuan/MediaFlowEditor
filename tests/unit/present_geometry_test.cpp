@@ -57,3 +57,30 @@ TEST(PresentGeometry, ZeroDimensionYieldsEmptyRect) {
   EXPECT_EQ(zero_viewport.width, std::uint32_t{0});
   EXPECT_EQ(zero_viewport.height, std::uint32_t{0});
 }
+
+TEST(PresentGeometry, AspectFillCenterCropsHorizontallyForTallTarget) {
+  // 16:9 横屏画布铺满 9:16 竖屏目标：目标全铺满，源画布保留完整高度并居中裁切左右。
+  const mediaflow::editor::PresentMapping mapping = mediaflow::editor::compute_present_mapping(
+      1280, 720, 720, 1280, mediaflow::editor::FillMode::aspect_fill);
+  EXPECT_EQ(mapping.dst.x, std::uint32_t{0});
+  EXPECT_EQ(mapping.dst.y, std::uint32_t{0});
+  EXPECT_EQ(mapping.dst.width, std::uint32_t{720});
+  EXPECT_EQ(mapping.dst.height, std::uint32_t{1280});
+  EXPECT_EQ(mapping.src.y, std::uint32_t{0});
+  EXPECT_EQ(mapping.src.height, std::uint32_t{720});
+  EXPECT_EQ(mapping.src.width, std::uint32_t{405});
+  EXPECT_EQ(mapping.src.x, std::uint32_t{437});
+}
+
+TEST(PresentGeometry, StretchMapsFullCanvasToFullTarget) {
+  const mediaflow::editor::PresentMapping mapping = mediaflow::editor::compute_present_mapping(
+      1280, 720, 800, 800, mediaflow::editor::FillMode::stretch);
+  EXPECT_EQ(mapping.src.x, std::uint32_t{0});
+  EXPECT_EQ(mapping.src.y, std::uint32_t{0});
+  EXPECT_EQ(mapping.src.width, std::uint32_t{1280});
+  EXPECT_EQ(mapping.src.height, std::uint32_t{720});
+  EXPECT_EQ(mapping.dst.x, std::uint32_t{0});
+  EXPECT_EQ(mapping.dst.y, std::uint32_t{0});
+  EXPECT_EQ(mapping.dst.width, std::uint32_t{800});
+  EXPECT_EQ(mapping.dst.height, std::uint32_t{800});
+}

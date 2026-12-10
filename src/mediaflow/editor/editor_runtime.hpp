@@ -21,7 +21,8 @@
 namespace mediaflow::editor {
 
 struct EditorRuntime {
-  explicit EditorRuntime(std::uint32_t fps) : clock(fps) {}
+  explicit EditorRuntime(core::RationalFps fps = core::RationalFps{30, 1}) : clock(fps) {}
+  explicit EditorRuntime(std::uint32_t fps) : clock(core::RationalFps{fps, 1}) {}
 
   core::ThreadPoolExecutor pool;
   // 专属音频线程池：与视频重算力软解/倒放/色转物理隔离，杜绝音频预渲染被视频饿死导致欠载破音。

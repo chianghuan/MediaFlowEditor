@@ -414,7 +414,7 @@ TEST(VideoToolboxDecoder, RegistersInBackendRegistryAndPlaysReverseDraftEndToEnd
 
   FileOpener opener;
   CountingSurface surface;
-  auto created = MediaFlowEditor::create(EditorConfig{root, &opener, 30});
+  auto created = MediaFlowEditor::create(EditorConfig{root, &opener});
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
   ASSERT_TRUE(register_apple_backends(editor.backends()).ok());

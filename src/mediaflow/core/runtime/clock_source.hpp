@@ -16,6 +16,19 @@
 
 namespace mediaflow::core {
 
+// 有理数帧率：精确表达 30/1、60/1 及 24000/1001 (23.976)、30000/1001 (29.97)、60000/1001 (59.94)。
+struct RationalFps {
+  std::uint32_t num = 30;
+  std::uint32_t den = 1;
+
+  constexpr RationalFps() noexcept = default;
+  constexpr RationalFps(std::uint32_t numerator, std::uint32_t denominator = 1) noexcept
+      : num(numerator), den(denominator) {}
+
+  constexpr bool valid() const noexcept { return num > 0 && den > 0; }
+  friend constexpr bool operator==(const RationalFps&, const RationalFps&) noexcept = default;
+};
+
 class ClockSource {
  public:
   virtual ~ClockSource() = default;
@@ -35,6 +48,20 @@ class FixedIntervalClock final : public ClockSource {
       : numerator_(fps_numerator), denominator_(fps_denominator) {
     assert(numerator_ > 0 && denominator_ > 0);
   }
+
+  explicit FixedIntervalClock(RationalFps fps) noexcept
+      : numerator_(fps.num), denominator_(fps.den) {
+    assert(fps.valid());
+  }
+
+  // 在静默屏障期（无在途 TokenPump 时）切换目标帧率，供 Player / Exporter retarget 使用。
+  void set_fps(RationalFps fps) noexcept {
+    assert(fps.valid());
+    numerator_ = fps.num;
+    denominator_ = fps.den;
+  }
+
+  RationalFps fps() const noexcept { return RationalFps{numerator_, denominator_}; }
 
   std::chrono::nanoseconds timestamp(std::uint64_t index) const override {
     // floor(index * den * 1e9 / num)：先取整秒部分，再处理余数，避免中间乘积溢出。

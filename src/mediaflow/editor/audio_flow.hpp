@@ -46,6 +46,11 @@ class AudioFlow final : public FlowEpochParticipant {
   // 首次构建或按内容结构增量重建；仅装配音频轨道。
   core::AudioFlowUpdateResult compile(const PlayerContent& content);
 
+  // 末端 Sink 原位热替换（不销毁任何 AudioTrackStage 及其独占 Reader / Decoder）。
+  core::Status attach_realtime_sink();
+  core::Status attach_offline_sink(core::IAudioCommitter& committer);
+  void detach_sink() noexcept;
+
   void shutdown() noexcept;
 
   // 主动打断各音频轨独占 Reader 上的阻塞 IO（可跨线程调用）。
@@ -54,6 +59,7 @@ class AudioFlow final : public FlowEpochParticipant {
   core::AudioFlowGraph& flow() noexcept { return compiler_->flow(); }
   core::AudioFormat format() const noexcept { return config_.output_format; }
   bool has_tracks() const noexcept { return !tracks_.empty(); }
+  std::size_t track_count() const noexcept { return tracks_.size(); }
 
   // 实时模式可用；离线导出模式返回 nullptr。
   core::SpscAudioRingBuffer* ring() noexcept { return ring_.get(); }

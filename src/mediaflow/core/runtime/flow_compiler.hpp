@@ -194,6 +194,40 @@ class BasicFlowCompiler {
     return result;
   }
 
+  // 在不销毁任何既有轨道链（Reader/Decoder/ColorConvert/Upload）和合成阶段的前提下，
+  // 仅原位替换末端汇点（供 Preview <-> Export retarget 热切换 Sink 使用）。
+  FlowError replace_sink(SinkFactory next_sink_factory) {
+    sink_factory_ = std::move(next_sink_factory);
+    if (compositor_ == nullptr) {
+      return FlowError::none;
+    }
+
+    Builder builder(std::move(flow_));
+    if (sink_ != nullptr) {
+      builder.flow().remove_stage(*sink_);
+      sink_ = nullptr;
+    }
+
+    FlowError error = FlowError::none;
+    if (sink_factory_) {
+      sink_ = sink_factory_(builder, *compositor_);
+      if (sink_ == nullptr) {
+        error = FlowError::unknown_stage;
+      } else {
+        error = builder.connect(*compositor_, *sink_);
+      }
+    }
+
+    if (error == FlowError::none) {
+      Stage* output = sink_ != nullptr ? sink_ : compositor_;
+      error = builder.set_output(*output);
+    }
+
+    BuildResult built = builder.build();
+    flow_ = std::move(built.flow);
+    return error != FlowError::none ? error : built.error;
+  }
+
   Flow& flow() noexcept { return flow_; }
   const Flow& flow() const noexcept { return flow_; }
   Stage* compositor() const noexcept { return compositor_; }

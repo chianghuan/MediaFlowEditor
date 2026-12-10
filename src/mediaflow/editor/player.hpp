@@ -8,11 +8,14 @@
 // 调用约定：不得从呈现回调或控制执行器内调用，否则会等待自己。
 
 #include <chrono>
+#include <functional>
 #include <memory>
 
 #include "mediaflow/core/error.hpp"
+#include "mediaflow/core/runtime/clock_source.hpp"
 #include "mediaflow/core/runtime/transport.hpp"
 #include "mediaflow/editor/content.hpp"
+#include "mediaflow/editor/present_geometry.hpp"
 
 namespace mediaflow::hal {
 class IAudioOutput;
@@ -24,8 +27,24 @@ struct EditorRuntime;
 class MediaFlowEditor;
 class VideoSurface;
 
+// 预览目标配置：与 ExportVideoOptions 对称持有输出帧率（有理数）与视口填充模式。
+struct PlayerConfig {
+  core::RationalFps fps{30, 1};
+  FillMode fill_mode = FillMode::aspect_fit;
+};
+
+// 预览进度快照：由引擎在状态或播头变化时于内部锁外推送；自然播到片尾保证发出 progress == 1.0。
+struct PlayerProgress {
+  std::chrono::nanoseconds playhead{0};
+  std::chrono::nanoseconds duration{0};
+  double progress = 0.0;
+  core::TransportState state = core::TransportState::stopped;
+};
+
 class MediaFlowPlayer {
  public:
+  using ProgressCallback = std::function<void(const PlayerProgress&)>;
+
   ~MediaFlowPlayer();
 
   MediaFlowPlayer(const MediaFlowPlayer&) = delete;
@@ -40,6 +59,9 @@ class MediaFlowPlayer {
   // 音量与静音控制：影响后续 AudioRequest 的混音增益，不改变播放状态或代次。
   core::Status set_volume(float volume);
   core::Status set_mute(bool mute);
+
+  // 注册或清除进度回调（在内部锁外去重触发，播到片尾自然结束保证发出 progress == 1.0）。
+  void set_progress_callback(ProgressCallback callback);
 
   // 最近一次发布的状态快照（播放头/速率/代次/状态），跨线程只读。
   core::TransportSnapshot snapshot() const;

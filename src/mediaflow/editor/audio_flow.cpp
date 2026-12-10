@@ -592,6 +592,59 @@ AudioFlow::AudioFlow(EditorRuntime& runtime, core::IAudioCommitter& committer,
 
 AudioFlow::~AudioFlow() { shutdown(); }
 
+core::Status AudioFlow::attach_realtime_sink() {
+  if (!compiler_) {
+    return core::ErrorCode::not_ready;
+  }
+  offline_committer_ = nullptr;
+  offline_sink_ = nullptr;
+  realtime_sink_ = nullptr;
+  if (!ring_) {
+    ring_ = std::make_unique<core::SpscAudioRingBuffer>(config_.ring_capacity_frames,
+                                                        config_.output_format.channel_count);
+  }
+  const core::FlowError err = compiler_->replace_sink(
+      [this](core::AudioFlowBuilder& builder, core::AudioStage& mixer) -> core::AudioStage* {
+        return create_sink(builder, mixer);
+      });
+  if (err != core::FlowError::none) {
+    return core::ErrorCode::invalid_argument;
+  }
+  realtime_sink_ = static_cast<core::RealtimeAudioSinkStage*>(compiler_->sink());
+  compiler_->flow().set_metrics(runtime_.metrics);
+  return {};
+}
+
+core::Status AudioFlow::attach_offline_sink(core::IAudioCommitter& committer) {
+  if (!compiler_) {
+    return core::ErrorCode::not_ready;
+  }
+  offline_committer_ = &committer;
+  realtime_sink_ = nullptr;
+  offline_sink_ = nullptr;
+  ring_.reset();
+  const core::FlowError err = compiler_->replace_sink(
+      [this](core::AudioFlowBuilder& builder, core::AudioStage& mixer) -> core::AudioStage* {
+        return create_sink(builder, mixer);
+      });
+  if (err != core::FlowError::none) {
+    return core::ErrorCode::invalid_argument;
+  }
+  offline_sink_ = static_cast<core::OfflineAudioSinkStage*>(compiler_->sink());
+  compiler_->flow().set_metrics(runtime_.metrics);
+  return {};
+}
+
+void AudioFlow::detach_sink() noexcept {
+  offline_committer_ = nullptr;
+  realtime_sink_ = nullptr;
+  offline_sink_ = nullptr;
+  ring_.reset();
+  if (compiler_) {
+    static_cast<void>(compiler_->replace_sink({}));
+  }
+}
+
 void AudioFlow::abort_in_flight() noexcept {
   for (auto& [track, stage] : tracks_) {
     if (stage != nullptr) {
@@ -632,8 +685,13 @@ core::AudioFlowUpdateResult AudioFlow::compile(const PlayerContent& content) {
   core::AudioFlowUpdateResult result = compiler_->compile(audio_timeline);
   if (offline_committer_ != nullptr) {
     offline_sink_ = static_cast<core::OfflineAudioSinkStage*>(compiler_->sink());
-  } else {
+    realtime_sink_ = nullptr;
+  } else if (ring_ != nullptr) {
     realtime_sink_ = static_cast<core::RealtimeAudioSinkStage*>(compiler_->sink());
+    offline_sink_ = nullptr;
+  } else {
+    realtime_sink_ = nullptr;
+    offline_sink_ = nullptr;
   }
   compiler_->flow().set_metrics(runtime_.metrics);
   return result;

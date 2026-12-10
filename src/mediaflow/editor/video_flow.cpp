@@ -173,9 +173,11 @@ std::chrono::nanoseconds seek_target(const core::ClipRequest& request) noexcept 
 
 }  // namespace
 
-VideoFlow::VideoFlow(EditorRuntime& runtime, VideoSurface& surface)
+VideoFlow::VideoFlow(EditorRuntime& runtime, hal::IRenderer& renderer,
+                     core::IFramePresenter* preview_presenter)
     : runtime_(runtime),
-      surface_(surface),
+      renderer_(renderer),
+      preview_presenter_(preview_presenter),
       compiler_(std::make_unique<core::VideoFlowCompiler>(
           [this](core::VideoFlowBuilder& builder, core::TrackId track) -> core::VideoStage* {
             return create_chain(builder, track);
@@ -184,11 +186,79 @@ VideoFlow::VideoFlow(EditorRuntime& runtime, VideoSurface& surface)
                  const std::vector<core::TrackId>& tracks) -> core::VideoStage* {
             return create_compositor(builder, tracks);
           },
-          [this](core::VideoFlowBuilder& builder, core::VideoStage& compositor) -> core::VideoStage* {
-            return create_sink(builder, compositor);
-          })) {}
+          preview_presenter_ != nullptr
+              ? core::VideoFlowCompiler::SinkFactory(
+                    [this](core::VideoFlowBuilder& builder,
+                           core::VideoStage& compositor) -> core::VideoStage* {
+                      return create_sink(builder, compositor);
+                    })
+              : core::VideoFlowCompiler::SinkFactory{})) {}
+
+VideoFlow::VideoFlow(EditorRuntime& runtime, VideoSurface& surface)
+    : VideoFlow(runtime, surface.renderer(), &surface) {}
 
 VideoFlow::~VideoFlow() { shutdown(); }
+
+core::Status VideoFlow::attach_preview_sink(core::IFramePresenter& presenter) {
+  if (!compiler_) {
+    return core::ErrorCode::not_ready;
+  }
+  if (sink_ != nullptr) {
+    sink_->abort();
+  }
+  preview_presenter_ = &presenter;
+  sink_ = nullptr;
+  export_sink_ = nullptr;
+  const core::FlowError err = compiler_->replace_sink(
+      [this](core::VideoFlowBuilder& builder, core::VideoStage& compositor) -> core::VideoStage* {
+        return create_sink(builder, compositor);
+      });
+  if (err != core::FlowError::none) {
+    return core::ErrorCode::invalid_argument;
+  }
+  sink_ = static_cast<core::PreviewSinkStage*>(compiler_->sink());
+  compiler_->flow().set_metrics(runtime_.metrics);
+  return {};
+}
+
+core::Status VideoFlow::attach_export_sink(
+    core::IFrameCommitter& committer,
+    core::ExportSinkStage::TransparentFrameFactory transparent_frame) {
+  if (!compiler_) {
+    return core::ErrorCode::not_ready;
+  }
+  if (sink_ != nullptr) {
+    sink_->abort();
+  }
+  preview_presenter_ = nullptr;
+  sink_ = nullptr;
+  export_sink_ = nullptr;
+  const core::FlowError err = compiler_->replace_sink(
+      [this, &committer, factory = std::move(transparent_frame)](
+          core::VideoFlowBuilder& builder, core::VideoStage&) mutable -> core::VideoStage* {
+        return &builder.add_stage<core::ExportSinkStage>(
+            "editor.export_sink", runtime_.present, committer, core::TokenId{0},
+            std::chrono::nanoseconds::zero(), false, std::move(factory));
+      });
+  if (err != core::FlowError::none) {
+    return core::ErrorCode::invalid_argument;
+  }
+  export_sink_ = static_cast<core::ExportSinkStage*>(compiler_->sink());
+  compiler_->flow().set_metrics(runtime_.metrics);
+  return {};
+}
+
+void VideoFlow::detach_sink() noexcept {
+  if (sink_ != nullptr) {
+    sink_->abort();
+  }
+  preview_presenter_ = nullptr;
+  sink_ = nullptr;
+  export_sink_ = nullptr;
+  if (compiler_) {
+    static_cast<void>(compiler_->replace_sink({}));
+  }
+}
 
 void VideoFlow::abort_in_flight(bool permanent) noexcept {
   if (permanent && sink_ != nullptr) {
@@ -209,6 +279,8 @@ void VideoFlow::shutdown() noexcept {
     sink_->abort();
   }
   sink_ = nullptr;
+  export_sink_ = nullptr;
+  preview_presenter_ = nullptr;
   compiler_.reset();
 
   std::vector<core::TrackId> prefetch_tracks;
@@ -232,7 +304,16 @@ core::VideoFlowUpdateResult VideoFlow::compile(const PlayerContent& content) {
   content_snapshot_ = content;
   const core::Timeline video_timeline = content.video_timeline();
   core::VideoFlowUpdateResult result = compiler_->compile(video_timeline);
-  sink_ = static_cast<core::PreviewSinkStage*>(compiler_->sink());
+  if (preview_presenter_ != nullptr) {
+    sink_ = static_cast<core::PreviewSinkStage*>(compiler_->sink());
+    export_sink_ = nullptr;
+  } else if (export_sink_ != nullptr) {
+    export_sink_ = static_cast<core::ExportSinkStage*>(compiler_->sink());
+    sink_ = nullptr;
+  } else {
+    sink_ = nullptr;
+    export_sink_ = nullptr;
+  }
   compiler_->flow().set_metrics(runtime_.metrics);
   return result;
 }
@@ -493,7 +574,7 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   auto& color = builder.add_stage<pipeline::ColorConvertStage>(name + ".color", runtime_.pool,
                                                                std::move(color_config));
   auto& upload = builder.add_stage<pipeline::UploadStage>(
-      name + ".upload", runtime_.render, surface_.renderer().context(), std::move(upload_config));
+      name + ".upload", runtime_.render, renderer_.context(), std::move(upload_config));
 
   if (builder.connect(decode, color) != core::FlowError::none ||
       builder.connect(color, upload) != core::FlowError::none) {
@@ -510,15 +591,18 @@ core::VideoStage* VideoFlow::create_compositor(core::VideoFlowBuilder& builder,
                              content_snapshot_.canvas_width, content_snapshot_.canvas_height};
   config.renderer.output_color = kWorkingColor;
   return &builder.add_stage<pipeline::CompositorStage>(
-      "editor.compositor", runtime_.render, tracks, surface_.renderer(), config,
+      "editor.compositor", runtime_.render, tracks, renderer_, config,
       core::TrackFallbackConfig{}, &runtime_.params);
 }
 
 core::VideoStage* VideoFlow::create_sink(core::VideoFlowBuilder& builder,
                                          core::VideoStage& compositor) {
   (void)compositor;
+  if (preview_presenter_ == nullptr) {
+    return nullptr;
+  }
   return &builder.add_stage<core::PreviewSinkStage>(
-      "editor.sink", runtime_.present, surface_, core::PreviewSinkStage::NowFn{},
+      "editor.sink", runtime_.present, *preview_presenter_, core::PreviewSinkStage::NowFn{},
       &runtime_.present_timer);
 }
 

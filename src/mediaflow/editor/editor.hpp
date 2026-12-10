@@ -24,6 +24,7 @@
 #include "mediaflow/core/trace/metrics.hpp"
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/content.hpp"
+#include "mediaflow/editor/player.hpp"
 
 namespace mediaflow::hal {
 class IAudioOutput;
@@ -40,8 +41,6 @@ struct EditorConfig {
   std::string resource_root;
   // 宿主提供的素材打开能力；必须非空，且存活期不短于编辑器。
   draft::AssetOpener* asset_opener = nullptr;
-  // 输出帧率：token 时钟与解码帧率声明的名义值。
-  std::uint32_t output_fps = 30;
   // 停播、Seek、重建与析构时的在途排空超时上限；<= 0 时回落到默认值 2000ms。
   std::chrono::milliseconds drain_timeout{2000};
   // 暂停态单帧刷新的等待超时上限；<= 0 时回落到默认值 2000ms。
@@ -77,14 +76,16 @@ class MediaFlowEditor {
   core::EffectParamsVersion& effect_params() noexcept;
   const core::EffectParamsVersion& effect_params() const noexcept;
 
-  // 绑定输出面（以及可选的音频输出设备）并创建唯一的播控面板。未加载草稿或已绑定时返回错误。
-  // 输出面与音频输出设备必须比编辑器（进而比播放器）存活更久。
-  core::Status attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr);
+  // 绑定输出面（以及可选的音频输出设备与预览目标配置）并创建唯一的播控面板。
+  // 未加载草稿、已绑定或帧率非法时返回错误。输出面与音频设备必须比编辑器存活更久。
+  core::Status attach_surface(VideoSurface& surface, hal::IAudioOutput* audio_output = nullptr,
+                              PlayerConfig config = {});
 
   // 共享所有权重载：当停机排空因极端驱动卡死超时转交后台回收时，同时保活输出面与音频设备，
   // 直到在途协程彻底退出后再安全析构，宿主无需等待即可释放自身引用。
   core::Status attach_surface(std::shared_ptr<VideoSurface> surface,
-                              std::shared_ptr<hal::IAudioOutput> audio_output = nullptr);
+                              std::shared_ptr<hal::IAudioOutput> audio_output = nullptr,
+                              PlayerConfig config = {});
 
   // 停止驱动、全链路打断并等待在途工作归零、调用输出面拆除回调并销毁图。未绑定时为空操作。
   // 若排空超时，会转交独立后台线程等待在途协程彻底退出后再安全拆除，并返回 ErrorCode::timeout。
