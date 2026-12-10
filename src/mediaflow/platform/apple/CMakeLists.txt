@@ -3,6 +3,7 @@
 
 add_library(mediaflow_platform_apple STATIC
   videotoolbox_decoder.cpp
+  imageio_image_decoder.cpp
   apple_backends.cpp
 )
 
@@ -16,5 +17,7 @@ target_link_libraries(mediaflow_platform_apple
     "-framework CoreMedia"
     "-framework CoreVideo"
     "-framework CoreFoundation"
+    "-framework ImageIO"
+    "-framework CoreGraphics"
 )
 mediaflow_set_project_options(mediaflow_platform_apple)

@@ -70,7 +70,10 @@ target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_common)
 if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
   target_sources(mediaflow_unit_tests PRIVATE
     unit/desktop_window_test.cpp
+    unit/wic_image_decoder_test.cpp
   )
+  target_compile_definitions(mediaflow_unit_tests PRIVATE
+    MEDIAFLOW_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_windows)
 elseif(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND APPLE AND NOT IOS)
   target_sources(mediaflow_unit_tests PRIVATE
@@ -103,6 +106,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
     unit/editor_test.cpp
     unit/exporter_test.cpp
     unit/present_geometry_test.cpp
+    unit/soft_image_decoder_test.cpp
     unit/source_gate_test.cpp
     unit/source_runtime_test.cpp
     unit/epoch_barrier_test.cpp

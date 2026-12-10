@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "canvas": {"width": 1280, "height": 720},
+  "assets": [
+    {"id": "bbb-av", "path": "../media-720p/BigBuckBunny-720p-av.mp4"},
+    {"id": "badge", "path": "../media-720p/badge-overlay.png"}
+  ],
+  "tracks": [
+    {
+      "id": "v-bg",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "video",
+          "asset": "bbb-av",
+          "layer": 0,
+          "reverse": false,
+          "timeline": {"start": 0, "end": 6000},
+          "source": {"in": 1000, "out": 7000}
+        }
+      ]
+    },
+    {
+      "id": "v-badge-top-left",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "image",
+          "asset": "badge",
+          "layer": 1,
+          "timeline": {"start": 500, "end": 5500},
+          "attachments": [
+            {"type": "transform", "scale": {"x": 1.0, "y": 1.0}, "translate": {"x": 0.04, "y": 0.06}}
+          ]
+        }
+      ]
+    },
+    {
+      "id": "v-badge-bottom-right",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "image",
+          "asset": "badge",
+          "layer": 2,
+          "timeline": {"start": 1500, "end": 5800},
+          "attachments": [
+            {"type": "transform", "scale": {"x": 0.75, "y": 0.75}, "translate": {"x": 0.74, "y": 0.82}}
+          ]
+        }
+      ]
+    }
+  ]
+}

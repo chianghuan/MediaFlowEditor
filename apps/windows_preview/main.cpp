@@ -36,6 +36,7 @@
 #include "mediaflow/editor/player.hpp"
 #include "mediaflow/platform/windows/wasapi_audio_output.hpp"
 #include "mediaflow/platform/windows/win32_surface.hpp"
+#include "mediaflow/platform/windows/windows_backends.hpp"
 
 namespace {
 
@@ -369,6 +370,8 @@ int run_editor(const Options& options) {
     return 1;
   }
   MediaFlowEditor& editor = *created.value();
+  // 注册 Windows 平台原生能力（WIC 静态图片解码器等）；不支持的格式自动回落 FFmpeg 软解。
+  static_cast<void>(mediaflow::platform::windows::register_windows_backends(editor.backends()));
 
   // 可观测性采集：每秒窗口打印各 stage wall / upstream / present 耗时。
   // 必须在 attach_surface（触发 compile）之前设置，VideoFlow 编译时自动透传到 Flow。

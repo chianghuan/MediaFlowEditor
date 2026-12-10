@@ -107,6 +107,9 @@ cmake --build build/preview
 
 # 单声道音频素材（clip-c.mp4）1x / 1.5x / 0.75x 倒放 / 1.5x 倒放全场景测试
 ./build/preview/apps/macos_preview/mediaflow_macos_preview tests/data/drafts/11-preview-clip-c-av.json --fps 30 --size 960x540
+
+# 720p 视频 + 透明 PNG 贴纸叠加（验证 WIC / ImageIO / FFmpeg 静态图片解码与 Alpha 混合）
+./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/12-preview-image-overlay-720p.json
 ```
 
 全部示例草稿位于 [`tests/data/drafts/`](tests/data/drafts/)（含 `98-missing-asset.json` / `99-invalid-json.json` 等异常校验用例）。
