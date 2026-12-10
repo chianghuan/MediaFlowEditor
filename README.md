@@ -32,16 +32,13 @@
 
 ## TODO / 后续规划
 
-- [ ] **GPU Backend**：落地跨平台 GPU 渲染后端（YUV 平面直传 + GPU 色转/多轨合成 + `DedicatedThreadExecutor` 线程亲和性 + 零拷贝外部纹理导入，详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)）。
-- [ ] **特效渲染引擎**：构建独立 GPU 特效处理管线，承载滤镜、模糊、贴纸、人脸挂件与后处理节点，并与预览/导出形态解耦复用。
-- [ ] **转场（Transitions）**：支持同轨片段重叠区间的淡入淡出、交叉溶解、滑动、擦除与自定义 Shader 转场。
-- [ ] **关键帧动画（Keyframes）**：支持位置、缩放、旋转、透明度、音量等属性随时间插值（线性 / 贝塞尔缓动，支持图文 Ken Burns 推拉）。
-- [ ] **字幕与文字轨（Subtitles / Text）**：支持 SRT/ASS 导入、排版渲染、描边/阴影/背景框与卡拉 OK 时间轴动画。
-- [ ] **LUT 与色彩管线**：支持 3D LUT（`.cube`）加载与 GPU 调色、曝光/对比度/饱和度基础调色及 HDR（HLG/PQ）色域映射。
-- [ ] **硬件视频编码器**：接入平台原生硬编后端（Apple VideoToolbox、Windows MediaFoundation / NVENC、Android MediaCodec）。
-- [ ] **音频高级处理**：接入变速不变调（TimeStretch）、音频均衡/压限效果与导出断点续导。
-- [ ] **移动端与多平台原生落地**：补全 iOS（VideoToolbox / Metal / AudioUnit / GCD）、Android（MediaCodec / AImageDecoder / Vulkan-GLES / AAudio）、鸿蒙 OHOS（AVCodec Kit / Image Kit / Vulkan-GLES / OHAudio）与 Linux 硬件后端集成。
-- [ ] **面向 AI Agent 的 CLI（`mediaflow-cli`）**：提供 `probe` / `validate` / `export`（结构化 JSON 进度） / `snapshot`（指定时刻抽帧自检）等无头命令接口。
+完整分阶段演进路线图（含基础正确性、Agent-Native 视频/音频/特效 CLI 与全平台硬件加速规划）详见 [`docs/roadmap.md`](docs/roadmap.md) 与 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)，核心里程碑摘要：
+
+- [ ] **Milestone 1 — 基础正确性**：手机竖拍 `rotation_cw` 自动纠偏、10-bit HDR→SDR 色调映射兜底、VFR/Edit List 容错、单片段 Crop/Flip 与草稿强校验器。
+- [ ] **Milestone 2 — `mediaflow-cli` MVP**：面向 AI Agent 的无头 CLI（`probe` / `inspect-video` / `extract-audio` / `validate` / `export` / 音频波形与静音检测，统一 JSON 输出）。
+- [ ] **Milestone 3 — GPU 渲染与特效生态**：跨平台 GPU Backend + 线程亲和、独立 Effect 组件（JSON 描述模型 + `pts` + 全轨画面输入）、混合模式/蒙版/LUT/转场，以及 **AI 特效生产 CLI**（多目标 Shader 打包与无头预览自检）。
+- [ ] **Milestone 4 — 专业音频 CLI 与 NLE 核心补齐**：音频变速不变调（Time-Stretch）、响度归一化/限幅/闪避、独立音频处理 CLI、字幕与文字轨（SRT/ASS）、通用关键帧动画系统。
+- [ ] **Milestone 5 — 全平台硬编硬解与资产飞轮**：全平台硬件编码器与零拷贝纹理导入、iOS / Android / 鸿蒙 OHOS / Linux 后端补全、增量编辑/代理剪辑/断点续导，以及持续沉淀的特效/转场/音频素材库。
 
 ## 跨平台设计
 
