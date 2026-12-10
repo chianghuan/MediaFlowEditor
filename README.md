@@ -32,7 +32,7 @@
 
 ## TODO / 后续规划
 
-- [ ] **GPU Backend**：引入 Filament（Metal / Vulkan / OpenGL ES）替代 CPU 合成，完善渲染 Stage 线程亲和性与零拷贝纹理导入（CVPixelBuffer / D3D11 / AHardwareBuffer）。
+- [ ] **GPU Backend**：落地跨平台 GPU 渲染后端（YUV 平面直传 + GPU 色转/多轨合成 + `DedicatedThreadExecutor` 线程亲和性 + 零拷贝外部纹理导入，详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)）。
 - [ ] **特效渲染引擎**：构建独立 GPU 特效处理管线，承载滤镜、模糊、贴纸、人脸挂件与后处理节点，并与预览/导出形态解耦复用。
 - [ ] **转场（Transitions）**：支持同轨片段重叠区间的淡入淡出、交叉溶解、滑动、擦除与自定义 Shader 转场。
 - [ ] **关键帧动画（Keyframes）**：支持位置、缩放、旋转、透明度、音量等属性随时间插值（线性 / 贝塞尔缓动，支持图文 Ken Burns 推拉）。
@@ -40,24 +40,24 @@
 - [ ] **LUT 与色彩管线**：支持 3D LUT（`.cube`）加载与 GPU 调色、曝光/对比度/饱和度基础调色及 HDR（HLG/PQ）色域映射。
 - [ ] **硬件视频编码器**：接入平台原生硬编后端（Apple VideoToolbox、Windows MediaFoundation / NVENC、Android MediaCodec）。
 - [ ] **音频高级处理**：接入变速不变调（TimeStretch）、音频均衡/压限效果与导出断点续导。
-- [ ] **移动端原生落地**：补全 iOS（VideoToolbox / Metal / CoreAudio / GCD）与 Android（MediaCodec / AImageDecoder / Vulkan-GLES / AAudio）集成。
+- [ ] **移动端与多平台原生落地**：补全 iOS（VideoToolbox / Metal / AudioUnit / GCD）、Android（MediaCodec / AImageDecoder / Vulkan-GLES / AAudio）、鸿蒙 OHOS（AVCodec Kit / Image Kit / Vulkan-GLES / OHAudio）与 Linux 硬件后端集成。
 - [ ] **面向 AI Agent 的 CLI（`mediaflow-cli`）**：提供 `probe` / `validate` / `export`（结构化 JSON 进度） / `snapshot`（指定时刻抽帧自检）等无头命令接口。
 
 ## 跨平台设计
 
-目标覆盖 **Windows（开发预览与 CLI）**、**macOS**、**iOS**、**Android** 与 **Linux（服务端/CLI）**：
+目标覆盖 **Windows（开发预览与 CLI）**、**macOS**、**iOS**、**Android**、**Linux（无头 CLI / 服务端一等公民）** 与 **鸿蒙（HarmonyOS NEXT / OHOS）**：
 
-- **核心层无平台依赖**：`core/`、`hal/`、`draft/`、`pipeline/`、`editor/` 只依赖标准 C++20，不引入 Win32 / Metal / Cocoa / JNI / FFmpeg 头文件。
+- **核心层无平台依赖**：`core/`、`hal/`、`draft/`、`pipeline/`、`editor/` 只依赖标准 C++20，不引入 Win32 / Metal / Cocoa / JNI / OHOS / FFmpeg 头文件。
 - **平台代码独立目录**：
   - [`src/mediaflow/core/platform/`](src/mediaflow/core/platform/) 与 [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 级原子文件落盘与线程命名适配（由 CMake 按平台分文件编译，业务源码零 `#ifdef`）。
   - [`src/mediaflow/platform/common/`](src/mediaflow/platform/common/)：跨平台公共渲染与测试源（CPU 渲染器、测试图卡）。
-  - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面、WASAPI 音频与 WIC 图片解码后端。
-  - [`src/mediaflow/platform/apple/`](src/mediaflow/platform/apple/)：Apple 共享后端（macOS & iOS 复用：VideoToolbox 硬解、ImageIO 图片解码）。
+  - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面、WASAPI 音频与 WIC 图片编解码后端。
+  - [`src/mediaflow/platform/apple/`](src/mediaflow/platform/apple/)：Apple 共享后端（macOS & iOS 复用：VideoToolbox 硬解、ImageIO 图片编解码）。
   - [`src/mediaflow/platform/macos/`](src/mediaflow/platform/macos/)：macOS AppKit 窗口、输出面与 CoreAudio/AudioQueue 音频后端。
-  - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/) 与 [`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)：原生平台后端接入位（Apple 端 VideoToolbox/Metal/CoreAudio 供 macOS & iOS 复用，Android 端 MediaCodec/GLES-Vulkan/AAudio）。
+  - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/)、[`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)、[`src/mediaflow/platform/linux/`](src/mediaflow/platform/linux/) 与 [`src/mediaflow/platform/ohos/`](src/mediaflow/platform/ohos/)：原生平台后端预留接入位。
   - [`apps/windows_preview/`](apps/windows_preview/) / [`apps/macos_preview/`](apps/macos_preview/)：Windows / macOS 开发预览程序。
 - **硬件抽象与 FFmpeg 隔离**：[`hal/`](src/mediaflow/hal/) 抽象解码器、渲染器、GPU 上下文与音频输出接口；FFmpeg 容器与软编解码全部封装在 [`src/mediaflow/ffmpeg/`](src/mediaflow/ffmpeg/) 内部。
-- **渲染后端演进说明**：目前图像处理与合成渲染暂运行在 CPU 侧（[`platform/common/`](src/mediaflow/platform/common/)），转场、特效等渲染相关能力尚未纳入当前阶段；后续计划引入 **Filament** 承担跨平台 GPU / GL 渲染处理，并同步调整渲染相关 Stage 的执行器绑定以保证 GPU 上下文的线程亲和性。
+- **渲染与硬件加速演进**：目前图像处理与合成渲染暂运行在 CPU 侧（[`platform/common/`](src/mediaflow/platform/common/)），跨平台 GPU 渲染与音频 DSP/SIMD 加速规划详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)。
 
 ## 架构特点
 
@@ -97,7 +97,7 @@ MediaFlowEditor/
 │   ├── draft/                  # JSON 草稿解析与时间线加载
 │   ├── pipeline/               # Demux、预取、解码、重排、色转、上传、合成、编码复用 Stage
 │   ├── editor/                 # MediaFlowEditor、Player、Exporter、Grabber、Probe/Extract、Video/AudioFlow
-│   └── platform/               # 平台实现：common / windows / macos / ios / android
+│   └── platform/               # 平台实现：common / windows / apple / macos / ios / android / linux / ohos
 ├── tests/                      # 单元测试与测试草稿/素材
 └── docs/                       # 设计文档与问题追踪（docs/known_issues.md）
 ```
