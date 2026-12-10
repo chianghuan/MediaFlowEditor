@@ -182,19 +182,19 @@ void VideoFlow::shutdown() noexcept {
   sink_ = nullptr;
   compiler_.reset();
 
-  bool had_prefetch = false;
+  std::vector<core::TrackId> prefetch_tracks;
   for (auto& [track, state] : tracks_) {
     if (state.packets != nullptr) {
       state.packets->abort_in_flight();
     }
     if (state.demux != nullptr) {
-      had_prefetch = true;
+      prefetch_tracks.push_back(track);
       state.demux.reset();
     }
   }
-  if (had_prefetch) {
-    // PacketPrefetcher 析构只作废结果；串行 IO 屏障保证在途读不再访问独占 Reader。
-    core::sync_wait(yield_io(runtime_.io));
+  for (core::TrackId track : prefetch_tracks) {
+    // PacketPrefetcher 析构只作废结果；每轨串行 IO 屏障保证在途读不再访问独占 Reader。
+    core::sync_wait(yield_io(runtime_.track_io_executor(track)));
   }
   tracks_.clear();
 }
@@ -294,8 +294,10 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
     runtime.parameter_sets.emplace_back(set.begin(), set.end());
   }
 
-  // 探测首帧布局：解码输出的像素排布由解码器决定。
-  ffmpeg::FFmpegSoftVideoDecoder decoder;
+  // 探测首帧布局：解码输出的像素排布由解码器决定。首帧探测只需单线程，避免无谓拉起线程池。
+  ffmpeg::SoftDecoderOptions probe_options;
+  probe_options.thread_count = 1;
+  ffmpeg::FFmpegSoftVideoDecoder decoder(probe_options);
   if (const Status configured =
           decoder.configure(decoder_config(runtime, runtime_.clock.fps_numerator()));
       !configured.ok()) {
@@ -311,6 +313,14 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
     core::Expected<ffmpeg::EncodedPacket> packet =
         core::sync_wait(reader->next_packet(StreamKind::video));
     if (!packet) {
+      if (packet.error() == core::ErrorCode::container_eof) {
+        static_cast<void>(decoder.signal_end_of_stream());
+        core::Expected<hal::DecodedFrame> frame = core::sync_wait(decoder.retrieve(token));
+        if (frame && frame.value().frame.valid()) {
+          decoded = true;
+          break;
+        }
+      }
       return packet.error();
     }
     if (const Status submitted = decoder.submit_packet(packet.value()); !submitted.ok()) {
@@ -392,7 +402,8 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
       demux_config.range.end = *range_hi;
     }
     state.demux = std::make_unique<pipeline::DemuxStage>(
-        *state.packets, runtime_.io, runtime_.track_executor(track), demux_config);
+        *state.packets, runtime_.track_io_executor(track), runtime_.track_executor(track),
+        demux_config);
   }
 
   pipeline::VideoDecodeConfig decode_config;
@@ -401,13 +412,14 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   pipeline::ColorConvertConfig color_config;
   color_config.input = pipeline::VideoFrameFormat{state.pixel_layout, state.decoded_width,
                                                   state.decoded_height, kSourceColor};
-  color_config.output = pipeline::VideoFrameFormat{pipeline::PixelLayout::rgba8,
+  // 直接输出 BGRA8 与桌面合成/上屏原生布局一致，消除合成阶段每像素 R/B 交换开销。
+  color_config.output = pipeline::VideoFrameFormat{pipeline::PixelLayout::bgra8,
                                                    state.decoded_width, state.decoded_height,
                                                    kWorkingColor};
 
   pipeline::UploadConfig upload_config;
   upload_config.texture = hal::TextureDescriptor{hal::TextureKind::cpu_buffer,
-                                                 hal::PixelFormat::rgba8,
+                                                 hal::PixelFormat::bgra8,
                                                  state.decoded_width, state.decoded_height};
   upload_config.color = kWorkingColor;
   upload_config.input_kind = hal::TextureKind::cpu_buffer;
@@ -418,7 +430,8 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   auto& decode = builder.add_stage<pipeline::VideoDecodeStage>(
       name + ".decode", decode_executor,
       std::make_unique<ffmpeg::FFmpegSoftVideoDecoder>(), demux, std::move(decode_config));
-  auto& color = builder.add_stage<pipeline::ColorConvertStage>(name + ".color", runtime_.color,
+  // ColorConvertStage 无共享可变状态（仅线程安全缓冲池），直接挂线程池实现多轨与多帧并行色转。
+  auto& color = builder.add_stage<pipeline::ColorConvertStage>(name + ".color", runtime_.pool,
                                                                std::move(color_config));
   auto& upload = builder.add_stage<pipeline::UploadStage>(
       name + ".upload", runtime_.render, surface_.renderer().context(), std::move(upload_config));

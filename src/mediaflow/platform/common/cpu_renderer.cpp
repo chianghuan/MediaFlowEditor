@@ -9,6 +9,8 @@
 #include <utility>
 #include <vector>
 
+#include "mediaflow/pipeline/simd/pixel_kernels.hpp"
+
 namespace mediaflow::platform::common {
 namespace {
 
@@ -22,8 +24,7 @@ core::BufferTraits texture_traits(const hal::TextureDescriptor& descriptor) {
   core::BufferTraits traits;
   traits.create = [descriptor]() -> void* {
     auto* storage = new DesktopTexture{};
-    storage->pixels.resize(static_cast<std::size_t>(descriptor.width) * descriptor.height * 4,
-                           0);
+    storage->pixels.resize(static_cast<std::size_t>(descriptor.width) * descriptor.height * 4, 0);
     storage->texture.native_texture = storage->pixels.data();
     storage->texture.completion_fence = 0;
     storage->texture.width = descriptor.width;
@@ -32,6 +33,14 @@ core::BufferTraits texture_traits(const hal::TextureDescriptor& descriptor) {
     storage->texture.kind = descriptor.kind;
     return storage;
   };
+  traits.destroy = [](void* payload) { delete static_cast<DesktopTexture*>(payload); };
+  traits.payload_size = 0;
+  return traits;
+}
+
+core::BufferTraits imported_texture_traits() {
+  core::BufferTraits traits;
+  traits.create = []() -> void* { return new DesktopTexture{}; };
   traits.destroy = [](void* payload) { delete static_cast<DesktopTexture*>(payload); };
   traits.payload_size = 0;
   return traits;
@@ -49,68 +58,8 @@ bool contains(const std::array<T, N>& values, T value) noexcept {
   return std::find(values.begin(), values.end(), value) != values.end();
 }
 
-struct Rgba {
-  float red;
-  float green;
-  float blue;
-  float alpha;
-};
-
-Rgba read_rgba(const hal::GpuTexture& texture, std::size_t index, float opacity) noexcept {
-  const auto* bytes = static_cast<const std::uint8_t*>(texture.native_texture);
-  const float scale = 1.0F / 255.0F;
-  if (texture.format == hal::PixelFormat::rgba8) {
-    return {bytes[index] * scale, bytes[index + 1] * scale, bytes[index + 2] * scale,
-            bytes[index + 3] * scale * opacity};
-  }
-  return {bytes[index + 2] * scale, bytes[index + 1] * scale, bytes[index] * scale,
-          bytes[index + 3] * scale * opacity};
-}
-
-std::uint8_t to_byte(float value) noexcept {
-  // clamp 后 +0.5 再截断，等价于非负数的 lround，但省掉 libm 调用。
-  return static_cast<std::uint8_t>(std::clamp(value, 0.0F, 1.0F) * 255.0F + 0.5F);
-}
-
-// 不透明像素直写：按源格式交换 R/B，跳过浮点读取与混合。
-void write_bgra_from(std::uint8_t* destination, const std::uint8_t* source,
-                     bool source_is_rgba) noexcept {
-  if (source_is_rgba) {
-    destination[0] = source[2];
-    destination[1] = source[1];
-    destination[2] = source[0];
-  } else {
-    destination[0] = source[0];
-    destination[1] = source[1];
-    destination[2] = source[2];
-  }
-  destination[3] = 255;
-}
-
-void write_bgra(std::uint8_t* destination, const Rgba& color) noexcept {
-  destination[0] = to_byte(color.blue);
-  destination[1] = to_byte(color.green);
-  destination[2] = to_byte(color.red);
-  destination[3] = 255;
-}
-
-Rgba blend(Rgba destination, const Rgba& source, hal::BlendMode mode) noexcept {
-  const float inverse = 1.0F - source.alpha;
-  switch (mode) {
-    case hal::BlendMode::add:
-      return {std::min(1.0F, destination.red + source.red * source.alpha),
-              std::min(1.0F, destination.green + source.green * source.alpha),
-              std::min(1.0F, destination.blue + source.blue * source.alpha), 1.0F};
-    case hal::BlendMode::multiply:
-      return {destination.red * (inverse + source.red * source.alpha),
-              destination.green * (inverse + source.green * source.alpha),
-              destination.blue * (inverse + source.blue * source.alpha), 1.0F};
-    case hal::BlendMode::source_over:
-    default:
-      return {source.red * source.alpha + destination.red * inverse,
-              source.green * source.alpha + destination.green * inverse,
-              source.blue * source.alpha + destination.blue * inverse, 1.0F};
-  }
+inline std::uint32_t swap_rb_u32(std::uint32_t px) noexcept {
+  return (px & 0xFF00FF00U) | ((px & 0x000000FFU) << 16) | ((px & 0x00FF0000U) >> 16);
 }
 
 }  // namespace
@@ -138,15 +87,20 @@ core::Expected<hal::ImportedTexture> DesktopGpuContext::import_texture(
     return core::ErrorCode::unsupported_format;
   }
 
-  const hal::TextureDescriptor descriptor{external.kind, external.format, external.width,
-                                          external.height};
-  core::BufferHandle handle = texture_pool(descriptor).acquire();
+  if (!imported_pool_) {
+    imported_pool_ = std::make_unique<core::FrameBufferPool>(imported_texture_traits(), 32);
+  }
+  core::BufferHandle handle = imported_pool_->acquire();
   if (!handle.valid()) {
     return core::ErrorCode::render_failed;
   }
   auto* storage = handle.as<DesktopTexture>();
   storage->texture.native_texture = external.native_handle;
   storage->texture.completion_fence = 0;
+  storage->texture.width = external.width;
+  storage->texture.height = external.height;
+  storage->texture.format = external.format;
+  storage->texture.kind = external.kind;
   storage->texture.color = external.color;
   storage->owner = external.owner;
 
@@ -234,30 +188,52 @@ core::Task<core::Expected<hal::RenderResult>> DesktopCpuRenderer::render(
   const std::size_t output_width = config_.output.width;
   const std::size_t output_height = config_.output.height;
   auto* output_pixels = output->pixels.data();
-  {
-    // BGRA 不透明黑底：一次 4 字节模式填充，替代逐字节清零再逐像素写 alpha。
+
+  // 首有效层 1:1 铺满整个画布时直接覆盖写整帧，跳过整画布冗余清黑。
+  std::size_t first_active = request.layers.size();
+  bool skip_initial_clear = false;
+  for (std::size_t i = 0; i < request.layers.size(); ++i) {
+    const hal::RenderLayer& layer = request.layers[i];
+    if (!layer.texture.valid() || layer.opacity <= 0.0F) {
+      continue;
+    }
+    first_active = i;
+    const auto* source = layer.texture.as<hal::GpuTexture>();
+    if (layer.blend == hal::BlendMode::source_over && layer.opacity >= 1.0F &&
+        layer.transform[0] == 1.0F && layer.transform[5] == 1.0F &&
+        layer.transform[12] == 0.0F && layer.transform[13] == 0.0F &&
+        source->width >= output_width && source->height >= output_height) {
+      skip_initial_clear = true;
+    }
+    break;
+  }
+
+  if (!skip_initial_clear) {
     auto* words = reinterpret_cast<std::uint32_t*>(output_pixels);
     std::fill_n(words, output_width * output_height, 0xFF000000U);
   }
 
   std::vector<std::int32_t> columns;
-  for (const hal::RenderLayer& layer : request.layers) {
+  for (std::size_t layer_index = 0; layer_index < request.layers.size(); ++layer_index) {
+    const hal::RenderLayer& layer = request.layers[layer_index];
     if (!layer.texture.valid() || layer.opacity <= 0.0F) {
       continue;
     }
+    const bool dst_is_black = skip_initial_clear && (layer_index == first_active);
     const auto* source = layer.texture.as<hal::GpuTexture>();
     const float scale_x = layer.transform[0];
     const float scale_y = layer.transform[5];
     const float translate_x = layer.transform[12];
     const float translate_y = layer.transform[13];
     const float opacity = std::clamp(layer.opacity, 0.0F, 1.0F);
+    const std::uint32_t opacity_u8 = static_cast<std::uint32_t>(std::lround(opacity * 255.0F));
     const bool source_is_rgba = source->format == hal::PixelFormat::rgba8;
     const auto* source_pixels = static_cast<const std::uint8_t*>(source->native_texture);
     const std::size_t source_width = source->width;
     const std::size_t source_height = source->height;
 
-    // A) 单位缩放 + 整数平移 + 不透明 source_over：逐行直写，不做浮点混合。
-    if (layer.blend == hal::BlendMode::source_over && opacity >= 1.0F &&
+    // A) 单位缩放 + 整数平移 + 不透明 source_over：委托隔离的 SIMD 行内核直写/换通道。
+    if (layer.blend == hal::BlendMode::source_over && opacity_u8 == 255U &&
         scale_x == 1.0F && scale_y == 1.0F &&
         translate_x == std::floor(translate_x) &&
         translate_y == std::floor(translate_y)) {
@@ -271,63 +247,89 @@ core::Task<core::Expected<hal::RenderResult>> DesktopCpuRenderer::render(
       const std::int64_t y_end = std::min<std::int64_t>(
           static_cast<std::int64_t>(output_height),
           offset_y + static_cast<std::int64_t>(source_height));
-      for (std::int64_t y = y_begin; y < y_end; ++y) {
-        const std::size_t source_row =
-            static_cast<std::size_t>(y - offset_y) * source_width;
-        const std::size_t output_row = static_cast<std::size_t>(y) * output_width;
-        for (std::int64_t x = x_begin; x < x_end; ++x) {
-          const std::size_t source_index =
-              (source_row + static_cast<std::size_t>(x - offset_x)) * 4;
-          const std::size_t output_index =
-              (output_row + static_cast<std::size_t>(x)) * 4;
-          const std::uint8_t* pixel = source_pixels + source_index;
-          if (pixel[3] == 255) {
-            write_bgra_from(output_pixels + output_index, pixel, source_is_rgba);
-          } else {
-            const Rgba source_color = read_rgba(*source, source_index, 1.0F);
-            const Rgba destination_color =
-                read_rgba(output->texture, output_index, 1.0F);
-            write_bgra(output_pixels + output_index,
-                       blend(destination_color, source_color, layer.blend));
-          }
+      if (x_begin < x_end && y_begin < y_end) {
+        const std::size_t row_pixels = static_cast<std::size_t>(x_end - x_begin);
+        const std::size_t src_x_off = static_cast<std::size_t>(x_begin - offset_x);
+        const std::size_t dst_x_off = static_cast<std::size_t>(x_begin);
+        for (std::int64_t y = y_begin; y < y_end; ++y) {
+          const std::size_t src_row = static_cast<std::size_t>(y - offset_y) * source_width;
+          const std::size_t dst_row = static_cast<std::size_t>(y) * output_width;
+          pipeline::simd::blit_row_1to1_source_over(
+              output_pixels + (dst_row + dst_x_off) * 4,
+              source_pixels + (src_row + src_x_off) * 4, row_pixels, source_is_rgba, dst_is_black);
         }
       }
       continue;
     }
 
-    // B) 通用缩放：行映射逐行算一次，列映射每层只算一次，内层不再除法/floor。
+    // B) 通用缩放/混合：精确裁剪有效包围盒 [x_begin, x_end)，避免遍历画布空白区。
     columns.resize(output_width);
+    std::size_t x_begin = output_width;
+    std::size_t x_end = 0;
+    const auto src_w_i32 = static_cast<std::int32_t>(source_width);
+    const float inv_scale_x = 1.0F / scale_x;
     for (std::size_t x = 0; x < output_width; ++x) {
-      columns[x] = static_cast<std::int32_t>(std::floor(
-          (static_cast<float>(x) + 0.5F - translate_x) / scale_x));
+      const auto sx = static_cast<std::int32_t>(
+          std::floor((static_cast<float>(x) + 0.5F - translate_x) * inv_scale_x));
+      columns[x] = sx;
+      if (sx >= 0 && sx < src_w_i32) {
+        if (x_begin == output_width) {
+          x_begin = x;
+        }
+        x_end = x + 1;
+      }
     }
+    if (x_begin >= x_end) {
+      continue;
+    }
+
+    const bool fast_opaque = (opacity_u8 == 255U && layer.blend == hal::BlendMode::source_over);
+    const float inv_scale_y = 1.0F / scale_y;
+    const auto src_h_i64 = static_cast<std::int64_t>(source_height);
     for (std::size_t y = 0; y < output_height; ++y) {
-      const auto source_y = static_cast<std::int64_t>(std::floor(
-          (static_cast<float>(y) + 0.5F - translate_y) / scale_y));
-      if (source_y < 0 || source_y >= static_cast<std::int64_t>(source_height)) {
+      const auto source_y = static_cast<std::int64_t>(
+          std::floor((static_cast<float>(y) + 0.5F - translate_y) * inv_scale_y));
+      if (source_y < 0 || source_y >= src_h_i64) {
         continue;
       }
-      const std::size_t source_row = static_cast<std::size_t>(source_y) * source_width;
-      const std::size_t output_row = y * output_width;
-      for (std::size_t x = 0; x < output_width; ++x) {
-        const std::int32_t source_x = columns[x];
-        if (source_x < 0 || source_x >= static_cast<std::int32_t>(source_width)) {
-          continue;
-        }
-        const std::size_t source_index =
-            (source_row + static_cast<std::size_t>(source_x)) * 4;
-        const std::size_t output_index = (output_row + x) * 4;
-        const std::uint8_t* pixel = source_pixels + source_index;
-        // 不透明像素跳过读目标与混合，直接写。
-        if (opacity >= 1.0F && layer.blend == hal::BlendMode::source_over &&
-            pixel[3] == 255) {
-          write_bgra_from(output_pixels + output_index, pixel, source_is_rgba);
+      const std::uint8_t* src_row_bytes =
+          source_pixels + static_cast<std::size_t>(source_y) * source_width * 4;
+      std::uint8_t* dst_row_bytes = output_pixels + y * output_width * 4;
+
+      if (fast_opaque) {
+        const auto* src_u32 = reinterpret_cast<const std::uint32_t*>(src_row_bytes);
+        auto* dst_u32 = reinterpret_cast<std::uint32_t*>(dst_row_bytes);
+        if (!source_is_rgba) {
+          for (std::size_t x = x_begin; x < x_end; ++x) {
+            const std::uint32_t px = src_u32[columns[x]];
+            if (px >= 0xFF000000U) {
+              dst_u32[x] = px;
+            } else {
+              pipeline::simd::blend_pixel_bgra(
+                  dst_row_bytes + x * 4,
+                  src_row_bytes + static_cast<std::size_t>(columns[x]) * 4, false, 255U,
+                  hal::BlendMode::source_over, dst_is_black);
+            }
+          }
         } else {
-          const Rgba source_color = read_rgba(*source, source_index, opacity);
-          const Rgba destination_color =
-              read_rgba(output->texture, output_index, 1.0F);
-          write_bgra(output_pixels + output_index,
-                     blend(destination_color, source_color, layer.blend));
+          for (std::size_t x = x_begin; x < x_end; ++x) {
+            const std::uint32_t px = src_u32[columns[x]];
+            if (px >= 0xFF000000U) {
+              dst_u32[x] = swap_rb_u32(px);
+            } else {
+              pipeline::simd::blend_pixel_bgra(
+                  dst_row_bytes + x * 4,
+                  src_row_bytes + static_cast<std::size_t>(columns[x]) * 4, true, 255U,
+                  hal::BlendMode::source_over, dst_is_black);
+            }
+          }
+        }
+      } else {
+        for (std::size_t x = x_begin; x < x_end; ++x) {
+          pipeline::simd::blend_pixel_bgra(
+              dst_row_bytes + x * 4,
+              src_row_bytes + static_cast<std::size_t>(columns[x]) * 4, source_is_rgba,
+              opacity_u8, layer.blend, dst_is_black);
         }
       }
     }

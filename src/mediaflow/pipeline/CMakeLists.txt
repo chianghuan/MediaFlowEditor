@@ -15,6 +15,29 @@
 #   session_budget    解码会话预算与仲裁
 #   source_prewarm    来源切换的有界预热
 
+# 按目标 CPU 架构隔离 SIMD 像素内核编译单元：
+#   - ARM64（macOS/iOS/Android/Linux/Win-ARM64）：编译 pixel_kernels_neon.cpp
+#   - x86_64（Windows MSVC/Clang、Linux、macOS-x64）：仅对 pixel_kernels_avx2.cpp 启用 AVX2 编译选项
+#   - 其余架构或运行期无 AVX2：自动回落 pixel_kernels_scalar.cpp
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" mediaflow_arch)
+set(mediaflow_simd_sources
+  simd/pixel_kernels_dispatch.cpp
+  simd/pixel_kernels_scalar.cpp
+)
+set(mediaflow_simd_arch_define "")
+if(mediaflow_arch MATCHES "^(arm64|aarch64)$")
+  list(APPEND mediaflow_simd_sources simd/pixel_kernels_neon.cpp)
+  set(mediaflow_simd_arch_define MEDIAFLOW_PIXEL_KERNELS_ARCH_NEON=1)
+elseif(mediaflow_arch MATCHES "^(x86_64|amd64)$")
+  list(APPEND mediaflow_simd_sources simd/pixel_kernels_avx2.cpp)
+  set(mediaflow_simd_arch_define MEDIAFLOW_PIXEL_KERNELS_ARCH_AVX2=1)
+  if(MSVC)
+    set_source_files_properties(simd/pixel_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+  else()
+    set_source_files_properties(simd/pixel_kernels_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+  endif()
+endif()
+
 add_library(mediaflow_pipeline STATIC
   scrub_planner.cpp
   packet_prefetch.cpp
@@ -32,7 +55,13 @@ add_library(mediaflow_pipeline STATIC
   video_encode_stage.cpp
   muxer_stage.cpp
   video_effect_stage.cpp
+  ${mediaflow_simd_sources}
 )
+
+if(mediaflow_simd_arch_define)
+  set_source_files_properties(simd/pixel_kernels_dispatch.cpp PROPERTIES
+      COMPILE_DEFINITIONS "${mediaflow_simd_arch_define}")
+endif()
 
 add_library(mediaflow::pipeline ALIAS mediaflow_pipeline)
 

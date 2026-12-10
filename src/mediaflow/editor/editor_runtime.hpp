@@ -51,6 +51,17 @@ struct EditorRuntime {
     return *it->second;
   }
 
+  // 每条轨道独占一条容器 IO strand，使多轨预读与 seek 不再串行互锁。
+  core::SerialExecutor& track_io_executor(core::TrackId track) {
+    auto it = track_io_executors_.find(track);
+    if (it == track_io_executors_.end()) {
+      it = track_io_executors_
+               .emplace(track, std::make_unique<core::SerialExecutor>(pool))
+               .first;
+    }
+    return *it->second;
+  }
+
   // 每条音频轨道独占一条解码 strand，运行在专属 audio_pool 上与视频彻底隔离。
   core::SerialExecutor& audio_track_executor(core::TrackId track) {
     auto it = audio_track_executors_.find(track);
@@ -69,6 +80,8 @@ struct EditorRuntime {
   // 声明在 pool 之后：析构时先销毁各轨 strand，再销毁底层线程池。
   std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>
       track_executors_;
+  std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>
+      track_io_executors_;
   std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>
       audio_track_executors_;
 };

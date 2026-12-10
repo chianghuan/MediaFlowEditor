@@ -7,7 +7,11 @@
 namespace mediaflow::platform::windows {
 namespace {
 
-constexpr std::uint8_t kOpaque = 255;
+constexpr std::uint32_t kOpaqueBlackBgra = 0xFF000000U;
+
+inline std::uint32_t swap_rb_u32(std::uint32_t px) noexcept {
+  return (px & 0xFF00FF00U) | ((px & 0x000000FFU) << 16) | ((px & 0x00FF0000U) >> 16);
+}
 
 }  // namespace
 
@@ -66,34 +70,68 @@ core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
   }
   last_rect_ = rect;
 
-  // 视口缓冲：先铺不透明黑边，再把画布按最近邻缩放填入落点。
-  scaled_.assign(static_cast<std::size_t>(viewport_width) * viewport_height * 4, 0);
-  for (std::size_t index = 3; index < scaled_.size(); index += 4) {
-    scaled_[index] = kOpaque;
-  }
-
   const auto* source = static_cast<const std::uint8_t*>(texture->native_texture);
   const bool swap_red_blue = texture->format == hal::PixelFormat::rgba8;
+
+  // 1:1 满视口 BGRA 直通：跳过整帧清黑与最近邻缩放拷贝。
+  if (!swap_red_blue && rect.x == 0 && rect.y == 0 && rect.width == viewport_width &&
+      rect.height == viewport_height && texture->width == viewport_width &&
+      texture->height == viewport_height) {
+    const core::Status submitted =
+        presenter_.present_bgra(source, viewport_width, viewport_height);
+    if (submitted.ok()) {
+      ++presented_;
+    }
+    return submitted;
+  }
+
+  const std::size_t viewport_bytes = static_cast<std::size_t>(viewport_width) * viewport_height * 4;
+  if (scaled_.size() != viewport_bytes) {
+    scaled_.resize(viewport_bytes);
+  }
+  auto* dst_u32 = reinterpret_cast<std::uint32_t*>(scaled_.data());
+  if (rect.y > 0) {
+    std::fill_n(dst_u32, static_cast<std::size_t>(rect.y) * viewport_width, kOpaqueBlackBgra);
+  }
+  const std::uint32_t bottom_y = rect.y + rect.height;
+  if (bottom_y < viewport_height) {
+    std::fill_n(dst_u32 + static_cast<std::size_t>(bottom_y) * viewport_width,
+                static_cast<std::size_t>(viewport_height - bottom_y) * viewport_width,
+                kOpaqueBlackBgra);
+  }
+
+  std::vector<std::uint32_t> src_x_table(rect.width);
   const std::uint64_t canvas_width = texture->width;
   const std::uint64_t canvas_height = texture->height;
+  for (std::uint32_t column = 0; column < rect.width; ++column) {
+    src_x_table[column] = std::min<std::uint32_t>(
+        static_cast<std::uint32_t>(column * canvas_width / rect.width), texture->width - 1);
+  }
+
+  const auto* src_u32 = reinterpret_cast<const std::uint32_t*>(source);
+  const std::uint32_t right_x = rect.x + rect.width;
   for (std::uint32_t row = 0; row < rect.height; ++row) {
+    std::uint32_t* row_dst =
+        dst_u32 + static_cast<std::size_t>(rect.y + row) * viewport_width;
+    if (rect.x > 0) {
+      std::fill_n(row_dst, rect.x, kOpaqueBlackBgra);
+    }
+    if (right_x < viewport_width) {
+      std::fill_n(row_dst + right_x, viewport_width - right_x, kOpaqueBlackBgra);
+    }
     const std::uint32_t source_y =
         std::min<std::uint32_t>(static_cast<std::uint32_t>(row * canvas_height / rect.height),
                                 texture->height - 1);
-    const std::size_t source_row =
-        static_cast<std::size_t>(source_y) * texture->width * 4;
-    std::uint8_t* destination =
-        scaled_.data() + (static_cast<std::size_t>(rect.y + row) * viewport_width + rect.x) * 4;
-    for (std::uint32_t column = 0; column < rect.width; ++column) {
-      const std::uint32_t source_x =
-          std::min<std::uint32_t>(static_cast<std::uint32_t>(column * canvas_width / rect.width),
-                                  texture->width - 1);
-      const std::uint8_t* pixel = source + source_row + static_cast<std::size_t>(source_x) * 4;
-      destination[0] = swap_red_blue ? pixel[2] : pixel[0];
-      destination[1] = pixel[1];
-      destination[2] = swap_red_blue ? pixel[0] : pixel[2];
-      destination[3] = pixel[3];
-      destination += 4;
+    const std::uint32_t* row_src = src_u32 + static_cast<std::size_t>(source_y) * texture->width;
+    std::uint32_t* out = row_dst + rect.x;
+    if (!swap_red_blue) {
+      for (std::uint32_t column = 0; column < rect.width; ++column) {
+        out[column] = row_src[src_x_table[column]];
+      }
+    } else {
+      for (std::uint32_t column = 0; column < rect.width; ++column) {
+        out[column] = swap_rb_u32(row_src[src_x_table[column]]);
+      }
     }
   }
 

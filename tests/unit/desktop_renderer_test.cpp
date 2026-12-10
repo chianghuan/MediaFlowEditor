@@ -304,3 +304,30 @@ TEST(DesktopCpuRenderer, UnsupportedOutputFormatIsRejected) {
   native_output.output.kind = TextureKind::native_texture;
   EXPECT_EQ(renderer.configure(native_output).error(), ErrorCode::unsupported_format);
 }
+
+TEST(DesktopCpuRenderer, FullCoverSimdBgraAndPipBoundingBoxCompositeAccurately) {
+  // 40x8：覆盖 1:1 满画布跳过清黑 + NEON(16px)/AVX2(8px) SIMD 直拷路径，以及画中画包围盒裁剪。
+  DesktopCpuRenderer renderer;
+  ASSERT_TRUE(renderer.configure(make_renderer_config(40, 8, PixelFormat::bgra8)).ok());
+
+  std::vector<RenderLayer> layers(2);
+  layers[0].texture =
+      make_solid_frame(renderer.context(), 40, 8, PixelFormat::bgra8, {10, 20, 30, 255});
+  layers[1].texture =
+      make_solid_frame(renderer.context(), 20, 4, PixelFormat::rgba8, {200, 100, 50, 255});
+  layers[1].transform[0] = 0.5F;
+  layers[1].transform[5] = 0.5F;
+  layers[1].transform[12] = 20.0F;
+  layers[1].transform[13] = 4.0F;
+
+  Expected<RenderResult> result = render_layers(renderer, layers);
+  ASSERT_TRUE(result.has_value());
+  // 背景区（未被画中画覆盖）
+  expect_bgra(output_pixel(result.value(), 0, 0), 10, 20, 30);
+  expect_bgra(output_pixel(result.value(), 39, 3), 10, 20, 30);
+  // 画中画区（[20, 30) x [4, 6)）
+  expect_bgra(output_pixel(result.value(), 20, 4), 200, 100, 50);
+  expect_bgra(output_pixel(result.value(), 29, 5), 200, 100, 50);
+  // 画中画右侧越界恢复背景
+  expect_bgra(output_pixel(result.value(), 30, 4), 10, 20, 30);
+}

@@ -237,15 +237,17 @@ TEST(PacketPrefetcher, ReadsRunOnIoExecutorNotConsumerThread) {
   const std::thread::id caller = std::this_thread::get_id();
 
   // consumer 在等待 IO 时挂起；读取由 pool 线程完成，恢复后写回结果。
-  (void)core::spawn([&]() -> core::Task<void> {
-    core::Expected<SourcePacket> packet = co_await prefetch.next();
+  // 注意：不可用捕获临时 lambda 构造协程（临时闭包在分号处析构导致捕获悬垂），参数按显式形参传入协程帧。
+  (void)core::spawn([](PacketPrefetcher& pf, std::mutex& mtx, std::condition_variable& cv,
+                       bool& flag, std::int64_t& out) -> core::Task<void> {
+    core::Expected<SourcePacket> packet = co_await pf.next();
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      received = packet ? packet.value().packet.pts.count() : -1;
-      done = true;
+      std::lock_guard<std::mutex> lock(mtx);
+      out = packet ? packet.value().packet.pts.count() : -1;
+      flag = true;
     }
-    done_cv.notify_one();
-  }());
+    cv.notify_one();
+  }(prefetch, mutex, done_cv, done, received));
 
   {
     std::unique_lock<std::mutex> lock(mutex);
@@ -276,15 +278,17 @@ TEST(PacketPrefetcher, SetEpochDropsInFlightReadAndRebindsContext) {
   bool done = false;
   std::int64_t received = -1;
 
-  (void)core::spawn([&]() -> core::Task<void> {
-    core::Expected<SourcePacket> packet = co_await prefetch.next();
+  // 注意：不可用捕获临时 lambda 构造协程（临时闭包在分号处析构导致捕获悬垂），参数按显式形参传入协程帧。
+  (void)core::spawn([](PacketPrefetcher& pf, std::mutex& mtx, std::condition_variable& cv,
+                       bool& flag, std::int64_t& out) -> core::Task<void> {
+    core::Expected<SourcePacket> packet = co_await pf.next();
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      received = packet ? packet.value().packet.pts.count() : -1;
-      done = true;
+      std::lock_guard<std::mutex> lock(mtx);
+      out = packet ? packet.value().packet.pts.count() : -1;
+      flag = true;
     }
-    done_cv.notify_one();
-  }());
+    cv.notify_one();
+  }(prefetch, mutex, done_cv, done, received));
 
   // 第一次读已在源内阻塞；发布新代次后旧读结果必须作废。
   source.wait_calls(1);
@@ -326,15 +330,16 @@ TEST(PacketPrefetcher, AbortWakesSuspendedConsumerAndRecoversOnRestart) {
   bool done = false;
   ErrorCode result_error = ErrorCode::none;
 
-  (void)core::spawn([&]() -> core::Task<void> {
-    core::Expected<SourcePacket> packet = co_await prefetch.next();
+  (void)core::spawn([](PacketPrefetcher& pf, std::mutex& mtx, std::condition_variable& cv,
+                       bool& flag, ErrorCode& out_err) -> core::Task<void> {
+    core::Expected<SourcePacket> packet = co_await pf.next();
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      result_error = packet ? ErrorCode::none : packet.error();
-      done = true;
+      std::lock_guard<std::mutex> lock(mtx);
+      out_err = packet ? ErrorCode::none : packet.error();
+      flag = true;
     }
-    done_cv.notify_one();
-  }());
+    cv.notify_one();
+  }(prefetch, mutex, done_cv, done, result_error));
 
   // 消费者正挂在 co_await *waiter，底层源仍阻塞；abort() 必须立刻唤醒消费者返回 cancelled。
   source.wait_calls(1);
@@ -449,15 +454,16 @@ TEST(PacketPrefetcher, SourceCancelledWakesSuspendedConsumerWithoutHanging) {
   bool done = false;
   ErrorCode err = ErrorCode::none;
 
-  (void)core::spawn([&]() -> core::Task<void> {
-    core::Expected<SourcePacket> pkt = co_await prefetch.next();
+  (void)core::spawn([](PacketPrefetcher& pf, std::mutex& mtx, std::condition_variable& cv,
+                       bool& flag, ErrorCode& out_err) -> core::Task<void> {
+    core::Expected<SourcePacket> pkt = co_await pf.next();
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      err = pkt ? ErrorCode::none : pkt.error();
-      done = true;
+      std::lock_guard<std::mutex> lock(mtx);
+      out_err = pkt ? ErrorCode::none : pkt.error();
+      flag = true;
     }
-    done_cv.notify_one();
-  }());
+    cv.notify_one();
+  }(prefetch, mutex, done_cv, done, err));
 
   ASSERT_TRUE(source.wait_calls(1));
   source.release();
@@ -493,15 +499,16 @@ TEST(PacketPrefetcher, SetEpochWithSourceReturningCancelledDoesNotHang) {
   bool done = false;
   std::int64_t received = -1;
 
-  (void)core::spawn([&]() -> core::Task<void> {
-    core::Expected<SourcePacket> pkt = co_await prefetch.next();
+  (void)core::spawn([](PacketPrefetcher& pf, std::mutex& mtx, std::condition_variable& cv,
+                       bool& flag, std::int64_t& out) -> core::Task<void> {
+    core::Expected<SourcePacket> pkt = co_await pf.next();
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      received = pkt ? pkt.value().packet.pts.count() : -1;
-      done = true;
+      std::lock_guard<std::mutex> lock(mtx);
+      out = pkt ? pkt.value().packet.pts.count() : -1;
+      flag = true;
     }
-    done_cv.notify_one();
-  }());
+    cv.notify_one();
+  }(prefetch, mutex, done_cv, done, received));
 
   // 首读在源内阻塞；源先升代次使旧读返回 ErrorCode::cancelled，同时 prefetch.set_epoch(5)。
   ASSERT_TRUE(source.wait_calls(1));
@@ -535,15 +542,16 @@ TEST(PacketPrefetcher, DestructorSkipsQueuedReadOnceWithoutTouchingSource) {
   bool done = false;
   ErrorCode err = ErrorCode::none;
 
-  (void)core::spawn([&]() -> core::Task<void> {
-    core::Expected<SourcePacket> pkt = co_await prefetch->next();
+  (void)core::spawn([](PacketPrefetcher& pf, std::mutex& mtx, std::condition_variable& cv,
+                       bool& flag, ErrorCode& out_err) -> core::Task<void> {
+    core::Expected<SourcePacket> pkt = co_await pf.next();
     {
-      std::lock_guard<std::mutex> lock(mutex);
-      err = pkt ? ErrorCode::none : pkt.error();
-      done = true;
+      std::lock_guard<std::mutex> lock(mtx);
+      out_err = pkt ? ErrorCode::none : pkt.error();
+      flag = true;
     }
-    done_cv.notify_one();
-  }());
+    cv.notify_one();
+  }(*prefetch, mutex, done_cv, done, err));
 
   // capacity=4 已往单线程 io_pool 塞入 4 个 read_once；第 1 个正阻塞，后 3 个排队等待。
   ASSERT_TRUE(source.wait_calls(1));

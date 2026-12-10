@@ -16,8 +16,9 @@
   - [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 线程适配（Windows / Apple(macOS & iOS) / Linux / Stub）。
   - [`src/mediaflow/platform/common/`](src/mediaflow/platform/common/)：跨平台公共渲染与测试源（CPU 渲染器、测试图卡）。
   - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面与 WASAPI 音频后端。
+  - [`src/mediaflow/platform/macos/`](src/mediaflow/platform/macos/)：macOS AppKit 窗口、输出面与 CoreAudio/AudioQueue 音频后端。
   - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/) 与 [`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)：原生平台后端接入位（Apple 端 VideoToolbox/Metal/CoreAudio 供 macOS & iOS 复用，Android 端 MediaCodec/GLES-Vulkan/AAudio）。
-  - [`apps/windows_preview/`](apps/windows_preview/)：Windows 开发预览程序。
+  - [`apps/windows_preview/`](apps/windows_preview/) / [`apps/macos_preview/`](apps/macos_preview/)：Windows / macOS 开发预览程序。
 - **硬件抽象与 FFmpeg 隔离**：[`hal/`](src/mediaflow/hal/) 抽象解码器、渲染器、GPU 上下文与音频输出接口；FFmpeg 容器与软编解码全部封装在 [`src/mediaflow/ffmpeg/`](src/mediaflow/ffmpeg/) 内部。
 - **渲染后端演进说明**：目前图像处理与合成渲染暂运行在 CPU 侧（[`platform/common/`](src/mediaflow/platform/common/)），转场、特效等渲染相关能力尚未纳入当前阶段；后续计划引入 **Filament** 承担跨平台 GPU / GL 渲染处理，并同步调整渲染相关 Stage 的执行器绑定以保证 GPU 上下文的线程亲和性。
 
@@ -49,7 +50,9 @@
 
 ```text
 MediaFlowEditor/
-├── apps/windows_preview/       # Windows 开发预览壳
+├── apps/
+│   ├── windows_preview/        # Windows 开发预览壳
+│   └── macos_preview/          # macOS 开发预览壳
 ├── src/mediaflow/
 │   ├── core/                   # 协程、执行器（含 platform/）、Flow 引擎、时钟、传输、时间线
 │   ├── hal/                    # 硬件抽象接口与 Mock 后端
@@ -57,7 +60,7 @@ MediaFlowEditor/
 │   ├── draft/                  # JSON 草稿解析与时间线加载
 │   ├── pipeline/               # Demux、预取、解码、重排、色转、上传、合成、编码复用 Stage
 │   ├── editor/                 # MediaFlowEditor、MediaFlowPlayer、VideoFlow、AudioFlow
-│   └── platform/               # 平台实现：common / windows / ios / android
+│   └── platform/               # 平台实现：common / windows / macos / ios / android
 ├── tests/                      # 单元测试与测试草稿/素材
 └── docs/                       # 设计文档与问题追踪（docs/known_issues.md）
 ```
@@ -77,30 +80,33 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-### 构建与运行 Windows 预览程序（目前仅 Windows）
+### 构建与运行桌面预览程序（支持 Windows / macOS）
 
 ```bash
-cmake -S . -B build/preview -G Ninja -DMEDIAFLOW_BUILD_DESKTOP_PREVIEW=ON
+cmake -S . -B build/preview -G Ninja -DCMAKE_BUILD_TYPE=Release -DMEDIAFLOW_BUILD_DESKTOP_PREVIEW=ON
 cmake --build build/preview
 ```
 
 预览程序支持传入 **草稿 `.json`** 或 **单个音视频素材文件**，并可通过 `--fps` / `--size` 指定输出帧率与窗口尺寸：
 
 ```bash
-# 基本用法
+# Windows 基本用法
 ./build/preview/apps/windows_preview/mediaflow_windows_preview.exe <素材路径|草稿.json> [--fps <n>] [--size <宽x高>]
 
-# 双轨画中画预览
+# macOS 基本用法
+./build/preview/apps/macos_preview/mediaflow_macos_preview <素材路径|草稿.json> [--fps <n>] [--size <宽x高>]
+
+# 双轨画中画预览（macOS 同理替换为 mediaflow_macos_preview）
 ./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/02-two-layer-pip.json
 
 # 720p 多轨变速/倒放 + 独立 BGM 音频轨（含淡入淡出）
-./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/09-preview-reverse-edit-720p.json
+./build/preview/apps/macos_preview/mediaflow_macos_preview tests/data/drafts/09-preview-reverse-edit-720p.json
 
 # 720p 内嵌音频 MP4 随视频轨同步变速/倒放 + 静音画中画
-./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/10-preview-video-embedded-audio-720p.json
+./build/preview/apps/macos_preview/mediaflow_macos_preview tests/data/drafts/10-preview-video-embedded-audio-720p.json
 
 # 单声道音频素材（clip-c.mp4）1x / 1.5x / 0.75x 倒放 / 1.5x 倒放全场景测试
-./build/preview/apps/windows_preview/mediaflow_windows_preview.exe tests/data/drafts/11-preview-clip-c-av.json --fps 30 --size 960x540
+./build/preview/apps/macos_preview/mediaflow_macos_preview tests/data/drafts/11-preview-clip-c-av.json --fps 30 --size 960x540
 ```
 
 全部示例草稿位于 [`tests/data/drafts/`](tests/data/drafts/)（含 `98-missing-asset.json` / `99-invalid-json.json` 等异常校验用例）。

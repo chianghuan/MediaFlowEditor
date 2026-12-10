@@ -53,7 +53,10 @@ Task<VideoResult> EffectStage::on_execute(const VideoToken& token) {
   const EffectParamsVersion::Snapshot params =
       params_version_ != nullptr ? params_version_->acquire() : EffectParamsVersion::Snapshot{};
 
+  // 记录等齐上游所有轨道的时间，使观测指标能区分 compositor 自身耗时与上游耗时。
+  PhaseTimer upstream(metrics());
   const std::vector<TrackResult> tracks = co_await join_tracks(*this, tracks_, token);
+  upstream.record(WaitPhase::upstream, name(), token.context);
   // 等齐轨道期间可能被 seek 作废：直接放弃排序与合成，避免为过期帧消耗算力。
   if (token.cancelled()) {
     co_return VideoResult::cancelled();

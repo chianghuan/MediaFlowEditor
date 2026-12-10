@@ -33,10 +33,10 @@ struct SyncWaiterBase {
   bool done = false;
 
   void notify() noexcept {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      done = true;
-    }
+    // 持锁执行 notify_all：防止 sync_wait 线程在解锁瞬间醒来返回并析构栈上 cv，
+    // 导致本线程对已销毁的 condition_variable 执行 notify（macOS/libc++ 下报 EINVAL 或挂死）。
+    std::lock_guard<std::mutex> lk(mtx);
+    done = true;
     cv.notify_all();
   }
 };
@@ -49,9 +49,12 @@ struct TaskFinalAwaiter {
   std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) const noexcept {
     Promise& promise = handle.promise();
 
-    // 先通知同步等待者（sync_wait）：它可能在另一个线程上阻塞等 cv。
+    // 同步等待者（sync_wait）独占顶层 Task：notify 后 sync_wait 线程会立即销毁协程帧，
+    // 因此通知后绝不可再触碰 promise，直接返回 noop_coroutine。
     if (promise.sync_waiter_ != nullptr) {
-      promise.sync_waiter_->notify();
+      SyncWaiterBase* waiter = promise.sync_waiter_;
+      waiter->notify();
+      return std::noop_coroutine();
     }
 
     // 再处理协程等待者（co_await）

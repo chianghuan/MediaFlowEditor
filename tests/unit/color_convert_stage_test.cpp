@@ -319,3 +319,74 @@ TEST(ColorConvertStage, PropagatesMissingInput) {
   const ConvertRun run = run_convert_missing(config_for(input, hal::TransferFunction::sdr));
   EXPECT_EQ(run.status, core::StageStatus::missing);
 }
+
+TEST(ColorConvertStage, MapsYuv420pToBgra8SimdAndOddTailWithinTolerance) {
+  // 35x5：覆盖 NEON(2x16)/AVX2(8) 主循环 + 奇数行尾/列尾标量补齐，以及直接输出 bgra8。
+  const hal::ColorInfo color = bt709(hal::ColorRange::limited);
+  const VideoFrameFormat input = format_of(PixelLayout::yuv420p, 35, 5, color);
+
+  core::FrameBufferPool pool(core::byte_buffer_traits(
+      mediaflow::pipeline::frame_byte_size(input)));
+  core::BufferHandle handle = pool.acquire();
+  ASSERT_TRUE(handle.valid());
+  auto* data = static_cast<std::uint8_t*>(handle.data());
+  const std::size_t y_size = mediaflow::pipeline::plane_size(input, 0);
+  const std::size_t u_offset = mediaflow::pipeline::plane_offset(input, 1);
+  const std::size_t c_size = mediaflow::pipeline::plane_size(input, 1);
+  // BT.709 limited 纯红：Y=63, U=102, V=240 → BGRA 应为 (0, 0, 255, 255)
+  for (std::size_t i = 0; i < y_size; ++i) {
+    data[i] = 63;
+  }
+  for (std::size_t i = 0; i < c_size; ++i) {
+    data[u_offset + i] = 102;
+    data[u_offset + c_size + i] = 240;
+  }
+
+  ColorConvertConfig config = config_for(input, hal::TransferFunction::sdr);
+  config.output.layout = PixelLayout::bgra8;
+  const ConvertRun run = run_convert(config, core::FrameRef(std::move(handle)));
+
+  ASSERT_EQ(run.status, core::StageStatus::ok);
+  ASSERT_EQ(run.bytes.size(), static_cast<std::size_t>(35 * 5 * 4));
+  for (std::size_t p = 0; p < 35 * 5; ++p) {
+    EXPECT_NEAR(pixel(run, p * 4 + 0), 0, 4);    // B
+    EXPECT_NEAR(pixel(run, p * 4 + 1), 0, 4);    // G
+    EXPECT_NEAR(pixel(run, p * 4 + 2), 255, 4);  // R
+    EXPECT_EQ(pixel(run, p * 4 + 3), 255);       // A
+  }
+}
+
+TEST(ColorConvertStage, MapsNv12ToBgra8SimdWithinTolerance) {
+  // 34x4 NV12：覆盖交错 UV 平面（vld2_u8 / shuffle）→ bgra8，BT.709 limited 纯蓝。
+  const hal::ColorInfo color = bt709(hal::ColorRange::limited);
+  const VideoFrameFormat input = format_of(PixelLayout::nv12, 34, 4, color);
+
+  core::FrameBufferPool pool(core::byte_buffer_traits(
+      mediaflow::pipeline::frame_byte_size(input)));
+  core::BufferHandle handle = pool.acquire();
+  ASSERT_TRUE(handle.valid());
+  auto* data = static_cast<std::uint8_t*>(handle.data());
+  const std::size_t y_size = mediaflow::pipeline::plane_size(input, 0);
+  const std::size_t uv_offset = mediaflow::pipeline::plane_offset(input, 1);
+  const std::size_t uv_size = mediaflow::pipeline::plane_size(input, 1);
+  for (std::size_t i = 0; i < y_size; ++i) {
+    data[i] = 32;
+  }
+  for (std::size_t i = 0; i + 1 < uv_size; i += 2) {
+    data[uv_offset + i] = 240;      // U
+    data[uv_offset + i + 1] = 118;  // V
+  }
+
+  ColorConvertConfig config = config_for(input, hal::TransferFunction::sdr);
+  config.output.layout = PixelLayout::bgra8;
+  const ConvertRun run = run_convert(config, core::FrameRef(std::move(handle)));
+
+  ASSERT_EQ(run.status, core::StageStatus::ok);
+  ASSERT_EQ(run.bytes.size(), static_cast<std::size_t>(34 * 4 * 4));
+  for (std::size_t p = 0; p < 34 * 4; ++p) {
+    EXPECT_NEAR(pixel(run, p * 4 + 0), 255, 4);  // B
+    EXPECT_NEAR(pixel(run, p * 4 + 1), 0, 4);    // G
+    EXPECT_NEAR(pixel(run, p * 4 + 2), 0, 4);    // R
+    EXPECT_EQ(pixel(run, p * 4 + 3), 255);       // A
+  }
+}

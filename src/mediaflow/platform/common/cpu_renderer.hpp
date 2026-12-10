@@ -22,7 +22,10 @@ class DesktopGpuContext final : public hal::IGpuContext {
   // 释放全部纹理池。池内空闲纹理持有上游置入的 FrameRef owner，其所属池
   // 通常位于 Flow 内的阶段中；必须在 Flow 析构之前调用，否则 owner 归还时
   // 会访问已销毁的池。调用后仍可继续 import/render（会按需重建池）。
-  void clear_texture_pools() noexcept { pools_.clear(); }
+  void clear_texture_pools() noexcept {
+    pools_.clear();
+    imported_pool_.reset();
+  }
 
  private:
   struct Entry {
@@ -33,6 +36,8 @@ class DesktopGpuContext final : public hal::IGpuContext {
   core::InlineExecutor base_;
   core::SerialExecutor strand_{base_};
   std::vector<Entry> pools_;
+  // 零拷贝导入专用轻量壳池：不分配未使用的 pixels 缓冲，仅包装外部 native_handle 与 owner。
+  std::unique_ptr<core::FrameBufferPool> imported_pool_;
 };
 
 class DesktopCpuRenderer final : public hal::IRenderer {

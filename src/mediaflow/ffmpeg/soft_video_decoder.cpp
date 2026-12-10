@@ -1,10 +1,12 @@
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 #include "mediaflow/core/runtime/buffer_pool.hpp"
@@ -119,10 +121,10 @@ bool attach_extradata(AVCodecContext& context,
   return true;
 }
 
-// 长度前缀（AVCC/HVCC）→ 起始码。字节布局非法时不产生部分结果。
-bool avcc_to_annexb(std::span<const std::uint8_t> input, std::vector<std::uint8_t>& out) {
-  out.clear();
-  out.reserve(input.size() + 16);
+// 长度前缀（AVCC/HVCC）→ 起始码，直接写入目标缓冲（4 字节长度前缀与 4 字节起始码等长，
+// 总长度与 input.size() 完全一致）。字节布局非法时不产生部分结果。
+bool avcc_to_annexb_into(std::span<const std::uint8_t> input, std::uint8_t* out) noexcept {
+  // 先校验完整 NALU 链，非法包直接失败。
   std::size_t position = 0;
   while (position < input.size()) {
     if (input.size() - position < 4) {
@@ -136,36 +138,54 @@ bool avcc_to_annexb(std::span<const std::uint8_t> input, std::vector<std::uint8_
     if (length == 0 || length > input.size() - position) {
       return false;
     }
-    out.push_back(0);
-    out.push_back(0);
-    out.push_back(0);
-    out.push_back(1);
-    out.insert(out.end(), input.begin() + static_cast<std::ptrdiff_t>(position),
-               input.begin() + static_cast<std::ptrdiff_t>(position + length));
+    position += length;
+  }
+
+  position = 0;
+  while (position < input.size()) {
+    const std::size_t length = (static_cast<std::size_t>(input[position]) << 24) |
+                               (static_cast<std::size_t>(input[position + 1]) << 16) |
+                               (static_cast<std::size_t>(input[position + 2]) << 8) |
+                               static_cast<std::size_t>(input[position + 3]);
+    out[position] = 0;
+    out[position + 1] = 0;
+    out[position + 2] = 0;
+    out[position + 3] = 1;
+    position += 4;
+    std::memcpy(out + position, input.data() + position, length);
     position += length;
   }
   return true;
 }
 
-// 逐行拷贝，去掉 AVFrame::linesize 的行对齐填充。
-void copy_planes(const AVFrame& frame, const YuvLayout& layout, std::uint8_t* destination) {
-  int linesizes[4] = {};
-  if (av_image_fill_linesizes(linesizes, static_cast<AVPixelFormat>(frame.format),
-                              frame.width) < 0) {
-    return;
+struct AvPacketDeleter {
+  void operator()(AVPacket* pkt) const noexcept {
+    if (pkt != nullptr) {
+      av_packet_free(&pkt);
+    }
   }
+};
+using AvPacketPtr = std::unique_ptr<AVPacket, AvPacketDeleter>;
+
+// 拷贝 YUV 平面并去掉 AVFrame::linesize 行对齐填充；无填充时按整平面一次 memcpy。
+void copy_planes(const AVFrame& frame, const YuvLayout& layout, const int (&linesizes)[4],
+                 std::uint8_t* destination) noexcept {
   std::size_t offset = 0;
   for (std::size_t plane = 0; plane < layout.plane_sizes.size(); ++plane) {
     const int row_bytes = linesizes[plane];
     if (row_bytes <= 0 || frame.data[plane] == nullptr) {
       return;
     }
-    const std::size_t rows =
-        layout.plane_sizes[plane] / static_cast<std::size_t>(row_bytes);
-    for (std::size_t row = 0; row < rows; ++row) {
-      std::memcpy(destination + offset + row * static_cast<std::size_t>(row_bytes),
-                  frame.data[plane] + static_cast<std::ptrdiff_t>(row) * frame.linesize[plane],
-                  static_cast<std::size_t>(row_bytes));
+    if (frame.linesize[plane] == row_bytes) {
+      std::memcpy(destination + offset, frame.data[plane], layout.plane_sizes[plane]);
+    } else {
+      const std::size_t rows =
+          layout.plane_sizes[plane] / static_cast<std::size_t>(row_bytes);
+      for (std::size_t row = 0; row < rows; ++row) {
+        std::memcpy(destination + offset + row * static_cast<std::size_t>(row_bytes),
+                    frame.data[plane] + static_cast<std::ptrdiff_t>(row) * frame.linesize[plane],
+                    static_cast<std::size_t>(row_bytes));
+      }
     }
     offset += layout.plane_sizes[plane];
   }
@@ -247,6 +267,14 @@ class FFmpegSoftVideoDecoder::Impl {
     // 包时间戳统一为纳秒绝对时间；解码器输出沿用同一时间基。
     context_->pkt_timebase = kNanosecondsTimeBase;
     context_->get_format = select_planar_yuv;
+    // 开启 FFmpeg 帧级 + 切片级多线程软解：自动模式下按核心数折半并限制在 [2, 6]，
+    // 兼顾单轨吞吐与多轨并播时不造成过度线程争抢。
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned auto_threads = hw > 0 ? std::clamp(hw / 2U, 2U, 6U) : 2U;
+    context_->thread_count = options_.thread_count > 0
+                                 ? static_cast<int>(options_.thread_count)
+                                 : static_cast<int>(auto_threads);
+    context_->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
 
     if (!attach_extradata(*context_, config.parameter_sets)) {
       reset_session();
@@ -287,6 +315,10 @@ class FFmpegSoftVideoDecoder::Impl {
       has_parameter_sets_ = true;
     }
 
+    if (packet.data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      return core::ErrorCode::invalid_argument;
+    }
+
     PendingPacket pending;
     pending.pts = packet.pts;
     pending.dts = packet.dts;
@@ -295,14 +327,17 @@ class FFmpegSoftVideoDecoder::Impl {
       // 数据仍是零拷贝视图：持所有者引用直到该包被送入解码器。
       pending.owner = packet.owner;
     } else {
-      if (!avcc_to_annexb(packet.data, pending.storage)) {
+      // AVCC/HVCC 直接转码写入 AVPacket，省去中间 vector 分配与 retrieve 时的二次拷贝。
+      AvPacketPtr pkt(av_packet_alloc());
+      if (!pkt || av_new_packet(pkt.get(), static_cast<int>(packet.data.size())) < 0) {
+        return core::ErrorCode::decode_failed;
+      }
+      if (!avcc_to_annexb_into(packet.data, pkt->data)) {
         return core::ErrorCode::invalid_argument;
       }
-      pending.data =
-          std::span<const std::uint8_t>(pending.storage.data(), pending.storage.size());
-    }
-    if (pending.data.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-      return core::ErrorCode::invalid_argument;
+      pkt->pts = packet.pts.count();
+      pkt->dts = packet.dts.count();
+      pending.av_packet = std::move(pkt);
     }
     queue_.push_back(std::move(pending));
     return {};
@@ -359,18 +394,27 @@ class FFmpegSoftVideoDecoder::Impl {
 
       PendingPacket pending = std::move(queue_.front());
       queue_.pop_front();
-      av_packet_unref(packet_);
-      const int allocated = av_new_packet(packet_, static_cast<int>(pending.data.size()));
-      if (allocated < 0) {
-        log_error("av_new_packet", allocated);
-        return core::ErrorCode::decode_failed;
-      }
-      std::memcpy(packet_->data, pending.data.data(), pending.data.size());
-      packet_->pts = pending.pts.count();
-      packet_->dts = pending.dts.count();
 
-      const int sent = avcodec_send_packet(context_, packet_);
-      av_packet_unref(packet_);
+      AVPacket* to_send = nullptr;
+      if (pending.av_packet != nullptr) {
+        to_send = pending.av_packet.get();
+      } else {
+        av_packet_unref(packet_);
+        const int allocated = av_new_packet(packet_, static_cast<int>(pending.data.size()));
+        if (allocated < 0) {
+          log_error("av_new_packet", allocated);
+          return core::ErrorCode::decode_failed;
+        }
+        std::memcpy(packet_->data, pending.data.data(), pending.data.size());
+        packet_->pts = pending.pts.count();
+        packet_->dts = pending.dts.count();
+        to_send = packet_;
+      }
+
+      const int sent = avcodec_send_packet(context_, to_send);
+      if (to_send == packet_) {
+        av_packet_unref(packet_);
+      }
       if (sent == AVERROR(EAGAIN)) {
         // 解码器未接收该包：放回队首，下一轮先取帧再重试，保证不丢包。
         queue_.push_front(std::move(pending));
@@ -416,8 +460,8 @@ class FFmpegSoftVideoDecoder::Impl {
 
  private:
   struct PendingPacket {
-    std::vector<std::uint8_t> storage;      // 需要格式转换时拥有字节
-    std::span<const std::uint8_t> data;     // 指向 storage 或原包的零拷贝视图
+    AvPacketPtr av_packet;                  // AVCC 转 AnnexB 时直接拥有 AVPacket
+    std::span<const std::uint8_t> data;     // AnnexB 零拷贝视图
     std::shared_ptr<const void> owner;      // 未转换时保留原包的引用计数所有者
     std::chrono::nanoseconds pts{0};
     std::chrono::nanoseconds dts{0};
@@ -440,32 +484,47 @@ class FFmpegSoftVideoDecoder::Impl {
     eos_sent_ = false;
     layout_.reset();
     pool_.reset();
+    cached_av_format_ = AV_PIX_FMT_NONE;
+    cached_width_ = 0;
+    cached_height_ = 0;
+    std::fill(std::begin(cached_linesizes_), std::end(cached_linesizes_), 0);
     last_submitted_pts_ = std::chrono::nanoseconds{0};
   }
 
   core::Expected<hal::DecodedFrame> emit_frame(std::chrono::steady_clock::time_point started) {
-    YuvFormat format = YuvFormat::yuv420p;
-    if (!map_av_format(frame_->format, format)) {
-      return core::ErrorCode::unsupported_format;
-    }
-    const YuvLayout current =
-        make_yuv_layout(format, static_cast<std::uint32_t>(frame_->width),
-                        static_cast<std::uint32_t>(frame_->height));
-    if (current.width == 0 || current.height == 0 || current.plane_sizes.empty()) {
-      return core::ErrorCode::decode_failed;
-    }
-    if (!pool_ || layout_ != current) {
-      // 分辨率/位深变化时重建缓冲池；configure 也会清空，实例跨帧复用。
+    // 仅在分辨率或像素格式变化时重新计算布局并重建缓冲池，避免热路径每帧堆分配 vector。
+    if (!pool_ || !layout_.has_value() || frame_->format != cached_av_format_ ||
+        frame_->width != cached_width_ || frame_->height != cached_height_) {
+      YuvFormat format = YuvFormat::yuv420p;
+      if (!map_av_format(frame_->format, format)) {
+        return core::ErrorCode::unsupported_format;
+      }
+      const YuvLayout current =
+          make_yuv_layout(format, static_cast<std::uint32_t>(frame_->width),
+                          static_cast<std::uint32_t>(frame_->height));
+      if (current.width == 0 || current.height == 0 || current.plane_sizes.empty()) {
+        return core::ErrorCode::decode_failed;
+      }
+      int linesizes[4] = {};
+      if (av_image_fill_linesizes(linesizes, static_cast<AVPixelFormat>(frame_->format),
+                                  frame_->width) < 0) {
+        return core::ErrorCode::decode_failed;
+      }
       layout_ = current;
+      cached_av_format_ = frame_->format;
+      cached_width_ = frame_->width;
+      cached_height_ = frame_->height;
+      std::copy(std::begin(linesizes), std::end(linesizes), std::begin(cached_linesizes_));
+      // 保留上限设为 64（匹配 FrameReorderBuffer 倒放 60 帧预算），避免倒放切 GOP 时反复 malloc/free。
       pool_ = std::make_unique<core::FrameBufferPool>(
-          core::byte_buffer_traits(layout_->total_bytes()));
+          core::byte_buffer_traits(layout_->total_bytes()), 64);
     }
 
     core::BufferHandle handle = pool_->acquire();
     if (!handle.valid()) {
       return core::ErrorCode::decode_failed;
     }
-    copy_planes(*frame_, *layout_, static_cast<std::uint8_t*>(handle.data()));
+    copy_planes(*frame_, *layout_, cached_linesizes_, static_cast<std::uint8_t*>(handle.data()));
 
     hal::DecodedFrame decoded;
     decoded.frame = core::FrameRef(std::move(handle));
@@ -505,6 +564,10 @@ class FFmpegSoftVideoDecoder::Impl {
   std::deque<PendingPacket> queue_;
   std::optional<YuvLayout> layout_;
   std::unique_ptr<core::FrameBufferPool> pool_;
+  int cached_av_format_ = AV_PIX_FMT_NONE;
+  int cached_width_ = 0;
+  int cached_height_ = 0;
+  int cached_linesizes_[4] = {};
   std::chrono::nanoseconds latency_{0};
   std::chrono::nanoseconds last_submitted_pts_{0};
 };

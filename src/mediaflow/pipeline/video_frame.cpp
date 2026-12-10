@@ -17,7 +17,9 @@ std::size_t half_up(std::uint32_t value) noexcept {
 
 }  // namespace
 
-bool is_rgb_layout(PixelLayout layout) noexcept { return layout == PixelLayout::rgba8; }
+bool is_rgb_layout(PixelLayout layout) noexcept {
+  return layout == PixelLayout::rgba8 || layout == PixelLayout::bgra8;
+}
 
 bool is_8bit_layout(const hal::ColorInfo& color) noexcept {
   return color.bit_depth == hal::BitDepth::unknown || color.bit_depth == hal::BitDepth::bit8;

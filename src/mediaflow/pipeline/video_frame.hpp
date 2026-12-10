@@ -16,7 +16,8 @@
 namespace mediaflow::pipeline {
 
 enum class PixelLayout : std::uint8_t {
-  rgba8 = 0,  // 1 平面，4 字节/像素
+  rgba8 = 0,  // 1 平面，4 字节/像素（R, G, B, A）
+  bgra8,      // 1 平面，4 字节/像素（B, G, R, A）
   yuv420p,    // Y + U + V，色度水平/垂直各半
   yuv422p,    // Y + U + V，色度仅水平减半
   yuv444p,    // Y + U + V，全采样

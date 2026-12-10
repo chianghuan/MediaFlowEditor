@@ -1,9 +1,9 @@
 #pragma once
 
-// ColorConvertStage：YUV→RGBA8，含量化范围、矩阵系数与传递函数（D-A）。
+// ColorConvertStage：YUV→RGBA8/BGRA8，含量化范围、矩阵系数与传递函数（D-A）。
 //
 // 契约：
-// 1. 输入为紧凑平面 YUV（420p / 422p / 444p / nv12）或 rgba8；输出固定 rgba8、
+// 1. 输入为紧凑平面 YUV（420p / 422p / 444p / nv12）或 rgba8 / bgra8；输出为 rgba8 或 bgra8、
 //    与输入同宽高（几何缩放归 TransformStage）。
 // 2. 色度上采样为最近邻：同一色度采样点服务其覆盖的像素，结果与调度无关。
 // 3. 只处理 8bit；HDR 传递函数（pq/hlg）不在本 change 内，显式失败而非静默近似。

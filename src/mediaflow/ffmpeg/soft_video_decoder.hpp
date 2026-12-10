@@ -68,6 +68,8 @@ struct SoftDecoderOptions {
   // true：configure 缺少参数集直接失败，对齐硬解后端「配置期必须提供 SPS/PPS」的语义。
   // false：允许依赖关键帧内携带的参数集（软解默认）。
   bool strict_parameter_sets = false;
+  // FFmpeg 软解线程数：0 表示自动按 CPU 核心数选择（开启帧级+切片级并行）；1 表示单线程。
+  std::uint32_t thread_count = 0;
 };
 
 class FFmpegSoftVideoDecoder final : public hal::IVideoDecoder {

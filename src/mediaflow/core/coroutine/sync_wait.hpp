@@ -43,8 +43,10 @@ T sync_wait(Task<T> task) {
 
   handle.resume();
 
-  if (!handle.done()) {
-    // Task 挂起了，说明有跨 executor 或外部事件。阻塞等待 final_suspend notify。
+  // 必须无条件经由 waiter.mtx 同步等待 waiter.done：
+  // 不可用 handle.done() 跳过加锁，否则跨线程完成时 handle.done() 在 final_suspend 之前
+  // 即变为 true，会导致本线程提前销毁协程帧和栈上 waiter（而工作线程仍在执行 notify）。
+  {
     std::unique_lock<std::mutex> lk(waiter.mtx);
     waiter.cv.wait(lk, [&waiter] { return waiter.done; });
   }
