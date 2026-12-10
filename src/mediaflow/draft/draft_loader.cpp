@@ -201,10 +201,14 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
     return;
   }
 
-  // type 必须与所属轨道一致。
+  // type 必须与所属轨道一致；视频轨同时允许 "video" 与 "image" 静态图片片段。
   const auto type = read_string(clip_object, "type");
-  const std::string_view expected = kind == TrackKind::video ? "video" : "audio";
-  if (!type || std::string_view(*type) != expected) {
+  const bool is_image = (kind == TrackKind::video && type && std::string_view(*type) == "image");
+  const bool valid_type =
+      type && ((kind == TrackKind::video &&
+                (std::string_view(*type) == "video" || std::string_view(*type) == "image")) ||
+               (kind == TrackKind::audio && std::string_view(*type) == "audio"));
+  if (!valid_type) {
     result.warnings.push_back(label + ": missing or mismatched type; skipped");
     return;
   }
@@ -243,31 +247,35 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
     return;
   }
 
-  // 源区间：in/out 在草稿里始终升序，方向由 reverse 表达。
-  const json* source_object = find_field(clip_object, "source");
-  if (source_object == nullptr || !source_object->is_object()) {
-    result.warnings.push_back(label + ": source must be an object; skipped");
-    return;
-  }
-  const auto in = read_int(*source_object, "in");
-  const auto out = read_int(*source_object, "out");
-  if (!in || !out) {
-    result.warnings.push_back(label + ": source.in/out must be integers; skipped");
-    return;
-  }
-  if (*in == *out) {
-    result.warnings.push_back(label + ": source.in == source.out; skipped");
-    return;
-  }
-  std::int64_t source_begin = *in;
-  std::int64_t source_end = *out;
-  if (source_begin > source_end) {
-    std::swap(source_begin, source_end);
-    result.warnings.push_back(label + ": source.in > source.out; swapped");
+  // 源区间：静态图片无需 source 字段，直接以时间线窗口作为区间；音视频必须提供 source.in/out。
+  std::int64_t source_begin = 0;
+  std::int64_t source_end = *end - *start;
+  if (!is_image) {
+    const json* source_object = find_field(clip_object, "source");
+    if (source_object == nullptr || !source_object->is_object()) {
+      result.warnings.push_back(label + ": source must be an object; skipped");
+      return;
+    }
+    const auto in = read_int(*source_object, "in");
+    const auto out = read_int(*source_object, "out");
+    if (!in || !out) {
+      result.warnings.push_back(label + ": source.in/out must be integers; skipped");
+      return;
+    }
+    if (*in == *out) {
+      result.warnings.push_back(label + ": source.in == source.out; skipped");
+      return;
+    }
+    source_begin = *in;
+    source_end = *out;
+    if (source_begin > source_end) {
+      std::swap(source_begin, source_end);
+      result.warnings.push_back(label + ": source.in > source.out; swapped");
+    }
   }
 
   bool reversed = false;
-  if (find_field(clip_object, "reverse") != nullptr) {
+  if (!is_image && find_field(clip_object, "reverse") != nullptr) {
     const auto value = read_bool(clip_object, "reverse");
     if (value) {
       reversed = *value;
@@ -277,7 +285,7 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
   }
 
   double speed = 1.0;
-  if (find_field(clip_object, "speed") != nullptr) {
+  if (!is_image && find_field(clip_object, "speed") != nullptr) {
     const auto value = read_number(clip_object, "speed");
     if (!value) {
       result.warnings.push_back(label + ": speed must be a number; using 1.0");
@@ -376,10 +384,11 @@ void load_clip(const json& clip_object, std::size_t index, TrackId track,
   clip.source_out = source_out;
   clip.speed = speed;
   clip.reversed = reversed;
-  clip.volume = volume;
-  clip.fade_in = fade_in;
-  clip.fade_out = fade_out;
+  clip.volume = is_image ? 0.0F : volume;
+  clip.fade_in = is_image ? Timestamp{0} : fade_in;
+  clip.fade_out = is_image ? Timestamp{0} : fade_out;
   clip.offline = offline;
+  clip.is_image = is_image;
 
   const core::Status added = result.timeline.add_clip(clip);
   if (!added.ok()) {

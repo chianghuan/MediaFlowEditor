@@ -14,6 +14,8 @@ std::string_view backend_kind_name(BackendKind kind) noexcept {
       return "encoder";
     case BackendKind::audio_device:
       return "audio_device";
+    case BackendKind::image_decoder:
+      return "image_decoder";
   }
   return "unknown";
 }

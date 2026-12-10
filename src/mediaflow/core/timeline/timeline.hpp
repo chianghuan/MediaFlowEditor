@@ -45,6 +45,8 @@ struct Clip {
   // 素材在本机不可用（草稿加载期打开失败）。片段保留在时间线上以维持总时长与
   // 后续片段位置，但不产生素材请求、不参与轨道链装配，按「编辑语义无素材」处理。
   bool offline = false;
+  // 静态图片片段：跳过 Demux/Decode/Reorder，走 ImageSourceStage 单次解码与纹理缓存。
+  bool is_image = false;
 };
 
 // 有符号源速率：正向为 +speed，倒放为 -speed。

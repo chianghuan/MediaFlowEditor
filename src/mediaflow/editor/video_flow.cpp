@@ -13,10 +13,12 @@
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/editor/surface.hpp"
 #include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/soft_image_decoder.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 #include "mediaflow/pipeline/color_convert_stage.hpp"
 #include "mediaflow/pipeline/compositor_stage.hpp"
 #include "mediaflow/pipeline/demux_stage.hpp"
+#include "mediaflow/pipeline/image_source_stage.hpp"
 #include "mediaflow/pipeline/packet_source.hpp"
 #include "mediaflow/pipeline/upload_stage.hpp"
 #include "mediaflow/pipeline/video_decode_stage.hpp"
@@ -100,6 +102,28 @@ constexpr hal::ColorInfo kSourceColor{hal::ColorPrimaries::bt709, hal::TransferF
 constexpr hal::ColorInfo kWorkingColor{hal::ColorPrimaries::bt709, hal::TransferFunction::sdr,
                                        hal::MatrixCoefficients::identity, hal::ColorRange::full,
                                        hal::BitDepth::bit8};
+
+std::vector<std::unique_ptr<hal::IImageDecoder>> create_image_decoders(
+    const core::BackendRegistry& registry) {
+  std::vector<std::unique_ptr<hal::IImageDecoder>> decoders;
+  // 平台原生图片后端优先（Apple ImageIO / Windows WIC / Android AImageDecoder）。
+  for (const core::BackendInfo& info : registry.available(core::BackendKind::image_decoder)) {
+    core::Expected<std::unique_ptr<core::Backend>> created =
+        registry.create(core::BackendKind::image_decoder, info.name);
+    if (!created || !created.value()) {
+      continue;
+    }
+    auto* raw = dynamic_cast<hal::IImageDecoder*>(created.value().get());
+    if (raw == nullptr) {
+      continue;
+    }
+    created.value().release();
+    decoders.emplace_back(raw);
+  }
+  // 内建 FFmpeg 软解兜底（支持 PNG 含透明通道 / JPEG / WebP / BMP 等）。
+  decoders.push_back(std::make_unique<ffmpeg::FFmpegSoftImageDecoder>());
+  return decoders;
+}
 
 std::optional<pipeline::PixelLayout> pixel_layout_from_decoded(
     hal::DecodedPixelFormat format) noexcept {
@@ -496,17 +520,43 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
 
 core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core::TrackId track) {
   const core::Clip* clip = nullptr;
+  bool any_clip = false;
+  bool all_images = true;
+  std::unordered_map<core::SourceId, std::string> image_paths;
   for (const core::Clip& candidate : content_snapshot_.timeline.clips()) {
     if (candidate.offline || candidate.track != track) {
       continue;
+    }
+    any_clip = true;
+    if (!candidate.is_image) {
+      all_images = false;
+    } else if (const auto it = content_snapshot_.sources.find(candidate.source);
+               it != content_snapshot_.sources.end()) {
+      image_paths.emplace(candidate.source, it->second.path);
     }
     if (clip == nullptr || candidate.timeline_start < clip->timeline_start) {
       clip = &candidate;
     }
   }
-  if (clip == nullptr) {
+  if (!any_clip || clip == nullptr) {
     return nullptr;
   }
+
+  // 静态图片轨：跳过 Demux/VideoDecode/ColorConvert/Upload，由 ImageSourceStage 单次解码并缓存纹理。
+  if (all_images) {
+    if (image_paths.empty()) {
+      return nullptr;
+    }
+    hal::ImageDecodeOptions decode_options;
+    decode_options.max_width = std::max<std::uint32_t>(content_snapshot_.canvas_width * 2U, 4096U);
+    decode_options.max_height =
+        std::max<std::uint32_t>(content_snapshot_.canvas_height * 2U, 4096U);
+    const std::string name = "track." + std::to_string(track);
+    return &builder.add_stage<pipeline::ImageSourceStage>(
+        name + ".image", runtime_.render, renderer_.context(),
+        create_image_decoders(runtime_.backends), std::move(image_paths), decode_options);
+  }
+
   const auto source = content_snapshot_.sources.find(clip->source);
   if (source == content_snapshot_.sources.end()) {
     return nullptr;

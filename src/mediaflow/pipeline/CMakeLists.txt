@@ -44,6 +44,7 @@ add_library(mediaflow_pipeline STATIC
   demux_stage.cpp
   frame_reorder.cpp
   video_decode_stage.cpp
+  image_source_stage.cpp
   upload_stage.cpp
   session_budget.cpp
   source_prewarm.cpp
