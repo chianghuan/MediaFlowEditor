@@ -30,18 +30,31 @@ add_library(mediaflow_core STATIC
   timeline/frame_cursor.cpp
   trace/trace.cpp
   trace/metrics.cpp
+  platform/atomic_file.cpp
   language.cpp
   version.cpp
 )
 
 if(WIN32)
-  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_windows.cpp)
+  target_sources(mediaflow_core PRIVATE
+    executor/platform/thread_name_windows.cpp
+    platform/atomic_file_windows.cpp
+  )
 elseif(APPLE)
-  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_apple.cpp)
+  target_sources(mediaflow_core PRIVATE
+    executor/platform/thread_name_apple.cpp
+    platform/atomic_file_posix.cpp
+  )
 elseif(UNIX)
-  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_linux.cpp)
+  target_sources(mediaflow_core PRIVATE
+    executor/platform/thread_name_linux.cpp
+    platform/atomic_file_posix.cpp
+  )
 else()
-  target_sources(mediaflow_core PRIVATE executor/platform/thread_name_stub.cpp)
+  target_sources(mediaflow_core PRIVATE
+    executor/platform/thread_name_stub.cpp
+    platform/atomic_file_posix.cpp
+  )
 endif()
 
 add_library(mediaflow::core ALIAS mediaflow_core)
