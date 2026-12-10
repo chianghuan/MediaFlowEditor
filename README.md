@@ -7,6 +7,38 @@
 1. **视频 NLE 引擎**：提供跨平台的多轨音视频解码、处理、合成、实时预览与离线导出能力。
 2. **面向 AI Agent 的 CLI 剪辑接口**：最终对外提供无 GUI 依赖的命令行接口（CLI），让 AI Agent 能通过读写 JSON 草稿与调用命令完成素材探测、剪辑编排、校验和视频导出（CLI 协议与命令集后续持续设计）。
 
+## 现有功能
+
+- **声明式草稿与时间线**：支持 JSON 草稿加载、多轨视频/音频/静态图片编排、片段裁剪、变速、倒放、层级排序、平移/缩放变换（`transform` 附件）与离线容错。
+- **视频解码与合成**：
+  - 支持 FFmpeg 软解与 Apple VideoToolbox 硬件解码（经 `BackendRegistry` 能力插拔与自动回落）；
+  - 支持长 GOP 倒放有界内存子窗口回退、正向追帧早丢与 B 帧重排；
+  - CPU 侧多轨合成（支持 AVX2 / NEON SIMD 像素内核、per-pixel Alpha 透明叠加与 `FillMode` 画面适配）。
+- **静态图片支持**：
+  - 视频轨支持 `"type": "image"` 静态图片片段，通过 `ImageSourceStage` 单次解码并缓存纹理；
+  - 已接入 Windows WIC、Apple ImageIO 原生后端与 FFmpeg 软解兜底，支持 PNG（含透明通道）、JPEG（EXIF 方向）、WebP、BMP 及超大图等比降采样。
+- **音频处理与 AV Sync**：
+  - 独立 `AudioFlow` 混音管线，支持视频伴随音频与独立音轨同步变速/倒放、音量、静音与淡入/淡出；
+  - Windows WASAPI / macOS CoreAudio 实时播放输出，音频硬件主时钟与墙钟平滑兜底。
+- **离线导出（MP4）**：
+  - 支持 H.264 / HEVC（软编已落地，预留硬编注册位）+ AAC / PCM 封装、码率/画质档位、有理帧率（`RationalFps`）、自定义导出分辨率与 `FillMode` 预编码重采样；
+  - 支持 `editor.clone()` 并行后台导出（不中断预览）与 `retarget_to_exporter()` / `retarget_to_player()` 移动端复用形态切换；
+  - 写入同目录 `.part` 临时文件并原子重命名，支持 `faststart` 与精确进度回调（自然完成保证 `1.0`）。
+- **桌面开发预览壳**：支持 Windows 与 macOS 窗口实时预览、毫秒读秒叠层、键控播控及按 `E` 后台导出 MP4。
+
+## TODO / 后续规划
+
+- [ ] **GPU Backend**：引入 Filament（Metal / Vulkan / OpenGL ES）替代 CPU 合成，完善渲染 Stage 线程亲和性与零拷贝纹理导入（CVPixelBuffer / D3D11 / AHardwareBuffer）。
+- [ ] **特效渲染引擎**：构建独立 GPU 特效处理管线，承载滤镜、模糊、贴纸、人脸挂件与后处理节点，并与预览/导出形态解耦复用。
+- [ ] **转场（Transitions）**：支持同轨片段重叠区间的淡入淡出、交叉溶解、滑动、擦除与自定义 Shader 转场。
+- [ ] **关键帧动画（Keyframes）**：支持位置、缩放、旋转、透明度、音量等属性随时间插值（线性 / 贝塞尔缓动，支持图文 Ken Burns 推拉）。
+- [ ] **字幕与文字轨（Subtitles / Text）**：支持 SRT/ASS 导入、排版渲染、描边/阴影/背景框与卡拉 OK 时间轴动画。
+- [ ] **LUT 与色彩管线**：支持 3D LUT（`.cube`）加载与 GPU 调色、曝光/对比度/饱和度基础调色及 HDR（HLG/PQ）色域映射。
+- [ ] **硬件视频编码器**：接入平台原生硬编后端（Apple VideoToolbox、Windows MediaFoundation / NVENC、Android MediaCodec）。
+- [ ] **音频高级处理**：接入变速不变调（TimeStretch）、音频均衡/压限效果与导出断点续导。
+- [ ] **移动端原生落地**：补全 iOS（VideoToolbox / Metal / CoreAudio / GCD）与 Android（MediaCodec / AImageDecoder / Vulkan-GLES / AAudio）集成。
+- [ ] **面向 AI Agent 的 CLI（`mediaflow-cli`）**：提供 `probe` / `validate` / `export`（结构化 JSON 进度） / `snapshot`（指定时刻抽帧自检）等无头命令接口。
+
 ## 跨平台设计
 
 目标覆盖 **Windows（开发预览与 CLI）**、**macOS**、**iOS**、**Android** 与 **Linux（服务端/CLI）**：
@@ -15,7 +47,8 @@
 - **平台代码独立目录**：
   - [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 线程适配（Windows / Apple(macOS & iOS) / Linux / Stub）。
   - [`src/mediaflow/platform/common/`](src/mediaflow/platform/common/)：跨平台公共渲染与测试源（CPU 渲染器、测试图卡）。
-  - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面与 WASAPI 音频后端。
+  - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面、WASAPI 音频与 WIC 图片解码后端。
+  - [`src/mediaflow/platform/apple/`](src/mediaflow/platform/apple/)：Apple 共享后端（macOS & iOS 复用：VideoToolbox 硬解、ImageIO 图片解码）。
   - [`src/mediaflow/platform/macos/`](src/mediaflow/platform/macos/)：macOS AppKit 窗口、输出面与 CoreAudio/AudioQueue 音频后端。
   - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/) 与 [`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)：原生平台后端接入位（Apple 端 VideoToolbox/Metal/CoreAudio 供 macOS & iOS 复用，Android 端 MediaCodec/GLES-Vulkan/AAudio）。
   - [`apps/windows_preview/`](apps/windows_preview/) / [`apps/macos_preview/`](apps/macos_preview/)：Windows / macOS 开发预览程序。
@@ -123,5 +156,5 @@ cmake --build build/preview
 
 ## 相关文档
 
-- 设计文档：[`docs/flow.md`](docs/flow.md)、[`docs/audio_video_flow.md`](docs/audio_video_flow.md)、[`docs/coroutine_executor.md`](docs/coroutine_executor.md)、[`docs/stage.md`](docs/stage.md)、[`docs/timeline.md`](docs/timeline.md)
+- 设计文档：[`docs/flow.md`](docs/flow.md)、[`docs/audio_video_flow.md`](docs/audio_video_flow.md)、[`docs/export.md`](docs/export.md)、[`docs/coroutine_executor.md`](docs/coroutine_executor.md)、[`docs/stage.md`](docs/stage.md)、[`docs/timeline.md`](docs/timeline.md)
 - 问题盘点与演进记录：[`docs/known_issues.md`](docs/known_issues.md)
