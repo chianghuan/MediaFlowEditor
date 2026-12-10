@@ -25,7 +25,7 @@
 
 ### Requirement: 轨道标识与顺序
 
-每条轨道 MUST 声明稳定的 `id`、`kind`（`video` 或 `audio`）。`id` MUST 由生产端生成且跨读取保持不变，加载器 MUST NOT 用数组下标推导或覆盖 `id`。`tracks` 数组顺序 MUST 作为界面回显顺序原样保留，加载器 MUST NOT 排序或重排。草稿被再次序列化时 MUST 按原数组顺序与等价字段值写出，使读取、写回、再读取得到等价结果。每个片段 MUST 声明 `type`（`video` 或 `audio`）且与所属轨道类型一致。片段 MUST 通过 `asset` 引用 `assets` 中的素材 id。渲染层级 MUST 由片段 `layer` 决定，MUST NOT 由轨道数组顺序或 `id` 推导。
+每条轨道 MUST 声明稳定的 `id`、`kind`（`video` 或 `audio`）。`id` MUST 由生产端生成且跨读取保持不变，加载器 MUST NOT 用数组下标推导或覆盖 `id`。`tracks` 数组顺序 MUST 作为界面回显顺序原样保留，加载器 MUST NOT 排序或重排。草稿被再次序列化时 MUST 按原数组顺序与等价字段值写出，使读取、写回、再读取得到等价结果。每个片段 MUST 声明 `type`：视频轨允许 `video` 与 `image`（静态图片），音频轨允许 `audio`。静态图片片段无需提供 `source` 区间且默认静音不生成音频轨。片段 MUST 通过 `asset` 引用 `assets` 中的素材 id。渲染层级 MUST 由片段 `layer` 决定，MUST NOT 由轨道数组顺序或 `id` 推导。
 
 #### Scenario: 轨道顺序原样保留
 
@@ -135,7 +135,7 @@
 
 ### Requirement: 翻译为运行时产物
 
-加载 MUST 直接产出运行时产物，MUST NOT 引入与草稿重复的内存文档模型。毫秒 MUST 精确转换为纳秒（乘以 1,000,000）；`reverse` MUST 映射为反向播放并交换源区间起止；片段的活动窗口 MUST 等于 `[timeline.start, timeline.end)`。产物 MUST 包含素材与轨道映射及轨道显示顺序。翻译 MUST NOT 修改输入草稿。尚无音频管线的音频片段 MUST 被解析但不进入时间线，并记录警告。
+加载 MUST 直接产出运行时产物，MUST NOT 引入与草稿重复的内存文档模型。毫秒 MUST 精确转换为纳秒（乘以 1,000,000）；`reverse` MUST 映射为反向播放并交换源区间起止；片段的活动窗口 MUST 等于 `[timeline.start, timeline.end)`。产物 MUST 包含素材与轨道映射及轨道显示顺序。翻译 MUST NOT 修改输入草稿。视频片段（`type: "video"`）、静态图片片段（`type: "image"`）与音频片段（`type: "audio"`）均进入统一 `Timeline`；音频轨与视频伴随音频（`volume > 0`）由 `AudioFlow` 消费，静态图片片段标记 `is_image = true` 并由 `ImageSourceStage` 单次解码缓存纹理。
 
 #### Scenario: 倒放片段翻译
 
@@ -147,10 +147,10 @@
 - **WHEN** 片段 `timeline.start=1234` 毫秒
 - **THEN** 运行时时间线起点为 1,234,000,000 纳秒
 
-#### Scenario: 音频片段暂不进入时间线
+#### Scenario: 静态图片片段翻译
 
-- **WHEN** 草稿包含一条音频轨道及其片段
-- **THEN** 轨道与片段被解析并保留在映射中，时间线不新增对应片段，并产生警告
+- **WHEN** 视频轨包含 `type: "image"` 且仅指定 `timeline: {start: 500, end: 5500}`（无 `source`）
+- **THEN** 加载成功无告警，`is_image=true`、`volume=0`、活动窗口为 `[500ms, 5500ms)`
 
 ### Requirement: 渲染参数版本
 

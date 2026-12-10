@@ -1,12 +1,12 @@
 ## Purpose
 
-定义编辑器的总对象边界与播放器门面：宿主用一份 NLE 草稿和一个平台输出面即可完成播放，而无需了解执行器、解码链、合成与时钟推进的装配细节。
+定义编辑器的总对象边界与三大终身稳定控制门面（`player()` 实时播控、`exporter()` 离线导出、`grabber()` 抽帧截图）以及素材探测/单素材提取能力：宿主用一份 NLE 草稿即可完成预览、导出、抽帧与抽音，而无需了解执行器、解码链、合成与时钟推进的装配细节。
 
 ## Requirements
 
 ### Requirement: 编辑器初始化与草稿加载
 
-编辑器 MUST 通过一次性的环境配置创建，环境配置 MUST 包含资源根目录、宿主提供的资源打开能力与输出帧率。编辑器是草稿操作的主体：草稿内容 MUST 通过编辑器的加载入口以字符串形式提供，同一入口同时承担首次加载与后续更新。加载 MUST 遵循草稿模型的宽容语义：结构错误返回错误，语义异常降级并产生告警。加载成功后编辑器 MUST 持有画布尺寸、时间线、轨道显示顺序与渲染参数版本。加载失败 MUST NOT 破坏此前已加载的草稿。
+编辑器 MUST 通过一次性的环境配置创建，环境配置 MUST 包含资源根目录与宿主提供的资源打开能力（帧率由目标配置 `PlayerConfig` / `ExportVideoOptions` 以有理数 `RationalFps` 独立提供）。编辑器是草稿操作的主体：草稿内容 MUST 通过编辑器的加载入口以字符串形式提供，同一入口同时承担首次加载与后续更新。加载 MUST 遵循草稿模型的宽容语义：结构错误返回错误，语义异常降级并产生告警。加载成功后编辑器 MUST 持有画布尺寸、时间线、轨道显示顺序与渲染参数版本。加载失败 MUST NOT 破坏此前已加载的草稿。
 
 #### Scenario: 环境与内容分离
 
@@ -128,18 +128,32 @@
 - **WHEN** 仅修改片段变换并重新发布参数
 - **THEN** 正在播放的图不重建，后续帧使用新参数
 
-### Requirement: 音频接口占位
+### Requirement: 多目标门面、形态切换与轻量克隆
 
-播放器 MUST 提供音量与静音设置入口，并在音频管线尚未接入时接受调用、不返回错误、不产生音频输出。音频轨道仍按草稿模型只解析不渲染。
+编辑器 MUST 内置三个终身稳定控制门面：`player()`、`exporter()` 与 `grabber()`，其对象地址跨形态切换保持不变；处于非激活态时调用操作 MUST 返回 `not_ready`。编辑器 MUST 支持：
+1. **轻量克隆（`clone()`）**：复制草稿拓扑、渲染参数快照与 `BackendRegistry` 注册表，返回零重资源的独立编辑器实例，支持桌面端预览与后台导出/抽帧并发运行；
+2. **原位形态切换（`retarget_to_player` / `retarget_to_exporter` / `retarget_to_grabber`）**：在移动端等资源受限场景下复用已热的 Reader、Decoder 与 Compositor 图，离开 `player` 时自动记录 `playhead` 书签，切回 `player` 时自动恢复（含 `0ms` 游标复位）。
 
-#### Scenario: 静音设置不失败
+#### Scenario: 原位切换至 Grabber 后切回 Player 恢复播放头
 
-- **WHEN** 在音频管线接入前调用静音或设置音量
-- **THEN** 调用成功，播放行为与输出不变
+- **WHEN** 播放器停在 1500ms（或 0ms），执行 `retarget_to_grabber()` 抓取 4000ms 画面后再执行 `retarget_to_player()`
+- **THEN** 共享解码与读取资源被复用，切回播放器后播放头准确恢复至原书签时刻
+
+### Requirement: 离线导出与原子落盘
+
+`MediaFlowExporter` MUST 支持音视频 MP4/MOV 导出与纯音频 M4A/WAV 导出，支持自定义分辨率（`0×0` 沿用画布，单边为 `0` 等比推算偶数，双边非 `0` 按 `FillMode` 重采样）、`RationalFps` 与精确进度回调（自然完成 MUST 保证回调 `progress == 1.0`）。输出文件 MUST 先写入同目录 `.part` 临时文件，完成封装并关闭句柄后再经 `core/platform/atomic_file_*` 同卷原子替换目标文件。
+
+### Requirement: 时间线抽帧与网格拼图（MediaFlowGrabber）
+
+`MediaFlowGrabber` MUST 支持内存抓取（`BGRA8`）、单帧保存、批量保存与带时间码的网格拼图（Contact Sheet），支持 PNG（保留 Alpha）、JPEG、BMP 与原始平面 YUV420P 输出。尺寸解析 MUST 遵循：`0×0` 沿用草稿画布；宽为 `0` 高非 `0`（或反之）按画布宽高比 `aspect_fit` 推算另一边；双边非 `0` 按 `FillMode` 缩放；输出 YUV420P 时自动偶数对齐。
+
+### Requirement: 素材探测与单素材提取
+
+`probe_media` MUST 统一支持视频、纯音频与静态图片探测，返回 `MediaKind`、展示宽高（已应用旋转角 `rotation_cw`）、时长、`RationalFps`、透明通道与音频采样率/声道数。`extract_audio` MUST 仅订阅音频流跳过视频解码，支持裁剪并重采样输出 WAV（如 16kHz 单声道 PCM）或 M4A（AAC）。
 
 ### Requirement: 平台无关
 
-编辑器与播放器 MUST 属于平台无关层，MUST NOT 包含平台 SDK 头文件，MUST NOT 依赖平台相关的窗口、纹理或时间实现。平台差异 MUST 只通过输出面抽象体现，输出面的具体实现 MUST 位于平台层。
+编辑器与各门面 MUST 属于平台无关层，MUST NOT 包含平台 SDK 头文件（如 `<windows.h>`）或散落的 `#ifdef _WIN32` 宏。平台差异 MUST 只通过 `core/platform/`（CMake 按平台选编）、输出面抽象与 `BackendRegistry` 体现。
 
 #### Scenario: 核心库构建
 

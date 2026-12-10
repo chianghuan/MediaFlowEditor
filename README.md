@@ -10,20 +10,24 @@
 ## 现有功能
 
 - **声明式草稿与时间线**：支持 JSON 草稿加载、多轨视频/音频/静态图片编排、片段裁剪、变速、倒放、层级排序、平移/缩放变换（`transform` 附件）与离线容错。
+- **素材探测与单素材感知提取**：
+  - `probe_media` 统一探测视频、纯音频与静态图片（自动忽略音频内嵌封面，输出旋转角 `rotation_cw`、展示宽高、`RationalFps`、编码、透明通道与音频参数）；
+  - `extract_frame` / `extract_frames` / `extract_contact_sheet` 支持免草稿单素材抽帧与网格拼图；
+  - `extract_audio` 只订阅音频流跳过视频解码，快速提取为 **WAV（默认 16kHz 单声道 PCM 供 ASR/Whisper）** 或 **M4A（AAC）**，支持起止区间裁剪。
 - **视频解码与合成**：
   - 支持 FFmpeg 软解与 Apple VideoToolbox 硬件解码（经 `BackendRegistry` 能力插拔与自动回落）；
   - 支持长 GOP 倒放有界内存子窗口回退、正向追帧早丢与 B 帧重排；
   - CPU 侧多轨合成（支持 AVX2 / NEON SIMD 像素内核、per-pixel Alpha 透明叠加与 `FillMode` 画面适配）。
-- **静态图片支持**：
-  - 视频轨支持 `"type": "image"` 静态图片片段，通过 `ImageSourceStage` 单次解码并缓存纹理；
-  - 已接入 Windows WIC、Apple ImageIO 原生后端与 FFmpeg 软解兜底，支持 PNG（含透明通道）、JPEG（EXIF 方向）、WebP、BMP 及超大图等比降采样。
+- **静态图片与时间线抽帧截图（`MediaFlowGrabber`）**：
+  - 视频轨支持 `"type": "image"` 静态图片片段，通过 `ImageSourceStage` 单次解码并缓存纹理；已接入 Windows WIC、Apple ImageIO 原生后端与 FFmpeg 软解兜底；
+  - `editor.grabber()` 作为第三个终身稳定控制门面（与 `player()` / `exporter()` 并列），支持单帧内存抓取（`BGRA8`）、指定尺寸导出（`0×0` 沿用画布，单边为 `0` 按画布比例 `aspect_fit` 推算，双边非 `0` 按 `FillMode` 缩放）、**PNG / JPEG / BMP / 原始 YUV420P** 编码落盘、批量抽帧与带 5×7 点阵时间码的 **Contact Sheet 网格拼图**；支持 `clone()` 并发与 `retarget_to_grabber()` / `retarget_to_player()` 原位切换并自动恢复原 `playhead`。
 - **音频处理与 AV Sync**：
   - 独立 `AudioFlow` 混音管线，支持视频伴随音频与独立音轨同步变速/倒放、音量、静音与淡入/淡出；
   - Windows WASAPI / macOS CoreAudio 实时播放输出，音频硬件主时钟与墙钟平滑兜底。
-- **离线导出（MP4）**：
-  - 支持 H.264 / HEVC（软编已落地，预留硬编注册位）+ AAC / PCM 封装、码率/画质档位、有理帧率（`RationalFps`）、自定义导出分辨率与 `FillMode` 预编码重采样；
+- **离线导出（MP4 / M4A / WAV）**：
+  - 支持 H.264 / HEVC（软编已落地，预留硬编注册位）+ AAC / PCM 封装、纯音频 WAV（任意采样率/声道）与 M4A 导出、码率/画质档位、有理帧率（`RationalFps`）、自定义导出分辨率与 `FillMode` 预编码重采样；
   - 支持 `editor.clone()` 并行后台导出（不中断预览）与 `retarget_to_exporter()` / `retarget_to_player()` 移动端复用形态切换；
-  - 写入同目录 `.part` 临时文件并原子重命名，支持 `faststart` 与精确进度回调（自然完成保证 `1.0`）。
+  - 写入同目录 `.part` 临时文件并经 `core/platform/atomic_file_*` 原子重命名，支持 `faststart` 与精确进度回调（自然完成保证 `1.0`）。
 - **桌面开发预览壳**：支持 Windows 与 macOS 窗口实时预览、毫秒读秒叠层、键控播控及按 `E` 后台导出 MP4。
 
 ## TODO / 后续规划
@@ -45,7 +49,7 @@
 
 - **核心层无平台依赖**：`core/`、`hal/`、`draft/`、`pipeline/`、`editor/` 只依赖标准 C++20，不引入 Win32 / Metal / Cocoa / JNI / FFmpeg 头文件。
 - **平台代码独立目录**：
-  - [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 线程适配（Windows / Apple(macOS & iOS) / Linux / Stub）。
+  - [`src/mediaflow/core/platform/`](src/mediaflow/core/platform/) 与 [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 级原子文件落盘与线程命名适配（由 CMake 按平台分文件编译，业务源码零 `#ifdef`）。
   - [`src/mediaflow/platform/common/`](src/mediaflow/platform/common/)：跨平台公共渲染与测试源（CPU 渲染器、测试图卡）。
   - [`src/mediaflow/platform/windows/`](src/mediaflow/platform/windows/)：Windows 窗口、输出面、WASAPI 音频与 WIC 图片解码后端。
   - [`src/mediaflow/platform/apple/`](src/mediaflow/platform/apple/)：Apple 共享后端（macOS & iOS 复用：VideoToolbox 硬解、ImageIO 图片解码）。
@@ -92,7 +96,7 @@ MediaFlowEditor/
 │   ├── ffmpeg/                 # FFmpeg 容器读写、软编解码与重采样封装
 │   ├── draft/                  # JSON 草稿解析与时间线加载
 │   ├── pipeline/               # Demux、预取、解码、重排、色转、上传、合成、编码复用 Stage
-│   ├── editor/                 # MediaFlowEditor、MediaFlowPlayer、VideoFlow、AudioFlow
+│   ├── editor/                 # MediaFlowEditor、Player、Exporter、Grabber、Probe/Extract、Video/AudioFlow
 │   └── platform/               # 平台实现：common / windows / macos / ios / android
 ├── tests/                      # 单元测试与测试草稿/素材
 └── docs/                       # 设计文档与问题追踪（docs/known_issues.md）
