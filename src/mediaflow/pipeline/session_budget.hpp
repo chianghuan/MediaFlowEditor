@@ -21,10 +21,10 @@
 namespace mediaflow::pipeline {
 
 enum class SessionClass : std::uint8_t {
-  transition = 0,  // 跨轨叠加转场（最高）
-  playback = 1,    // 常规播放 / 导出解码
-  prewarm = 2,     // 可撤销预热
-  thumbnail = 3,   // 缩略图批处理（只吃剩余预算）
+  overlap_transition = 0,  // 交叠转场（同轨/跨轨双源并发解码，最高优先级）
+  playback = 1,            // 常规播放 / 导出解码
+  prewarm = 2,             // 可撤销预热
+  thumbnail = 3,           // 缩略图批处理（只吃剩余预算）
 };
 
 class DecodeSessionBudget {
@@ -76,8 +76,14 @@ class DecodeSessionBudget {
   // 取一个会话租约：
   // - 有空闲：直接成功；
   // - 已满且请求转场/播放：先撤销全部预热后再尝试；
-  // - 已满且请求预热/缩略图：返回 no_slot（由调用方降级或排队）。
-  core::Expected<Lease> acquire(SessionClass session_class);
+  //   若 allow_overshoot=true 且仍满，则允许必选实时会话（transition/playback）超发并如实记账
+  //   （确保 active 真实反映活跃数，阻止预热/缩略图在超载期继续进入）；
+  // - 已满且请求预热/缩略图：严格返回 no_slot（绝不超发）。
+  core::Expected<Lease> acquire(SessionClass session_class, bool allow_overshoot = false);
+
+  // 将已持有的有效低优先级租约（如 prewarm）原地升级为更高优先级（如 playback/transition），
+  // 避免先释放再重建带来的抖动浪费；升级后不再受 revoke_prewarmed() 影响。
+  bool promote(Lease& lease, SessionClass target) noexcept;
 
   // 撤销全部预热会话，返回实际撤销数；已撤销的租约之后析构不会二次归还。
   std::size_t revoke_prewarmed() noexcept;

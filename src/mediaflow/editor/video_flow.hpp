@@ -22,6 +22,7 @@
 #include "mediaflow/editor/epoch_barrier.hpp"
 #include "mediaflow/hal/renderer.hpp"
 #include "mediaflow/pipeline/scrub_planner.hpp"
+#include "mediaflow/pipeline/session_budget.hpp"
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::ffmpeg {
@@ -82,7 +83,8 @@ class VideoFlow final : public FlowEpochParticipant {
  public:
   // 渲染器与输出形态解耦构造：预览/导出共享前半段解码与合成链，末端 Sink 可原位热替换。
   VideoFlow(EditorRuntime& runtime, hal::IRenderer& renderer,
-            core::IFramePresenter* preview_presenter = nullptr);
+            core::IFramePresenter* preview_presenter = nullptr,
+            pipeline::SessionClass session_class = pipeline::SessionClass::playback);
   // 兼容既有单测与旧路径：从 VideoSurface 取用其渲染器并绑定预览呈现面。
   VideoFlow(EditorRuntime& runtime, VideoSurface& surface);
   ~VideoFlow() override;
@@ -139,6 +141,7 @@ class VideoFlow final : public FlowEpochParticipant {
   EditorRuntime& runtime_;
   hal::IRenderer& renderer_;
   core::IFramePresenter* preview_presenter_ = nullptr;
+  pipeline::SessionClass session_class_ = pipeline::SessionClass::playback;
   // 内容快照：编译期建链与运行期 barrier 定位都需要解析轨道时刻。
   PlayerContent content_snapshot_;
   // 必须先于 compiler_ 声明：阶段析构时需要读取源仍然存活。

@@ -58,8 +58,10 @@ bool trace_scrub_enabled() noexcept {
 
 VideoDecodeStage::VideoDecodeStage(std::string_view name, core::Executor& executor,
                                    std::unique_ptr<hal::IVideoDecoder> decoder,
-                                   DemuxStage& demux, VideoDecodeConfig config)
+                                   DemuxStage& demux, VideoDecodeConfig config,
+                                   DecodeSessionBudget::Lease session_lease)
     : core::VideoStage(name, executor),
+      session_lease_(std::move(session_lease)),
       decoder_(std::move(decoder)),
       demux_(demux),
       config_(config),

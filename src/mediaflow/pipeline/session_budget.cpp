@@ -3,6 +3,7 @@
 
 #include "mediaflow/pipeline/session_budget.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <mutex>
@@ -113,16 +114,16 @@ DecodeSessionBudget::Watermarks DecodeSessionBudget::watermarks() const noexcept
 }
 
 core::Expected<DecodeSessionBudget::Lease> DecodeSessionBudget::acquire(
-    SessionClass session_class) {
+    SessionClass session_class, bool allow_overshoot) {
   std::lock_guard<std::mutex> lock(state_->mutex);
 
-  const bool may_evict =
-      session_class == SessionClass::transition || session_class == SessionClass::playback;
+  const bool may_evict = session_class == SessionClass::overlap_transition ||
+                         session_class == SessionClass::playback;
   if (state_->active() >= state_->capacity && may_evict &&
       state_->counts[class_index(SessionClass::prewarm)] > 0) {
     revoke_prewarmed_locked(*state_);
   }
-  if (state_->active() >= state_->capacity) {
+  if (state_->active() >= state_->capacity && !(allow_overshoot && may_evict)) {
     return core::ErrorCode::no_slot;
   }
 
@@ -132,6 +133,37 @@ core::Expected<DecodeSessionBudget::Lease> DecodeSessionBudget::acquire(
     state_->prewarm_tokens.push_back(token);
   }
   return Lease(state_, std::move(token));
+}
+
+bool DecodeSessionBudget::promote(Lease& lease, SessionClass target) noexcept {
+  if (!lease.token_ || lease.state_ != state_) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(state_->mutex);
+  if (!lease.token_->active.load(std::memory_order_acquire)) {
+    return false;
+  }
+  const SessionClass current = lease.token_->session_class;
+  if (class_index(target) >= class_index(current)) {
+    return false;
+  }
+  std::size_t& old_count = state_->counts[class_index(current)];
+  if (old_count > 0) {
+    --old_count;
+  }
+  ++state_->counts[class_index(target)];
+  lease.token_->session_class = target;
+  if (current == SessionClass::prewarm) {
+    Token* raw = lease.token_.get();
+    auto& tokens = state_->prewarm_tokens;
+    tokens.erase(std::remove_if(tokens.begin(), tokens.end(),
+                                [raw](const std::weak_ptr<Token>& weak) {
+                                  const std::shared_ptr<Token> locked = weak.lock();
+                                  return !locked || locked.get() == raw;
+                                }),
+                 tokens.end());
+  }
+  return true;
 }
 
 std::size_t DecodeSessionBudget::revoke_prewarmed() noexcept {

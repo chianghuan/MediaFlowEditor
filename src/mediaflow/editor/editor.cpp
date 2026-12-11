@@ -143,7 +143,14 @@ MediaFlowEditor::MediaFlowEditor(EditorConfig config)
       renderer_proxy_(std::make_shared<RendererProxy>()),
       player_(std::unique_ptr<MediaFlowPlayer>(new MediaFlowPlayer())),
       exporter_(std::unique_ptr<MediaFlowExporter>(new MediaFlowExporter())),
-      grabber_(std::unique_ptr<MediaFlowGrabber>(new MediaFlowGrabber())) {}
+      grabber_(std::unique_ptr<MediaFlowGrabber>(new MediaFlowGrabber())) {
+  if (config_.shared_decode_budget != nullptr) {
+    runtime_->decode_budget = config_.shared_decode_budget;
+  } else {
+    runtime_->decode_budget =
+        std::make_shared<pipeline::DecodeSessionBudget>(config_.decode_session_budget);
+  }
+}
 
 Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::create(EditorConfig config) {
   if (config.asset_opener == nullptr) {
@@ -162,6 +169,7 @@ Expected<std::unique_ptr<MediaFlowEditor>> MediaFlowEditor::clone() const {
   copy->track_order_ = track_order_;
   copy->loaded_ = loaded_;
   copy->runtime_->metrics = runtime_->metrics;
+  copy->runtime_->decode_budget = runtime_->decode_budget;
   runtime_->backends.copy_to(copy->runtime_->backends);
   if (core::EffectParamsVersion::Snapshot snap = runtime_->params.acquire()) {
     auto cloned_params = std::make_shared<core::EffectParams>(*snap);
@@ -235,6 +243,19 @@ core::BackendRegistry& MediaFlowEditor::backends() noexcept { return runtime_->b
 
 const core::BackendRegistry& MediaFlowEditor::backends() const noexcept {
   return runtime_->backends;
+}
+
+pipeline::DecodeSessionBudget::Watermarks MediaFlowEditor::decode_session_watermarks()
+    const noexcept {
+  if (runtime_->decode_budget == nullptr) {
+    return {};
+  }
+  return runtime_->decode_budget->watermarks();
+}
+
+std::shared_ptr<pipeline::DecodeSessionBudget> MediaFlowEditor::decode_session_budget()
+    const noexcept {
+  return runtime_->decode_budget;
 }
 
 Status MediaFlowEditor::ensure_shared_graph(VideoSurface* surface, bool need_audio) {

@@ -33,6 +33,7 @@
 #include "mediaflow/pipeline/demux_stage.hpp"
 #include "mediaflow/pipeline/frame_reorder.hpp"
 #include "mediaflow/pipeline/scrub_planner.hpp"
+#include "mediaflow/pipeline/session_budget.hpp"
 
 namespace mediaflow::pipeline {
 
@@ -65,7 +66,7 @@ class VideoDecodeStage final : public core::VideoStage {
  public:
   VideoDecodeStage(std::string_view name, core::Executor& executor,
                    std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
-                   VideoDecodeConfig config);
+                   VideoDecodeConfig config, DecodeSessionBudget::Lease session_lease = {});
   ~VideoDecodeStage() override = default;
 
   VideoDecodeStage(const VideoDecodeStage&) = delete;
@@ -86,6 +87,9 @@ class VideoDecodeStage final : public core::VideoStage {
  private:
   void publish_cursor() noexcept;
 
+  // 声明顺序：session_lease_ 先于 decoder_ 构造、晚于 decoder_ 析构，
+  // 确保先释放底层硬解/软解资源，再归还解码会话预算名额。
+  DecodeSessionBudget::Lease session_lease_;
   std::unique_ptr<hal::IVideoDecoder> decoder_;
   DemuxStage& demux_;
   VideoDecodeConfig config_;

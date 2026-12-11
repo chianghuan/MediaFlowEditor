@@ -326,10 +326,12 @@ bool can_continue_sequentially(TrackRuntime& state, const core::ClipRequest& req
 }  // namespace
 
 VideoFlow::VideoFlow(EditorRuntime& runtime, hal::IRenderer& renderer,
-                     core::IFramePresenter* preview_presenter)
+                     core::IFramePresenter* preview_presenter,
+                     pipeline::SessionClass session_class)
     : runtime_(runtime),
       renderer_(renderer),
       preview_presenter_(preview_presenter),
+      session_class_(session_class),
       compiler_(std::make_unique<core::VideoFlowCompiler>(
           [this](core::VideoFlowBuilder& builder, core::TrackId track) -> core::VideoStage* {
             return create_chain(builder, track);
@@ -786,6 +788,21 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
     return nullptr;
   }
 
+  // 先申请解码会话预算租约（playback/transition 必发：先抢占预热，仍满则超发并如实记账；
+  // prewarm/thumbnail 严格受预算封顶）。租约交由 VideoDecodeStage RAII 持有，
+  // 随删轨重编译或停播拆图自动归还。
+  pipeline::DecodeSessionBudget::Lease session_lease;
+  if (runtime_.decode_budget != nullptr) {
+    const bool allow_overshoot = session_class_ == pipeline::SessionClass::playback ||
+                                 session_class_ == pipeline::SessionClass::overlap_transition;
+    core::Expected<pipeline::DecodeSessionBudget::Lease> acquired =
+        runtime_.decode_budget->acquire(session_class_, allow_overshoot);
+    if (!acquired) {
+      return nullptr;
+    }
+    session_lease = std::move(acquired.value());
+  }
+
   TrackRuntime& state = tracks_[track];
   if (state.reader == nullptr) {
     if (const Status prepared = prepare_track(state, track, clip->source, source->second);
@@ -863,7 +880,8 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
     track_decoder = std::make_unique<ffmpeg::FFmpegSoftVideoDecoder>();
   }
   auto& decode = builder.add_stage<pipeline::VideoDecodeStage>(
-      name + ".decode", decode_executor, std::move(track_decoder), demux, std::move(decode_config));
+      name + ".decode", decode_executor, std::move(track_decoder), demux, std::move(decode_config),
+      std::move(session_lease));
   state.decode = &decode;
   state.continued_epoch = 0;
 

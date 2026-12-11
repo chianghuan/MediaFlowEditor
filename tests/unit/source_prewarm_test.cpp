@@ -201,3 +201,111 @@ TEST(SourcePrewarm, CancelClosesSessionsAndReleasesBudget) {
   EXPECT_EQ(log.counters[0]->close_calls, 1);
   EXPECT_EQ(budget.watermarks().prewarmed, 0u);
 }
+
+TEST(DecodeSessionBudget, MandatoryOvershootEvictsPrewarmAndAccountsTruthfully) {
+  DecodeSessionBudget budget(2);
+  const auto prewarm = budget.acquire(SessionClass::prewarm);
+  ASSERT_TRUE(prewarm.has_value());
+
+  auto p1 = budget.acquire(SessionClass::playback, /*allow_overshoot=*/true);
+  auto p2 = budget.acquire(SessionClass::playback, /*allow_overshoot=*/true);
+  ASSERT_TRUE(p1.has_value() && p2.has_value());
+  EXPECT_FALSE(prewarm.value().valid());
+  EXPECT_EQ(budget.watermarks().prewarmed, 0u);
+  EXPECT_EQ(budget.watermarks().active, 2u);
+
+  // 超预算时，必选 playback / transition 仍允许超发并如实记账；prewarm / thumbnail 严格封顶。
+  auto p3 = budget.acquire(SessionClass::playback, /*allow_overshoot=*/true);
+  auto t1 = budget.acquire(SessionClass::overlap_transition, /*allow_overshoot=*/true);
+  ASSERT_TRUE(p3.has_value() && t1.has_value());
+  EXPECT_EQ(budget.watermarks().active, 4u);
+  EXPECT_EQ(budget.watermarks().budget, 2u);
+
+  const auto blocked_prewarm = budget.acquire(SessionClass::prewarm, /*allow_overshoot=*/true);
+  EXPECT_FALSE(blocked_prewarm.has_value());
+  EXPECT_EQ(blocked_prewarm.error(), core::ErrorCode::no_slot);
+
+  const auto blocked_thumb = budget.acquire(SessionClass::thumbnail, /*allow_overshoot=*/true);
+  EXPECT_FALSE(blocked_thumb.has_value());
+  EXPECT_EQ(blocked_thumb.error(), core::ErrorCode::no_slot);
+
+  // 释放 1 路后仍有 3 >= 2，prewarm 仍不可进入。
+  t1.value().release();
+  EXPECT_EQ(budget.watermarks().active, 3u);
+  EXPECT_FALSE(budget.acquire(SessionClass::prewarm).has_value());
+
+  // 降回预算以下后恢复可用。
+  p3.value().release();
+  p2.value().release();
+  EXPECT_EQ(budget.watermarks().active, 1u);
+  EXPECT_TRUE(budget.acquire(SessionClass::prewarm).has_value());
+}
+
+TEST(DecodeSessionBudget, PromotesPrewarmInPlaceAndProtectsFromEviction) {
+  DecodeSessionBudget budget(2);
+  auto prewarm = budget.acquire(SessionClass::prewarm);
+  ASSERT_TRUE(prewarm.has_value());
+  EXPECT_EQ(budget.watermarks().prewarmed, 1u);
+  EXPECT_EQ(budget.watermarks().active, 1u);
+
+  // 原地升级为 transition：不释放重建、不被后续 revoke_prewarmed 踢掉。
+  ASSERT_TRUE(budget.promote(prewarm.value(), SessionClass::overlap_transition));
+  EXPECT_EQ(prewarm.value().session_class(), SessionClass::overlap_transition);
+  EXPECT_EQ(budget.watermarks().prewarmed, 0u);
+  EXPECT_EQ(budget.watermarks().active, 1u);
+
+  EXPECT_EQ(budget.revoke_prewarmed(), 0u);
+  EXPECT_TRUE(prewarm.value().valid());
+  EXPECT_EQ(budget.watermarks().active, 1u);
+
+  // 不可降级或同级升级。
+  EXPECT_FALSE(budget.promote(prewarm.value(), SessionClass::playback));
+  EXPECT_FALSE(budget.promote(prewarm.value(), SessionClass::overlap_transition));
+
+  prewarm.value().release();
+  EXPECT_EQ(budget.watermarks().active, 0u);
+}
+
+TEST(SourcePrewarm, SupportsReverseDirectionLookaheadAndFartherEviction) {
+  DecodeSessionBudget budget(1);
+  SessionLog log;
+  SourcePrewarmController controller(budget, log.factory(), ms(1000));
+
+  // 反向播放/拖动（now=5000ms, dir=-1）：boundary > now 已过不预热；boundary <= now 在窗口内预热。
+  PrewarmRequest past = request(5500, 5000);
+  past.direction = -1;
+  EXPECT_EQ(controller.prewarm(past).achieved, PrewarmLevel::none);
+
+  PrewarmRequest farther_back = request(4200, 5000);
+  farther_back.direction = -1;
+  ASSERT_EQ(controller.prewarm(farther_back).achieved, PrewarmLevel::decoder);
+
+  // 更近的反向边界（4800ms）踢掉更远的反向边界（4200ms）。
+  PrewarmRequest nearer_back = request(4800, 5000);
+  nearer_back.direction = -1;
+  const auto outcome = controller.prewarm(nearer_back);
+  EXPECT_EQ(outcome.achieved, PrewarmLevel::decoder);
+  EXPECT_TRUE(outcome.revoked_other);
+  EXPECT_EQ(controller.level_at(ms(4200)), PrewarmLevel::none);
+  EXPECT_EQ(controller.level_at(ms(4800)), PrewarmLevel::decoder);
+}
+
+TEST(SourcePrewarm, TransitionPairOvershootsByDefaultWhenBudgetFull) {
+  DecodeSessionBudget budget(2);
+  SessionLog log;
+  SourcePrewarmController controller(budget, log.factory(), ms(5000));
+
+  auto p1 = budget.acquire(SessionClass::playback);
+  auto p2 = budget.acquire(SessionClass::playback);
+  ASSERT_TRUE(p1.has_value() && p2.has_value());
+
+  // 严格模式下拿不满 2 路会回滚；默认必发模式下超发 2 路且真实记账。
+  EXPECT_TRUE(controller.reserve_transition_pair(/*allow_overshoot=*/false).empty());
+  EXPECT_EQ(budget.watermarks().active, 2u);
+
+  auto pair = controller.reserve_transition_pair();
+  ASSERT_EQ(pair.size(), 2u);
+  EXPECT_EQ(budget.watermarks().active, 4u);
+  pair.clear();
+  EXPECT_EQ(budget.watermarks().active, 2u);
+}

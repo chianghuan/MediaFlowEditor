@@ -20,6 +20,7 @@
 #include "mediaflow/core/runtime/effect_params.hpp"
 #include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/core/trace/metrics.hpp"
+#include "mediaflow/pipeline/session_budget.hpp"
 
 namespace mediaflow::editor {
 
@@ -83,6 +84,10 @@ struct EditorRuntime {
   core::BackendRegistry backends;
   // 宿主注入可观测性采集器；VideoFlow::compile 时透传到 Flow。
   core::Metrics* metrics = nullptr;
+  // 全局解码会话预算（默认 12 路，clone() 共享同一实例）：
+  // playback / transition 必发（先抢占 prewarm，仍满则超发记账）；prewarm / thumbnail 严格封顶。
+  std::shared_ptr<pipeline::DecodeSessionBudget> decode_budget =
+      std::make_shared<pipeline::DecodeSessionBudget>(12);
 
   // 声明在 pool 之后：析构时先销毁各轨 strand，再销毁底层线程池。
   std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>

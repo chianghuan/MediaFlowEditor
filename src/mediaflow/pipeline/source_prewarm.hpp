@@ -47,6 +47,8 @@ struct PrewarmRequest {
   // 当前播放位置，用于 lookahead 窗口判断。
   std::chrono::nanoseconds now{0};
   PrewarmLevel level = PrewarmLevel::decoder;
+  // 播放/拖动方向：>= 0 表示正向（预热 boundary >= now），< 0 表示反向（预热 boundary <= now）。
+  int direction = 1;
 };
 
 struct PrewarmOutcome {
@@ -78,9 +80,9 @@ class SourcePrewarmController {
   PrewarmLevel level_at(std::chrono::nanoseconds boundary);
   std::size_t count();
 
-  // 为一条处于跨轨叠加转场的轨道预留两路会话（最高优先级）。
-  // 不足两路时全部归还并返回空，转场退化为边界处正常切换。
-  std::vector<DecodeSessionBudget::Lease> reserve_transition_pair();
+  // 为一条处于交叠转场的轨道预留两路会话（最高优先级，默认允许超发以确保转场必达）。
+  // 当 allow_overshoot=false 且不足两路时全部归还并返回空。
+  std::vector<DecodeSessionBudget::Lease> reserve_transition_pair(bool allow_overshoot = true);
 
  private:
   struct Entry {
@@ -98,8 +100,8 @@ class SourcePrewarmController {
     DecodeSessionBudget::Lease lease;
   };
 
-  // 撤销所有比 boundary 更远的预热；返回是否发生过撤销。
-  bool revoke_farther(std::chrono::nanoseconds boundary);
+  // 撤销所有沿当前运动方向比 boundary 更远的预热；返回是否发生过撤销。
+  bool revoke_farther(std::chrono::nanoseconds boundary, int direction);
 
   // 预算侧撤销预热后，租约失效但控制器尚不知情；查询/再预热前回收这些条目。
   void prune_revoked();

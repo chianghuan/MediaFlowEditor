@@ -34,11 +34,14 @@ PrewarmOutcome SourcePrewarmController::prewarm(const PrewarmRequest& request) {
   if (request.level == PrewarmLevel::none) {
     return outcome;
   }
-  if (request.boundary < request.now) {
+  const int dir = request.direction < 0 ? -1 : 1;
+  const std::chrono::nanoseconds signed_dist =
+      dir > 0 ? (request.boundary - request.now) : (request.now - request.boundary);
+  if (signed_dist < std::chrono::nanoseconds::zero()) {
     // 边界已过：走正常切换，不做投机预热。
     return outcome;
   }
-  if (request.boundary - request.now > lookahead_window_) {
+  if (signed_dist > lookahead_window_) {
     // 只预热 lookahead 窗口内最近的边界。
     return outcome;
   }
@@ -70,8 +73,8 @@ PrewarmOutcome SourcePrewarmController::prewarm(const PrewarmRequest& request) {
     core::Expected<DecodeSessionBudget::Lease> acquired =
         budget_.acquire(SessionClass::prewarm);
     if (!acquired) {
-      // 预算不足：先撤销更远的预热，但不能挤占更近的边界。
-      outcome.revoked_other = revoke_farther(request.boundary);
+      // 预算不足：先撤销沿当前方向更远的预热，但不能挤占更近的边界。
+      outcome.revoked_other = revoke_farther(request.boundary, dir);
       acquired = budget_.acquire(SessionClass::prewarm);
     }
     if (acquired) {
@@ -121,12 +124,13 @@ void SourcePrewarmController::prune_revoked() {
   }
 }
 
-std::vector<DecodeSessionBudget::Lease> SourcePrewarmController::reserve_transition_pair() {
+std::vector<DecodeSessionBudget::Lease> SourcePrewarmController::reserve_transition_pair(
+    bool allow_overshoot) {
   std::vector<DecodeSessionBudget::Lease> leases;
   leases.reserve(2);
   for (int index = 0; index < 2; ++index) {
     core::Expected<DecodeSessionBudget::Lease> lease =
-        budget_.acquire(SessionClass::transition);
+        budget_.acquire(SessionClass::overlap_transition, allow_overshoot);
     if (!lease) {
       // 不足两路：已获取的会话立即归还，转场降级为边界处正常切换。
       leases.clear();
@@ -137,14 +141,22 @@ std::vector<DecodeSessionBudget::Lease> SourcePrewarmController::reserve_transit
   return leases;
 }
 
-bool SourcePrewarmController::revoke_farther(std::chrono::nanoseconds boundary) {
+bool SourcePrewarmController::revoke_farther(std::chrono::nanoseconds boundary, int direction) {
   bool revoked = false;
   while (!entries_.empty()) {
-    auto farthest = std::prev(entries_.end());
-    if (farthest->first <= boundary) {
-      break;
+    if (direction >= 0) {
+      auto farthest = std::prev(entries_.end());
+      if (farthest->first <= boundary) {
+        break;
+      }
+      entries_.erase(farthest);
+    } else {
+      auto farthest = entries_.begin();
+      if (farthest->first >= boundary) {
+        break;
+      }
+      entries_.erase(farthest);
     }
-    entries_.erase(farthest);
     revoked = true;
   }
   return revoked;

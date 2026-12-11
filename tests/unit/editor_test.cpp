@@ -1251,3 +1251,68 @@ TEST(EditorPlayer, Draft12BackwardScrub4To6sIsMonotonic) {
   }
   ASSERT_TRUE(editor.detach_surface().ok());
 }
+
+TEST(EditorPlayer, DecodeSessionBudgetTracksTracksReclaimsOnDeleteAndOvershoots) {
+  const std::filesystem::path video_path =
+      std::filesystem::path(MEDIAFLOW_SOURCE_DIR) / "tests/data/media/sample-720p-10s.mp4";
+  if (!std::filesystem::exists(video_path)) {
+    return;
+  }
+
+  class RealFileOpener final : public AssetOpener {
+   public:
+    Expected<SourceId> open(std::string_view, std::string_view path) override {
+      if (!std::filesystem::exists(std::filesystem::path(path))) {
+        return ErrorCode::container_open_failed;
+      }
+      return SourceId{++next_};
+    }
+
+   private:
+    std::uint64_t next_ = 0;
+  };
+
+  RealFileOpener opener;
+  EditorConfig cfg;
+  cfg.resource_root = video_path.parent_path().string();
+  cfg.asset_opener = &opener;
+  cfg.decode_session_budget = 1;
+
+  auto created = MediaFlowEditor::create(cfg);
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  auto budget = editor.decode_session_budget();
+  ASSERT_TRUE(budget != nullptr);
+  EXPECT_EQ(editor.decode_session_watermarks().budget, std::size_t{1});
+
+  // clone() 必须共享同一份 DecodeSessionBudget 实例。
+  auto cloned = editor.clone();
+  ASSERT_TRUE(cloned.has_value());
+  EXPECT_EQ(cloned.value()->decode_session_budget().get(), budget.get());
+
+  // 先放一个 prewarm 占满 1 路预算；2 轨视频建图时应踢掉 prewarm 并超发记账为 active=2。
+  auto prewarm = budget->acquire(mediaflow::pipeline::SessionClass::prewarm);
+  ASSERT_TRUE(prewarm.has_value());
+  EXPECT_EQ(editor.decode_session_watermarks().prewarmed, std::size_t{1});
+
+  const std::string two_tracks = two_track_draft(video_path.filename().string(), 1000);
+  const std::string one_track = media_draft(video_path.filename().string(), 1000);
+  ASSERT_TRUE(editor.load(two_tracks).ok());
+
+  FakeSurface surface;
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  EXPECT_FALSE(prewarm.value().valid());
+  EXPECT_EQ(editor.decode_session_watermarks().prewarmed, std::size_t{0});
+  EXPECT_EQ(editor.decode_session_watermarks().active, std::size_t{2});
+  // 超载期间新的 prewarm / thumbnail 严格受阻。
+  EXPECT_FALSE(budget->acquire(mediaflow::pipeline::SessionClass::prewarm).has_value());
+  EXPECT_FALSE(budget->acquire(mediaflow::pipeline::SessionClass::thumbnail).has_value());
+
+  // 增量删掉 1 条视频轨：被删轨的 Lease 立即 RAII 归还，active 从 2 降到 1。
+  ASSERT_TRUE(editor.load(one_track).ok());
+  EXPECT_EQ(editor.decode_session_watermarks().active, std::size_t{1});
+
+  // 彻底释放资源后归零。
+  ASSERT_TRUE(editor.release_resources().ok());
+  EXPECT_EQ(editor.decode_session_watermarks().active, std::size_t{0});
+}
