@@ -7,6 +7,8 @@
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 
@@ -42,6 +44,14 @@ bool outside_clip(const core::ClipRequest& request, std::chrono::nanoseconds sou
     return source_ts > request.source_in || source_ts <= request.source_out;
   }
   return source_ts < request.source_in || source_ts >= request.source_out;
+}
+
+bool trace_scrub_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* env = std::getenv("MEDIAFLOW_TRACE_SCRUB");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  return enabled;
 }
 
 }  // namespace
@@ -246,6 +256,15 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         }
         co_return VideoResult::failed(StageError::execution_failed);
       }
+      if (trace_scrub_enabled() && token.scrub.active) {
+        std::fprintf(stderr,
+                     "[scrub-decode] epoch=%llu target_tl=%.3fs target_src=%.3fs mode=KEYFRAME "
+                     "decoded_pts=%.3fs\n",
+                     static_cast<unsigned long long>(token.context.epoch),
+                     static_cast<double>(token.timeline_ts.count()) / 1e9,
+                     static_cast<double>(source_ts.count()) / 1e9,
+                     static_cast<double>(decoded.value().pts.count()) / 1e9);
+      }
       co_return VideoResult::success(std::move(decoded.value().frame));
     }
     co_return VideoResult::missing();
@@ -268,6 +287,15 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       if (std::optional<hal::DecodedFrame> best =
               reorder_.take_for(source_ts, kSelectionTolerance, direction, hold, /*force=*/true)) {
         gop_seek_armed_ = true;
+        if (trace_scrub_enabled() && token.scrub.active) {
+          std::fprintf(stderr,
+                       "[scrub-decode] epoch=%llu target_tl=%.3fs target_src=%.3fs mode=BUDGET "
+                       "decoded_pts=%.3fs decoded=%zu\n",
+                       static_cast<unsigned long long>(token.context.epoch),
+                       static_cast<double>(token.timeline_ts.count()) / 1e9,
+                       static_cast<double>(source_ts.count()) / 1e9,
+                       static_cast<double>(best->pts.count()) / 1e9, decoded_in_token);
+        }
         co_return VideoResult::success(std::move(best->frame));
       }
     }
@@ -290,6 +318,15 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
             reorder_.take_for(source_ts, kSelectionTolerance, direction, hold,
                               demux_exhausted_ || probes >= kReorderProbeLimit)) {
       gop_seek_armed_ = true;
+      if (trace_scrub_enabled() && token.scrub.active) {
+        std::fprintf(stderr,
+                     "[scrub-decode] epoch=%llu target_tl=%.3fs target_src=%.3fs mode=EXACT "
+                     "decoded_pts=%.3fs decoded=%zu probes=%zu\n",
+                     static_cast<unsigned long long>(token.context.epoch),
+                     static_cast<double>(token.timeline_ts.count()) / 1e9,
+                     static_cast<double>(source_ts.count()) / 1e9,
+                     static_cast<double>(frame->pts.count()) / 1e9, decoded_in_token, probes);
+      }
       co_return VideoResult::success(std::move(frame->frame));
     }
 
@@ -475,6 +512,14 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     // 本拍又前进了一个包：探测预算用于确认目标帧确实不会再来。
     ++probes;
   }
+}
+
+bool trace_scrub_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* env = std::getenv("MEDIAFLOW_TRACE_SCRUB");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  return enabled;
 }
 
 }  // namespace mediaflow::pipeline

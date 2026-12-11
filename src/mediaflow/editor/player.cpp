@@ -9,6 +9,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -72,6 +74,19 @@ struct PlayerCommand {
   bool done = false;
 };
 
+struct ScrubSample {
+  std::chrono::steady_clock::time_point at{};
+  std::chrono::nanoseconds position{0};
+};
+
+bool trace_scrub_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* env = std::getenv("MEDIAFLOW_TRACE_SCRUB");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  return enabled;
+}
+
 // 驱动线程控制通道：由 Impl 独占强引用，PlayerSession 仅持 weak_ptr。
 // 当停机排空超时并将 Session 移交后台回收时，Impl 析构使 weak_ptr 失效，
 // 仍在途的协程结束时不会触碰已销毁的驱动锁与命令队列。
@@ -84,6 +99,7 @@ struct ControlChannel {
   bool scrub_pending = false;
   std::chrono::nanoseconds scrub_target{0};
   ScrubOptions scrub_options{};
+  std::deque<ScrubSample> scrub_history;
 
   void request_refill() noexcept {
     {
@@ -423,9 +439,19 @@ class MediaFlowPlayer::Impl {
       if (control_->quit) {
         return core::ErrorCode::shutting_down;
       }
+      const Clock::time_point sample_now = Clock::now();
       control_->scrub_pending = true;
       control_->scrub_target = clamped;
       control_->scrub_options = options;
+      control_->scrub_history.push_back(ScrubSample{sample_now, clamped});
+      // 保留最近 ~150ms 的真实 UI 采样窗口，用于独立于解码耗时稳定估算拖动速度。
+      while (control_->scrub_history.size() > 2 &&
+             (sample_now - control_->scrub_history[1].at) > std::chrono::milliseconds(150)) {
+        control_->scrub_history.pop_front();
+      }
+      if (control_->scrub_history.size() > 64) {
+        control_->scrub_history.pop_front();
+      }
     }
     control_->signal.notify_all();
     return {};
@@ -613,6 +639,9 @@ class MediaFlowPlayer::Impl {
       bool run_scrub = false;
       std::chrono::nanoseconds scrub_target{0};
       ScrubOptions scrub_options{};
+      double ui_velocity = 0.0;
+      std::chrono::nanoseconds ui_window_span{0};
+      std::chrono::nanoseconds ui_window_dt{0};
       {
         std::unique_lock<std::mutex> lock(control_->mutex);
         if (control_->commands.empty() && control_->quit) {
@@ -625,6 +654,17 @@ class MediaFlowPlayer::Impl {
           run_scrub = true;
           scrub_target = control_->scrub_target;
           scrub_options = control_->scrub_options;
+          if (control_->scrub_history.size() >= 2) {
+            const ScrubSample& first = control_->scrub_history.front();
+            const ScrubSample& last = control_->scrub_history.back();
+            ui_window_dt = std::chrono::duration_cast<std::chrono::nanoseconds>(last.at - first.at);
+            ui_window_span = last.position >= first.position ? (last.position - first.position)
+                                                             : (first.position - last.position);
+            if (ui_window_dt >= std::chrono::milliseconds(40)) {
+              ui_velocity = static_cast<double>(ui_window_span.count()) /
+                            static_cast<double>(ui_window_dt.count());
+            }
+          }
           control_->scrub_pending = false;
         } else if (!playing_) {
           control_->signal.wait(lock);
@@ -643,7 +683,8 @@ class MediaFlowPlayer::Impl {
       if (command) {
         execute(*command);
       } else if (run_scrub) {
-        static_cast<void>(do_scrub_step(scrub_target, scrub_options));
+        static_cast<void>(
+            do_scrub_step(scrub_target, scrub_options, ui_velocity, ui_window_span, ui_window_dt));
         publish();
       } else {
         tick();
@@ -864,9 +905,10 @@ class MediaFlowPlayer::Impl {
 
   void clear_scrub_state() noexcept {
     scrubbing_ = false;
-    has_scrub_timestamp_ = false;
+    scrub_in_keyframe_mode_ = false;
     std::lock_guard<std::mutex> lock(control_->mutex);
     control_->scrub_pending = false;
+    control_->scrub_history.clear();
   }
 
   Status do_play() {
@@ -1011,6 +1053,7 @@ class MediaFlowPlayer::Impl {
     {
       std::lock_guard<std::mutex> lock(control_->mutex);
       control_->scrub_pending = false;
+      control_->scrub_history.clear();
     }
     if (!scrubbing_) {
       const Clock::time_point now = Clock::now();
@@ -1033,13 +1076,16 @@ class MediaFlowPlayer::Impl {
         }
       }
       last_scrub_target_ = clamped;
-      has_scrub_timestamp_ = false;
+      scrub_in_keyframe_mode_ = false;
+      scrub_keyframe_entered_at_ = now;
       scrubbing_ = true;
     }
     return {};
   }
 
-  Status do_scrub_step(std::chrono::nanoseconds position, ScrubOptions options) {
+  Status do_scrub_step(std::chrono::nanoseconds position, ScrubOptions options, double ui_velocity,
+                       std::chrono::nanoseconds ui_window_span,
+                       std::chrono::nanoseconds ui_window_dt) {
     if (content_.duration <= std::chrono::nanoseconds::zero()) {
       return core::ErrorCode::not_ready;
     }
@@ -1051,20 +1097,45 @@ class MediaFlowPlayer::Impl {
     core::SeekAccuracy accuracy = core::SeekAccuracy::exact;
     if (options.accuracy == ScrubAccuracy::keyframe) {
       accuracy = core::SeekAccuracy::keyframe;
+      if (!scrub_in_keyframe_mode_) {
+        scrub_in_keyframe_mode_ = true;
+        scrub_keyframe_entered_at_ = now;
+      }
     } else if (options.accuracy == ScrubAccuracy::exact) {
       accuracy = core::SeekAccuracy::exact;
+      scrub_in_keyframe_mode_ = false;
     } else {
-      // auto_velocity：大跨度（> 500ms）或快速甩动（> 4x 实时）切关键帧粗定位，慢拖保持精确顺序续解。
-      const std::chrono::nanoseconds delta =
-          target >= last_scrub_target_ ? (target - last_scrub_target_) : (last_scrub_target_ - target);
-      bool fast_drag = delta > std::chrono::milliseconds(500);
-      if (!fast_drag && has_scrub_timestamp_) {
-        const std::int64_t elapsed_ns = std::max<std::int64_t>(
-            16'000'000, std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_scrub_at_).count());
-        const double velocity = static_cast<double>(delta.count()) / static_cast<double>(elapsed_ns);
-        fast_drag = velocity > 4.0;
+      // auto_velocity：基于最近 150ms 的真实 UI 滑动窗口速度 + 迟滞 + 最小驻留时长（150ms），
+      // 彻底解耦 GPU/CPU 单步耗时差异，避免短间隔 16ms 钳制造成 exact ↔ keyframe 往复抖动。
+      if (!scrub_in_keyframe_mode_) {
+        const bool fast_fling = ui_window_dt >= std::chrono::milliseconds(60) &&
+                                ui_window_span > std::chrono::milliseconds(600) &&
+                                ui_velocity > 8.0;
+        if (fast_fling) {
+          scrub_in_keyframe_mode_ = true;
+          scrub_keyframe_entered_at_ = now;
+        }
+      } else {
+        const bool dwelled_enough =
+            (now - scrub_keyframe_entered_at_) >= std::chrono::milliseconds(150);
+        if (dwelled_enough && ui_velocity < 2.5 &&
+            ui_window_span <= std::chrono::milliseconds(300)) {
+          scrub_in_keyframe_mode_ = false;
+        }
       }
-      accuracy = fast_drag ? core::SeekAccuracy::keyframe : core::SeekAccuracy::exact;
+      accuracy =
+          scrub_in_keyframe_mode_ ? core::SeekAccuracy::keyframe : core::SeekAccuracy::exact;
+    }
+
+    if (trace_scrub_enabled()) {
+      std::fprintf(stderr,
+                   "[scrub-step] target_tl=%.3fs dir=%lld ui_vel=%.2fx win_span=%.0fms "
+                   "win_dt=%.0fms mode=%s\n",
+                   static_cast<double>(target.count()) / 1e9,
+                   static_cast<long long>(direction), ui_velocity,
+                   static_cast<double>(ui_window_span.count()) / 1e6,
+                   static_cast<double>(ui_window_dt.count()) / 1e6,
+                   accuracy == core::SeekAccuracy::keyframe ? "KEYFRAME" : "EXACT");
     }
 
     core::ScrubHint hint;
@@ -1091,8 +1162,6 @@ class MediaFlowPlayer::Impl {
 
     const Status presented = refresh_frame(state, target, hint);
     last_scrub_target_ = target;
-    last_scrub_at_ = Clock::now();
-    has_scrub_timestamp_ = true;
     return presented;
   }
 
@@ -1106,10 +1175,11 @@ class MediaFlowPlayer::Impl {
         had_pending = true;
         control_->scrub_pending = false;
       }
+      control_->scrub_history.clear();
     }
     const bool was_scrubbing = scrubbing_;
     scrubbing_ = false;
-    has_scrub_timestamp_ = false;
+    scrub_in_keyframe_mode_ = false;
     has_suspended_session_ = false;
 
     if (!was_scrubbing && !has_final_position && !had_pending) {
@@ -1448,9 +1518,9 @@ class MediaFlowPlayer::Impl {
   std::atomic<std::thread::id> driver_id_{};
   bool playing_ = false;
   bool scrubbing_ = false;
-  bool has_scrub_timestamp_ = false;
+  bool scrub_in_keyframe_mode_ = false;
   std::chrono::nanoseconds last_scrub_target_{0};
-  Clock::time_point last_scrub_at_{};
+  Clock::time_point scrub_keyframe_entered_at_{};
   bool has_suspended_session_ = false;
   Clock::time_point next_tick_{};
   std::chrono::nanoseconds normal_drop_threshold_{0};

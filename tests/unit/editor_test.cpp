@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1108,5 +1109,145 @@ TEST(EditorPlayer, ScrubSessionCoalescesAndEndsPausedWithoutAutoResume) {
   ASSERT_TRUE(wait_until(player, [](const mediaflow::core::TransportSnapshot& s) {
     return s.state == TransportState::playing && s.playhead > std::chrono::milliseconds(340);
   }));
+  ASSERT_TRUE(editor.detach_surface().ok());
+}
+
+TEST(EditorPlayer, SlowScrubUnderHighDecodeLatencyDoesNotOscillateToKeyframe) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  class SlowScrubSurface final : public VideoSurface {
+   public:
+    Status present(const mediaflow::core::VideoToken& token,
+                   const mediaflow::core::FrameRef&) override {
+      if (token.scrub.active) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        if (token.scrub.accuracy == mediaflow::core::SeekAccuracy::keyframe) {
+          keyframe_steps_.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+          exact_steps_.fetch_add(1, std::memory_order_acq_rel);
+        }
+      }
+      return {};
+    }
+    SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
+    mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
+    void on_flow_destroy() noexcept override {}
+
+    std::size_t keyframe_steps() const noexcept {
+      return keyframe_steps_.load(std::memory_order_acquire);
+    }
+    std::size_t exact_steps() const noexcept {
+      return exact_steps_.load(std::memory_order_acquire);
+    }
+
+   private:
+    CpuTestRenderer renderer_;
+    std::atomic<std::size_t> keyframe_steps_{0};
+    std::atomic<std::size_t> exact_steps_{0};
+  };
+
+  SlowScrubSurface surface;
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1000)).ok());
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+
+  MediaFlowPlayer& player = editor.player();
+  ASSERT_TRUE(player.begin_scrub().ok());
+
+  // 模拟 1.5x 匀速慢拖（每 20ms 推进 30ms 时间线），单步呈现/解码耗时 60ms 触发合并；
+  // 真实速度仅 1.5x，绝不应因 decode 耗时被吞掉而误判快甩切入 keyframe 模式反复跳回关键帧。
+  for (int i = 1; i <= 15; ++i) {
+    ASSERT_TRUE(player.scrub_to(std::chrono::milliseconds(i * 30)).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(player.end_scrub(std::chrono::milliseconds(450)).ok());
+
+  EXPECT_TRUE(surface.exact_steps() >= std::size_t{2});
+  EXPECT_EQ(surface.keyframe_steps(), std::size_t{0});
+  ASSERT_TRUE(editor.detach_surface().ok());
+}
+
+TEST(EditorPlayer, Draft12BackwardScrub4To6sIsMonotonic) {
+  const std::filesystem::path draft_path =
+      std::filesystem::path(MEDIAFLOW_SOURCE_DIR) / "tests" / "data" / "drafts" /
+      "12-preview-image-overlay-720p.json";
+  if (!std::filesystem::exists(draft_path)) {
+    return;
+  }
+  std::ifstream ifs(draft_path);
+  ASSERT_TRUE(static_cast<bool>(ifs));
+  std::string draft_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+
+  class RealFileOpener final : public AssetOpener {
+   public:
+    Expected<SourceId> open(std::string_view, std::string_view path) override {
+      if (!std::filesystem::exists(std::filesystem::path(path))) {
+        return ErrorCode::container_open_failed;
+      }
+      return SourceId{++next_};
+    }
+
+   private:
+    std::uint64_t next_ = 0;
+  };
+
+  RealFileOpener opener;
+  EditorConfig cfg{draft_path.parent_path().string(), &opener};
+  auto created = MediaFlowEditor::create(cfg);
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(draft_json).ok());
+
+  class MonotonicTraceSurface final : public VideoSurface {
+   public:
+    Status present(const mediaflow::core::VideoToken& token,
+                   const mediaflow::core::FrameRef&) override {
+      if (token.scrub.active) {
+        std::lock_guard<std::mutex> lock(mu_);
+        steps_.push_back({token.timeline_ts, token.scrub.accuracy});
+      }
+      return {};
+    }
+    SurfaceInfo info() const override { return SurfaceInfo{1280, 720}; }
+    mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
+    void on_flow_destroy() noexcept override {}
+
+    std::vector<std::pair<std::chrono::nanoseconds, mediaflow::core::SeekAccuracy>> steps() const {
+      std::lock_guard<std::mutex> lock(mu_);
+      return steps_;
+    }
+
+   private:
+    CpuTestRenderer renderer_;
+    mutable std::mutex mu_;
+    std::vector<std::pair<std::chrono::nanoseconds, mediaflow::core::SeekAccuracy>> steps_;
+  };
+
+  MonotonicTraceSurface surface;
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  MediaFlowPlayer& player = editor.player();
+  ASSERT_TRUE(player.begin_scrub().ok());
+
+  // 从 6.0s 反向慢拖到 3.5s（覆盖 4~6s 区间）：首拍也不应闪跳到 4.167s 关键帧，全程严格单调递减。
+  for (int ms = 5950; ms >= 3500; ms -= 50) {
+    ASSERT_TRUE(player.scrub_to(std::chrono::milliseconds(ms)).ok());
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+  ASSERT_TRUE(player.end_scrub(std::chrono::milliseconds(3500)).ok());
+
+  const auto steps = surface.steps();
+  ASSERT_TRUE(steps.size() >= std::size_t{5});
+  for (std::size_t i = 0; i < steps.size(); ++i) {
+    EXPECT_TRUE(steps[i].second == mediaflow::core::SeekAccuracy::exact);
+    if (i > 0) {
+      EXPECT_TRUE(steps[i].first <= steps[i - 1].first);
+    }
+  }
   ASSERT_TRUE(editor.detach_surface().ok());
 }
