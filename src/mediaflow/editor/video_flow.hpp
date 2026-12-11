@@ -53,6 +53,10 @@ struct TrackRuntime {
   std::vector<std::vector<std::uint8_t>> parameter_sets;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
+  int rotation_cw = 0;
+  bool flip_horizontal = false;
+  std::uint32_t sar_num = 1;
+  std::uint32_t sar_den = 1;
   std::string codec_name;
   // 探测阶段选定的解码器后端名（空串表示使用内建 FFmpeg 软解）。
   std::string decoder_backend;

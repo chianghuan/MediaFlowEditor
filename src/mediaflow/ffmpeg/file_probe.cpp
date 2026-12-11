@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
 
 #include "mediaflow/ffmpeg/file_probe.hpp"
+#include "mediaflow/ffmpeg/display_orientation.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -11,7 +12,6 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/display.h>
 #include <libavutil/pixdesc.h>
 }
 
@@ -29,29 +29,6 @@ struct FormatGuard {
     }
   }
 };
-
-int stream_rotation_cw(const AVStream* stream) noexcept {
-  if (stream == nullptr || stream->codecpar == nullptr) {
-    return 0;
-  }
-  const AVPacketSideData* psd = av_packet_side_data_get(
-      stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-      AV_PKT_DATA_DISPLAYMATRIX);
-  if (psd == nullptr || psd->size < static_cast<std::size_t>(9 * sizeof(std::int32_t))) {
-    return 0;
-  }
-  const auto* matrix = reinterpret_cast<const std::int32_t*>(psd->data);
-  const double ccw = av_display_rotation_get(matrix);
-  if (!std::isfinite(ccw)) {
-    return 0;
-  }
-  const int rounded = static_cast<int>(std::llround(-ccw));
-  const int norm = ((rounded % 360) + 360) % 360;
-  if (norm >= 45 && norm < 135) return 90;
-  if (norm >= 135 && norm < 225) return 180;
-  if (norm >= 225 && norm < 315) return 270;
-  return 0;
-}
 
 bool is_still_image_codec(AVCodecID id) noexcept {
   switch (id) {
@@ -122,10 +99,10 @@ core::Expected<ProbedFileInfo> probe_file(std::string_view path) {
         av_rescale(guard.ctx->duration, 1'000'000'000, AV_TIME_BASE)};
   }
 
-  const AVStream* primary_video = nullptr;
+  AVStream* primary_video = nullptr;
   const AVStream* primary_audio = nullptr;
   for (unsigned i = 0; i < guard.ctx->nb_streams; ++i) {
-    const AVStream* stream = guard.ctx->streams[i];
+    AVStream* stream = guard.ctx->streams[i];
     if (stream == nullptr || stream->codecpar == nullptr) {
       continue;
     }
@@ -151,10 +128,29 @@ core::Expected<ProbedFileInfo> probe_file(std::string_view path) {
     ProbedVideoStream v;
     v.width = par->width > 0 ? static_cast<std::uint32_t>(par->width) : 0U;
     v.height = par->height > 0 ? static_cast<std::uint32_t>(par->height) : 0U;
-    v.rotation_cw = stream_rotation_cw(primary_video);
-    const bool swapped = (v.rotation_cw == 90 || v.rotation_cw == 270);
-    v.display_width = swapped ? v.height : v.width;
-    v.display_height = swapped ? v.width : v.height;
+
+    const bool format_is_image =
+        is_image_demuxer(guard.ctx->iformat != nullptr ? guard.ctx->iformat->name : nullptr);
+    const bool codec_is_image = is_still_image_codec(par->codec_id);
+    if (primary_audio == nullptr &&
+        (format_is_image || (codec_is_image && primary_video->nb_frames <= 1))) {
+      detected_image = true;
+      info.duration = std::chrono::nanoseconds{0};
+    }
+
+    const DisplayOrientation orientation = resolve_stream_orientation(primary_video);
+    const auto [sar_num, sar_den] =
+        detected_image ? std::pair<std::uint32_t, std::uint32_t>{1U, 1U}
+                       : resolve_stream_sar(guard.ctx, primary_video);
+    const DisplayGeometry geo =
+        compute_display_geometry(v.width, v.height, sar_num, sar_den, orientation);
+    v.rotation_cw = geo.orientation.rotation_cw;
+    v.flip_horizontal = geo.orientation.flip_horizontal;
+    v.sar_num = geo.sar_num;
+    v.sar_den = geo.sar_den;
+    v.display_width = geo.display_width;
+    v.display_height = geo.display_height;
+
     if (const char* cname = avcodec_get_name(par->codec_id); cname != nullptr) {
       v.codec_name = cname;
     }
@@ -169,14 +165,7 @@ core::Expected<ProbedFileInfo> probe_file(std::string_view path) {
       v.bitrate_bps = static_cast<std::uint64_t>(par->bit_rate);
     }
 
-    const bool format_is_image =
-        is_image_demuxer(guard.ctx->iformat != nullptr ? guard.ctx->iformat->name : nullptr);
-    const bool codec_is_image = is_still_image_codec(par->codec_id);
-    if (primary_audio == nullptr &&
-        (format_is_image || (codec_is_image && primary_video->nb_frames <= 1))) {
-      detected_image = true;
-      info.duration = std::chrono::nanoseconds{0};
-    } else {
+    if (!detected_image) {
       AVRational rate = primary_video->avg_frame_rate;
       if (rate.num <= 0 || rate.den <= 0) {
         rate = primary_video->r_frame_rate;

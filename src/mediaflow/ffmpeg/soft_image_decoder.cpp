@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
 
 #include "mediaflow/ffmpeg/soft_image_decoder.hpp"
+#include "mediaflow/ffmpeg/display_orientation.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,7 +14,6 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
-#include <libavutil/display.h>
 #include <libavutil/frame.h>
 #include <libavutil/pixfmt.h>
 }
@@ -64,36 +64,6 @@ std::uint8_t clamp_u8(int value) noexcept {
   if (value < 0) return 0;
   if (value > 255) return 255;
   return static_cast<std::uint8_t>(value);
-}
-
-// 从 DisplayMatrix 计算顺时针旋转角度（0 / 90 / 180 / 270）。
-int resolve_rotation_cw(const AVFrame* frame, const AVStream* stream) noexcept {
-  const std::int32_t* matrix = nullptr;
-  if (const AVFrameSideData* sd = av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX);
-      sd != nullptr && sd->size >= static_cast<std::size_t>(9 * sizeof(std::int32_t))) {
-    matrix = reinterpret_cast<const std::int32_t*>(sd->data);
-  } else if (stream != nullptr && stream->codecpar != nullptr) {
-    const AVPacketSideData* psd = av_packet_side_data_get(
-        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
-        AV_PKT_DATA_DISPLAYMATRIX);
-    if (psd != nullptr && psd->size >= static_cast<std::size_t>(9 * sizeof(std::int32_t))) {
-      matrix = reinterpret_cast<const std::int32_t*>(psd->data);
-    }
-  }
-  if (matrix == nullptr) {
-    return 0;
-  }
-  // av_display_rotation_get 返回需要逆时针补偿的角度，取反得到顺时针旋转角。
-  const double ccw = av_display_rotation_get(matrix);
-  if (!std::isfinite(ccw)) {
-    return 0;
-  }
-  const int rounded = static_cast<int>(std::llround(-ccw));
-  const int norm = ((rounded % 360) + 360) % 360;
-  if (norm >= 45 && norm < 135) return 90;
-  if (norm >= 135 && norm < 225) return 180;
-  if (norm >= 225 && norm < 315) return 270;
-  return 0;
 }
 
 bool convert_yuv_to_bgra(const AVFrame* frame, std::vector<std::uint8_t>& bgra) {
@@ -376,39 +346,42 @@ bool convert_frame_to_bgra(const AVFrame* frame, std::vector<std::uint8_t>& bgra
   }
 }
 
-void rotate_bgra(std::vector<std::uint8_t>& pixels, std::uint32_t& width, std::uint32_t& height,
-                 int rotation_cw) {
-  if (rotation_cw == 0) {
+// 按「先水平翻转、再顺时针旋转」应用完整 DisplayOrientation（覆盖 EXIF Orientation 1–8）。
+void orient_bgra(std::vector<std::uint8_t>& pixels, std::uint32_t& width, std::uint32_t& height,
+                 DisplayOrientation orientation) {
+  if (orientation.is_identity()) {
     return;
   }
   const std::uint32_t src_w = width;
   const std::uint32_t src_h = height;
-  const std::uint32_t dst_w = (rotation_cw == 90 || rotation_cw == 270) ? src_h : src_w;
-  const std::uint32_t dst_h = (rotation_cw == 90 || rotation_cw == 270) ? src_w : src_h;
-  std::vector<std::uint8_t> rotated(static_cast<std::size_t>(dst_w) *
-                                    static_cast<std::size_t>(dst_h) * 4U);
+  const std::uint32_t dst_w = orientation.swaps_dimensions() ? src_h : src_w;
+  const std::uint32_t dst_h = orientation.swaps_dimensions() ? src_w : src_h;
+  std::vector<std::uint8_t> oriented(static_cast<std::size_t>(dst_w) *
+                                     static_cast<std::size_t>(dst_h) * 4U);
   for (std::uint32_t y = 0; y < src_h; ++y) {
     for (std::uint32_t x = 0; x < src_w; ++x) {
-      std::uint32_t dx = x;
-      std::uint32_t dy = y;
-      if (rotation_cw == 90) {
-        dx = src_h - 1U - y;
-        dy = x;
-      } else if (rotation_cw == 180) {
-        dx = src_w - 1U - x;
-        dy = src_h - 1U - y;
-      } else if (rotation_cw == 270) {
-        dx = y;
-        dy = src_w - 1U - x;
+      const std::uint32_t fx = orientation.flip_horizontal ? (src_w - 1U - x) : x;
+      const std::uint32_t fy = y;
+      std::uint32_t dx = fx;
+      std::uint32_t dy = fy;
+      if (orientation.rotation_cw == 90) {
+        dx = src_h - 1U - fy;
+        dy = fx;
+      } else if (orientation.rotation_cw == 180) {
+        dx = src_w - 1U - fx;
+        dy = src_h - 1U - fy;
+      } else if (orientation.rotation_cw == 270) {
+        dx = fy;
+        dy = src_w - 1U - fx;
       }
       const std::size_t src_idx =
           (static_cast<std::size_t>(y) * src_w + static_cast<std::size_t>(x)) * 4U;
       const std::size_t dst_idx =
           (static_cast<std::size_t>(dy) * dst_w + static_cast<std::size_t>(dx)) * 4U;
-      std::memcpy(rotated.data() + dst_idx, pixels.data() + src_idx, 4U);
+      std::memcpy(oriented.data() + dst_idx, pixels.data() + src_idx, 4U);
     }
   }
-  pixels = std::move(rotated);
+  pixels = std::move(oriented);
   width = dst_w;
   height = dst_h;
 }
@@ -573,8 +546,8 @@ core::Expected<hal::DecodedImage> FFmpegSoftImageDecoder::decode_file(
 
   auto width = static_cast<std::uint32_t>(frame_guard.frame->width);
   auto height = static_cast<std::uint32_t>(frame_guard.frame->height);
-  const int rotation_cw = resolve_rotation_cw(frame_guard.frame, stream);
-  rotate_bgra(bgra, width, height, rotation_cw);
+  const DisplayOrientation orientation = resolve_frame_orientation(frame_guard.frame, stream);
+  orient_bgra(bgra, width, height, orientation);
   downsample_bgra(bgra, width, height, options.max_width, options.max_height);
 
   core::BufferHandle handle = allocate_buffer(bgra.size());

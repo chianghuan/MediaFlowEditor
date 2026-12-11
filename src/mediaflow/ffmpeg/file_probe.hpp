@@ -28,6 +28,9 @@ struct ProbedVideoStream {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   int rotation_cw = 0;
+  bool flip_horizontal = false;
+  std::uint32_t sar_num = 1;
+  std::uint32_t sar_den = 1;
   std::uint32_t display_width = 0;
   std::uint32_t display_height = 0;
   core::RationalFps fps{0, 1};

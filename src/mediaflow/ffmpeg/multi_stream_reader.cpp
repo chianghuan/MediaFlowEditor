@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
 
 #include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/display_orientation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -313,6 +314,12 @@ class MultiStreamReader::Impl {
       if (kind == StreamKind::video) {
         info.video.width = static_cast<std::uint32_t>(std::max(parameters->width, 0));
         info.video.height = static_cast<std::uint32_t>(std::max(parameters->height, 0));
+        const DisplayOrientation orientation = resolve_stream_orientation(stream);
+        info.video.rotation_cw = orientation.rotation_cw;
+        info.video.flip_horizontal = orientation.flip_horizontal;
+        const auto [sar_num, sar_den] = resolve_stream_sar(format_, stream);
+        info.video.sar_num = sar_num;
+        info.video.sar_den = sar_den;
         info.video.codec_name = codec_name(parameters->codec_id);
         state.has_video_codec = parameters->codec_id == AV_CODEC_ID_H264 ||
                                 parameters->codec_id == AV_CODEC_ID_HEVC;

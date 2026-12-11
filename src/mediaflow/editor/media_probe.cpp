@@ -43,6 +43,9 @@ Expected<MediaProbe> probe_media(std::string_view path) {
     v.width = src.video->width;
     v.height = src.video->height;
     v.rotation_cw = src.video->rotation_cw;
+    v.flip_horizontal = src.video->flip_horizontal;
+    v.sar_num = src.video->sar_num;
+    v.sar_den = src.video->sar_den;
     v.display_width = src.video->display_width;
     v.display_height = src.video->display_height;
     v.fps = src.video->fps;

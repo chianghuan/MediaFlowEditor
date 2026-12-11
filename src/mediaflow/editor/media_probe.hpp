@@ -30,8 +30,11 @@ struct VideoStreamProbe {
   std::uint32_t width = 0;           // 原始编码宽
   std::uint32_t height = 0;          // 原始编码高
   int rotation_cw = 0;               // 顺时针展示旋转角（0 / 90 / 180 / 270）
-  std::uint32_t display_width = 0;   // 旋转后的展示宽
-  std::uint32_t display_height = 0;  // 旋转后的展示高
+  bool flip_horizontal = false;      // 旋转前是否水平镜像翻转（DisplayMatrix det < 0）
+  std::uint32_t sar_num = 1;         // 像素宽高比分子（1:1 表示方形像素）
+  std::uint32_t sar_den = 1;         // 像素宽高比分母
+  std::uint32_t display_width = 0;   // SAR 还原并旋转后的展示宽
+  std::uint32_t display_height = 0;  // SAR 还原并旋转后的展示高
   core::RationalFps fps{0, 1};       // 视频帧率（静态图或未知时 num == 0）
   std::string codec_name;
   std::string pixel_format;

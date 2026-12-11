@@ -34,6 +34,10 @@ namespace mediaflow::ffmpeg {
 struct VideoStreamInfo {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
+  int rotation_cw = 0;
+  bool flip_horizontal = false;
+  std::uint32_t sar_num = 1;
+  std::uint32_t sar_den = 1;
   std::string codec_name;  // "h264" / "hevc"
   // 参数集视图，指向读取器内部存储；顺序见 ParameterSetStore。
   std::vector<std::span<const std::uint8_t>> parameter_sets;

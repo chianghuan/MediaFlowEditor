@@ -40,7 +40,7 @@ flowchart LR
 
 目标：确保引擎面对真实手机拍摄、录屏、网盘素材时画面方向、色彩、时序与基础音质完全可靠。
 
-- [ ] **视频旋转元数据（`rotation_cw`）全链路自动纠偏**：解码/合成链路自动按容器 Display Matrix（90°/180°/270°）旋正，确保手机竖拍视频在预览、抽帧、导出中方向一致。
+- [x] **视频旋转元数据（`rotation_cw`）全链路自动纠偏**：解码/合成链路自动按容器 Display Matrix（90°/180°/270°、镜像翻转与老式 `rotate` 标签兜底）及 SAR 归一化到展示坐标系，确保手机竖拍视频在预览、抽帧、导出中方向一致（详见 [docs/display_orientation_design.md](display_orientation_design.md)）。
 - [ ] **HDR（10-bit HLG / PQ）→ SDR 基础色调映射兜底**：确保 iPhone/安卓默认拍摄的 10-bit HDR 素材导入后不报错、不发灰偏色。
 - [ ] **复杂封装与 VFR 容错加固**：建立真实脏素材测试集，覆盖手机录屏 VFR（变帧率）、复杂 Edit List、音频 priming 偏移与坏帧恢复。
 - [ ] **基础构图能力补齐**：单片段裁剪（Crop）、水平/垂直镜像翻转（Flip）、片段级 `FillMode` 适配。

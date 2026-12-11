@@ -15,6 +15,7 @@
 #include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/editor/surface.hpp"
+#include "mediaflow/ffmpeg/display_orientation.hpp"
 #include "mediaflow/ffmpeg/multi_stream_reader.hpp"
 #include "mediaflow/ffmpeg/soft_image_decoder.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
@@ -23,6 +24,7 @@
 #include "mediaflow/pipeline/demux_stage.hpp"
 #include "mediaflow/pipeline/image_source_stage.hpp"
 #include "mediaflow/pipeline/packet_source.hpp"
+#include "mediaflow/pipeline/transform_stage.hpp"
 #include "mediaflow/pipeline/upload_stage.hpp"
 #include "mediaflow/pipeline/video_decode_stage.hpp"
 
@@ -545,6 +547,10 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
   runtime.source = source;
   runtime.width = video->video.width;
   runtime.height = video->video.height;
+  runtime.rotation_cw = video->video.rotation_cw;
+  runtime.flip_horizontal = video->video.flip_horizontal;
+  runtime.sar_num = video->video.sar_num;
+  runtime.sar_den = video->video.sar_den;
   runtime.codec_name = video->video.codec_name;
   runtime.parameter_sets.clear();
   runtime.parameter_sets.reserve(video->video.parameter_sets.size());
@@ -731,10 +737,29 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
                                                    state.decoded_width, state.decoded_height,
                                                    kWorkingColor};
 
+  const ffmpeg::DisplayGeometry display_geo = ffmpeg::compute_display_geometry(
+      state.decoded_width, state.decoded_height, state.sar_num, state.sar_den,
+      ffmpeg::DisplayOrientation{state.rotation_cw, state.flip_horizontal});
+  const bool needs_transform = display_geo.needs_transform();
+
+  pipeline::TransformConfig transform_config;
+  std::uint32_t upload_width = state.decoded_width;
+  std::uint32_t upload_height = state.decoded_height;
+  if (needs_transform) {
+    // 严格按标准顺序「SAR 缩放 → 水平翻转 → 顺时针旋转」把源帧归一化到展示坐标系。
+    transform_config.frame = color_config.output;
+    transform_config.scale_x = display_geo.sar_scale_x;
+    transform_config.scale_y = display_geo.sar_scale_y;
+    transform_config.flip_horizontal = display_geo.orientation.flip_horizontal;
+    transform_config.rotation_degrees = display_geo.orientation.rotation_cw;
+    upload_width = transform_config.output_width();
+    upload_height = transform_config.output_height();
+  }
+
   pipeline::UploadConfig upload_config;
   upload_config.texture = hal::TextureDescriptor{hal::TextureKind::cpu_buffer,
                                                  hal::PixelFormat::bgra8,
-                                                 state.decoded_width, state.decoded_height};
+                                                 upload_width, upload_height};
   upload_config.color = kWorkingColor;
   upload_config.input_kind = hal::TextureKind::cpu_buffer;
 
@@ -756,8 +781,17 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   auto& upload = builder.add_stage<pipeline::UploadStage>(
       name + ".upload", runtime_.render, renderer_.context(), std::move(upload_config));
 
-  if (builder.connect(decode, color) != core::FlowError::none ||
-      builder.connect(color, upload) != core::FlowError::none) {
+  if (builder.connect(decode, color) != core::FlowError::none) {
+    return nullptr;
+  }
+  if (needs_transform) {
+    auto& transform = builder.add_stage<pipeline::TransformStage>(
+        name + ".transform", runtime_.pool, transform_config);
+    if (builder.connect(color, transform) != core::FlowError::none ||
+        builder.connect(transform, upload) != core::FlowError::none) {
+      return nullptr;
+    }
+  } else if (builder.connect(color, upload) != core::FlowError::none) {
     return nullptr;
   }
   return &upload;

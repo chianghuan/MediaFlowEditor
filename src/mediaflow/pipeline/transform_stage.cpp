@@ -151,6 +151,56 @@ core::Task<VideoResult> TransformStage::on_execute(const core::VideoToken& token
   // 翻转/旋转作用在缩放后的中间图（w0 x h0）上。
   const std::uint32_t mid_width = scaled_extent(rect.width, config_.scale_x);
   const std::uint32_t mid_height = scaled_extent(rect.height, config_.scale_y);
+
+  // 无裁剪、无缩放的纯旋转/翻转快速路径：16x16 分块 32-bit 搬运，避免 90°/270° 跨行写引发 L1 Cache 抖动。
+  if (config_.scale_x == 1.0 && config_.scale_y == 1.0 && rect.x == 0 && rect.y == 0 &&
+      rect.width == config_.frame.width && rect.height == config_.frame.height) {
+    const auto* src_u32 = reinterpret_cast<const std::uint32_t*>(source);
+    auto* dst_u32 = reinterpret_cast<std::uint32_t*>(destination);
+    const std::uint32_t src_w = config_.frame.width;
+    const std::uint32_t src_h = config_.frame.height;
+    constexpr std::uint32_t kTile = 16U;
+
+    for (std::uint32_t by = 0; by < height; by += kTile) {
+      const std::uint32_t y_end = std::min(by + kTile, height);
+      for (std::uint32_t bx = 0; bx < width; bx += kTile) {
+        const std::uint32_t x_end = std::min(bx + kTile, width);
+        for (std::uint32_t dy = by; dy < y_end; ++dy) {
+          std::uint32_t* dst_row = dst_u32 + static_cast<std::size_t>(dy) * width;
+          for (std::uint32_t dx = bx; dx < x_end; ++dx) {
+            std::uint32_t mx = dx;
+            std::uint32_t my = dy;
+            switch (config_.rotation_degrees) {
+              case 90:
+                mx = dy;
+                my = src_h - 1U - dx;
+                break;
+              case 180:
+                mx = src_w - 1U - dx;
+                my = src_h - 1U - dy;
+                break;
+              case 270:
+                mx = src_w - 1U - dy;
+                my = dx;
+                break;
+              case 0:
+              default:
+                break;
+            }
+            if (config_.flip_horizontal) {
+              mx = src_w - 1U - mx;
+            }
+            if (config_.flip_vertical) {
+              my = src_h - 1U - my;
+            }
+            dst_row[dx] = src_u32[static_cast<std::size_t>(my) * src_w + mx];
+          }
+        }
+      }
+    }
+    co_return VideoResult::success(core::FrameRef(std::move(handle)));
+  }
+
   const std::size_t source_stride = static_cast<std::size_t>(config_.frame.width) * kChannels;
 
   for (std::uint32_t dy = 0; dy < height; ++dy) {
