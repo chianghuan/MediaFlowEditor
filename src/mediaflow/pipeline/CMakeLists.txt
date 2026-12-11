@@ -50,6 +50,7 @@ add_library(mediaflow_pipeline STATIC
   source_prewarm.cpp
   video_frame.cpp
   color_convert_stage.cpp
+  gpu_color_convert_stage.cpp
   transform_stage.cpp
   transition_stage.cpp
   compositor_stage.cpp

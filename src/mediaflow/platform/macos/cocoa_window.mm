@@ -5,6 +5,8 @@
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
 #include <atomic>
@@ -17,8 +19,10 @@
 #include <utility>
 
 #include "mediaflow/hal/renderer.hpp"
+#include "mediaflow/platform/apple/metal_color_convert_shaders.hpp"
 
 @class MediaFlowPreviewView;
+@class MediaFlowOverlayView;
 @class MediaFlowWindowDelegate;
 @class MediaFlowAppDelegate;
 
@@ -171,6 +175,11 @@ struct DesktopWindowImpl {
   mutable std::mutex mutex;
   NSWindow* window = nil;
   MediaFlowPreviewView* view = nil;
+  MediaFlowOverlayView* overlay_view = nil;
+  CAMetalLayer* metal_layer = nil;
+  id<MTLRenderPipelineState> metal_present_pso = nil;
+  id<MTLSamplerState> metal_present_sampler = nil;
+  bool metal_active = false;
   MediaFlowWindowDelegate* window_delegate = nil;
   MediaFlowAppDelegate* app_delegate = nil;
   NSTimer* overlay_timer = nil;
@@ -338,6 +347,56 @@ struct DesktopWindowImpl {
 
 @end
 
+@interface MediaFlowOverlayView : NSView {
+ @private
+  std::weak_ptr<mediaflow::platform::macos::DesktopWindowImpl> impl_;
+}
+- (instancetype)initWithFrame:(NSRect)frameRect
+                         impl:(std::weak_ptr<mediaflow::platform::macos::DesktopWindowImpl>)impl;
+@end
+
+@implementation MediaFlowOverlayView
+
+- (instancetype)initWithFrame:(NSRect)frameRect
+                         impl:(std::weak_ptr<mediaflow::platform::macos::DesktopWindowImpl>)impl {
+  self = [super initWithFrame:frameRect];
+  if (self != nil) {
+    impl_ = std::move(impl);
+  }
+  return self;
+}
+
+- (BOOL)isOpaque {
+  return NO;
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+  (void)point;
+  // 鼠标事件全部透传给底层的 MediaFlowPreviewView 处理。
+  return nil;
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+  (void)dirtyRect;
+  auto locked = impl_.lock();
+  if (!locked) {
+    return;
+  }
+  bool active = false;
+  {
+    std::lock_guard<std::mutex> lock(locked->mutex);
+    active = locked->metal_active;
+  }
+  if (!active) {
+    return;
+  }
+  const NSRect bounds = [self bounds];
+  locked->draw_overlay(bounds);
+  locked->draw_scrubber(bounds);
+}
+
+@end
+
 @interface MediaFlowWindowDelegate : NSObject <NSWindowDelegate> {
  @private
   std::weak_ptr<mediaflow::platform::macos::DesktopWindowImpl> impl_;
@@ -433,7 +492,7 @@ void DesktopWindowImpl::request_redraw_main_thread() {
 }
 
 void DesktopWindowImpl::request_overlay_redraw_main_thread() {
-  MediaFlowPreviewView* target_view = nil;
+  NSView* target_view = nil;
   bool has_overlay = false;
   bool has_bar = false;
   {
@@ -446,7 +505,8 @@ void DesktopWindowImpl::request_overlay_redraw_main_thread() {
     if (!has_overlay && !has_bar) {
       return;
     }
-    target_view = view;
+    target_view = (metal_active && overlay_view != nil) ? static_cast<NSView*>(overlay_view)
+                                                        : static_cast<NSView*>(view);
   }
   if (target_view != nil) {
     const NSRect bounds = [target_view bounds];
@@ -480,18 +540,32 @@ void DesktopWindowImpl::handle_window_resized_main_thread(std::uint32_t width,
                                                             std::uint32_t height) {
   NSWindow* target_window = nil;
   MediaFlowPreviewView* target_view = nil;
+  CAMetalLayer* layer = nil;
+  MediaFlowOverlayView* ov = nil;
   {
     std::lock_guard<std::mutex> lock(mutex);
     client_width = width;
     client_height = height;
     target_window = window;
     target_view = view;
+    layer = metal_layer;
+    ov = overlay_view;
   }
   if (target_window != nil && target_view != nil) {
     [target_window invalidateCursorRectsForView:target_view];
+    if (layer != nil) {
+      const CGFloat scale = [target_window backingScaleFactor];
+      layer.frame = [target_view bounds];
+      layer.contentsScale = scale > 0.0 ? scale : 1.0;
+      layer.drawableSize = CGSizeMake(std::max<CGFloat>(1.0, width * layer.contentsScale),
+                                      std::max<CGFloat>(1.0, height * layer.contentsScale));
+    }
   }
   if (target_view != nil) {
     [target_view setNeedsDisplay:YES];
+  }
+  if (ov != nil) {
+    [ov setNeedsDisplay:YES];
   }
 }
 
@@ -986,6 +1060,29 @@ core::Status DesktopWindow::create() {
 
     MediaFlowPreviewView* view = [[MediaFlowPreviewView alloc] initWithFrame:content_rect
                                                                         impl:impl_];
+    [view setWantsLayer:YES];
+    CAMetalLayer* metal_layer = [CAMetalLayer layer];
+    metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    metal_layer.framebufferOnly = YES;
+    metal_layer.displaySyncEnabled = NO;
+    metal_layer.frame = [view bounds];
+    metal_layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    const CGFloat scale = [window backingScaleFactor] > 0.0 ? [window backingScaleFactor] : 1.0;
+    metal_layer.contentsScale = scale;
+    metal_layer.drawableSize = CGSizeMake(std::max<CGFloat>(1.0, content_rect.size.width * scale),
+                                          std::max<CGFloat>(1.0, content_rect.size.height * scale));
+    if (CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB)) {
+      metal_layer.colorspace = srgb;
+      CGColorSpaceRelease(srgb);
+    }
+    metal_layer.hidden = YES;
+    [[view layer] addSublayer:metal_layer];
+
+    MediaFlowOverlayView* overlay_view = [[MediaFlowOverlayView alloc] initWithFrame:content_rect
+                                                                                impl:impl_];
+    [overlay_view setAutoresizingMask:NSViewWidthSizable | NSViewHeightSizable];
+    [view addSubview:overlay_view];
+
     MediaFlowWindowDelegate* win_delegate = [[MediaFlowWindowDelegate alloc] initWithImpl:impl_];
     MediaFlowAppDelegate* app_delegate = [[MediaFlowAppDelegate alloc] initWithImpl:impl_];
     [window setContentView:view];
@@ -1009,6 +1106,8 @@ core::Status DesktopWindow::create() {
       std::lock_guard<std::mutex> lock(impl_->mutex);
       impl_->window = window;
       impl_->view = view;
+      impl_->overlay_view = overlay_view;
+      impl_->metal_layer = metal_layer;
       impl_->window_delegate = win_delegate;
       impl_->app_delegate = app_delegate;
       impl_->overlay_timer = timer;
@@ -1206,6 +1305,138 @@ DesktopPresenter::Snapshot DesktopPresenter::snapshot() const {
   std::lock_guard<std::mutex> lock(window_.impl_->mutex);
   const auto& impl = *window_.impl_;
   return Snapshot{impl.front_width, impl.front_height, impl.sequence, impl.front};
+}
+
+core::Status DesktopWindow::present_metal_texture(const void* mtl_texture,
+                                                  const void* mtl_command_queue,
+                                                  std::uint32_t rect_x, std::uint32_t rect_y,
+                                                  std::uint32_t rect_w, std::uint32_t rect_h) {
+  if (mtl_texture == nullptr || mtl_command_queue == nullptr || rect_w == 0 || rect_h == 0) {
+    return core::ErrorCode::invalid_argument;
+  }
+
+  @autoreleasepool {
+    CAMetalLayer* layer = nil;
+    id<MTLRenderPipelineState> pso = nil;
+    id<MTLSamplerState> sampler = nil;
+    std::uint32_t vp_w = 0;
+    std::uint32_t vp_h = 0;
+    bool need_activate = false;
+
+    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)mtl_command_queue;
+    id<MTLDevice> device = [queue device];
+    if (device == nil) {
+      return core::ErrorCode::not_ready;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      if (!impl_->open || impl_->metal_layer == nil) {
+        return core::ErrorCode::shutting_down;
+      }
+      layer = impl_->metal_layer;
+      vp_w = std::max<std::uint32_t>(1, impl_->client_width);
+      vp_h = std::max<std::uint32_t>(1, impl_->client_height);
+      if (!impl_->metal_active) {
+        impl_->metal_active = true;
+        need_activate = true;
+      }
+
+      if (impl_->metal_present_pso == nil) {
+        NSError* err = nil;
+        NSString* src =
+            [NSString stringWithUTF8String:mediaflow::platform::apple::kMetalPresentShaderSource];
+        id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+        if (lib != nil) {
+          MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
+          desc.vertexFunction = [lib newFunctionWithName:@"mf_present_vs"];
+          desc.fragmentFunction = [lib newFunctionWithName:@"mf_present_fs"];
+          desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+          impl_->metal_present_pso = [device newRenderPipelineStateWithDescriptor:desc error:&err];
+        }
+        MTLSamplerDescriptor* sdesc = [[MTLSamplerDescriptor alloc] init];
+        sdesc.minFilter = MTLSamplerMinMagFilterLinear;
+        sdesc.magFilter = MTLSamplerMinMagFilterLinear;
+        sdesc.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sdesc.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        impl_->metal_present_sampler = [device newSamplerStateWithDescriptor:sdesc];
+      }
+      pso = impl_->metal_present_pso;
+      sampler = impl_->metal_present_sampler;
+    }
+
+    if (pso == nil || sampler == nil) {
+      return core::ErrorCode::render_failed;
+    }
+
+    if (layer.device != device) {
+      layer.device = device;
+    }
+    if (need_activate) {
+      std::weak_ptr<DesktopWindowImpl> weak = impl_;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        auto locked = weak.lock();
+        if (!locked) {
+          return;
+        }
+        CAMetalLayer* ml = nil;
+        MediaFlowOverlayView* ov = nil;
+        {
+          std::lock_guard<std::mutex> lock(locked->mutex);
+          if (!locked->open) {
+            return;
+          }
+          ml = locked->metal_layer;
+          ov = locked->overlay_view;
+        }
+        if (ml != nil) {
+          ml.hidden = NO;
+        }
+        if (ov != nil) {
+          [ov setNeedsDisplay:YES];
+        }
+      });
+    }
+
+    id<CAMetalDrawable> drawable = [layer nextDrawable];
+    if (drawable == nil) {
+      return {};
+    }
+
+    id<MTLCommandBuffer> cmd = [queue commandBuffer];
+    if (cmd == nil) {
+      return core::ErrorCode::render_failed;
+    }
+
+    MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+    rpd.colorAttachments[0].texture = drawable.texture;
+    rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+    rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rpd];
+    if (enc == nil) {
+      return core::ErrorCode::render_failed;
+    }
+
+    const float x0 = static_cast<float>(rect_x) / static_cast<float>(vp_w);
+    const float y0 = static_cast<float>(rect_y) / static_cast<float>(vp_h);
+    const float x1 = static_cast<float>(rect_x + rect_w) / static_cast<float>(vp_w);
+    const float y1 = static_cast<float>(rect_y + rect_h) / static_cast<float>(vp_h);
+    const float rect_norm[4] = {x0, y0, x1, y1};
+
+    id<MTLTexture> src_tex = (__bridge id<MTLTexture>)mtl_texture;
+    [enc setRenderPipelineState:pso];
+    [enc setVertexBytes:rect_norm length:sizeof(rect_norm) atIndex:0];
+    [enc setFragmentTexture:src_tex atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [enc endEncoding];
+
+    [cmd presentDrawable:drawable];
+    [cmd commit];
+    return {};
+  }
 }
 
 }  // namespace mediaflow::platform::macos

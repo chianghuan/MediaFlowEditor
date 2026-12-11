@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "mediaflow/core/runtime/buffer_pool.hpp"
+#include "mediaflow/platform/apple/cv_pixel_buffer_box.hpp"
 
 namespace mediaflow::platform::apple {
 namespace {
@@ -273,6 +274,7 @@ class VideoToolboxVideoDecoder::Impl {
     reset_session();
     codec_ = codec;
     output_color_ = config.output_color;
+    prefer_platform_buffer_ = config.prefer_platform_buffer;
 
     if (!config.parameter_sets.empty()) {
       std::vector<std::vector<std::uint8_t>> ps;
@@ -559,35 +561,76 @@ class VideoToolboxVideoDecoder::Impl {
       return;
     }
 
-    // 获取或按需重建紧凑 NV12 帧池（池操作加 pool_mutex_，NV12 拷贝在锁外完成）。
     core::BufferHandle handle;
-    {
-      std::lock_guard<std::mutex> pool_lock(pool_mutex_);
-      if (!pool_ || pool_width_ != width || pool_height_ != height) {
-        pool_width_ = width;
-        pool_height_ = height;
-        pool_ = std::make_unique<core::FrameBufferPool>(
-            core::byte_buffer_traits(nv12_compact_bytes(width, height)), kFramePoolRetained);
+    hal::TextureKind out_texture_kind = hal::TextureKind::cpu_buffer;
+    if (prefer_platform_buffer_) {
+      // 零拷贝路径：直接持有 CVPixelBufferRef 交给 Metal CVMetalTextureCache，省去整帧 NV12 memcpy。
+      {
+        std::lock_guard<std::mutex> pool_lock(pool_mutex_);
+        if (!cv_pool_) {
+          core::BufferTraits traits;
+          traits.create = []() -> void* { return new CvPixelBufferBox{}; };
+          traits.destroy = [](void* p) {
+            auto* box = static_cast<CvPixelBufferBox*>(p);
+            if (box->pixel_buffer != nullptr) {
+              CVPixelBufferRelease(box->pixel_buffer);
+              box->pixel_buffer = nullptr;
+            }
+            delete box;
+          };
+          traits.reset = [](void* p) {
+            auto* box = static_cast<CvPixelBufferBox*>(p);
+            if (box->pixel_buffer != nullptr) {
+              CVPixelBufferRelease(box->pixel_buffer);
+              box->pixel_buffer = nullptr;
+            }
+          };
+          traits.payload_size = 0;
+          cv_pool_ = std::make_unique<core::FrameBufferPool>(std::move(traits), kFramePoolRetained);
+        }
+        handle = cv_pool_->acquire();
       }
-      handle = pool_->acquire();
-    }
-    if (!handle.valid()) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (ctx.generation == generation_ && async_error_ == noErr) {
-        async_error_ = kCVReturnAllocationFailed;
+      if (!handle.valid()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ctx.generation == generation_ && async_error_ == noErr) {
+          async_error_ = kCVReturnAllocationFailed;
+        }
+        cv_.notify_all();
+        return;
       }
-      cv_.notify_all();
-      return;
-    }
+      auto* box = handle.as<CvPixelBufferBox>();
+      box->pixel_buffer = CVPixelBufferRetain(pixel_buffer);
+      out_texture_kind = hal::TextureKind::platform_buffer;
+    } else {
+      // 获取或按需重建紧凑 NV12 帧池（池操作加 pool_mutex_，NV12 拷贝在锁外完成）。
+      {
+        std::lock_guard<std::mutex> pool_lock(pool_mutex_);
+        if (!pool_ || pool_width_ != width || pool_height_ != height) {
+          pool_width_ = width;
+          pool_height_ = height;
+          pool_ = std::make_unique<core::FrameBufferPool>(
+              core::byte_buffer_traits(nv12_compact_bytes(width, height)), kFramePoolRetained);
+        }
+        handle = pool_->acquire();
+      }
+      if (!handle.valid()) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ctx.generation == generation_ && async_error_ == noErr) {
+          async_error_ = kCVReturnAllocationFailed;
+        }
+        cv_.notify_all();
+        return;
+      }
 
-    if (!copy_cvpixelbuffer_nv12(pixel_buffer, width, height,
-                                 static_cast<std::uint8_t*>(handle.data()))) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (ctx.generation == generation_ && async_error_ == noErr) {
-        async_error_ = kCVReturnError;
+      if (!copy_cvpixelbuffer_nv12(pixel_buffer, width, height,
+                                   static_cast<std::uint8_t*>(handle.data()))) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (ctx.generation == generation_ && async_error_ == noErr) {
+          async_error_ = kCVReturnError;
+        }
+        cv_.notify_all();
+        return;
       }
-      cv_.notify_all();
-      return;
     }
 
     std::int64_t pts_ns = submitted_pts_ns;
@@ -619,6 +662,7 @@ class VideoToolboxVideoDecoder::Impl {
     decoded.width = width;
     decoded.height = height;
     decoded.pixel_format = hal::DecodedPixelFormat::nv12;
+    decoded.texture_kind = out_texture_kind;
     decoded.decode_latency = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - ctx.submitted_at);
 
@@ -825,6 +869,7 @@ class VideoToolboxVideoDecoder::Impl {
   bool eos_drained_ = false;
   CodecKind codec_ = CodecKind::unknown;
   hal::ColorInfo output_color_;
+  bool prefer_platform_buffer_ = false;
 
   CMVideoFormatDescriptionRef format_desc_ = nullptr;
   VTDecompressionSessionRef session_ = nullptr;
@@ -844,6 +889,7 @@ class VideoToolboxVideoDecoder::Impl {
 
   std::mutex pool_mutex_;
   std::unique_ptr<core::FrameBufferPool> pool_;
+  std::unique_ptr<core::FrameBufferPool> cv_pool_;
   std::uint32_t pool_width_ = 0;
   std::uint32_t pool_height_ = 0;
 

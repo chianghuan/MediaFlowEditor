@@ -22,6 +22,7 @@
 #include "mediaflow/pipeline/color_convert_stage.hpp"
 #include "mediaflow/pipeline/compositor_stage.hpp"
 #include "mediaflow/pipeline/demux_stage.hpp"
+#include "mediaflow/pipeline/gpu_color_convert_stage.hpp"
 #include "mediaflow/pipeline/image_source_stage.hpp"
 #include "mediaflow/pipeline/packet_source.hpp"
 #include "mediaflow/pipeline/transform_stage.hpp"
@@ -204,6 +205,24 @@ std::optional<pipeline::PixelLayout> pixel_layout_from_decoded(
   return std::nullopt;
 }
 
+std::optional<hal::PixelFormat> hal_pixel_format_from_layout(
+    pipeline::PixelLayout layout) noexcept {
+  switch (layout) {
+    case pipeline::PixelLayout::nv12:
+      return hal::PixelFormat::nv12;
+    case pipeline::PixelLayout::yuv420p:
+      return hal::PixelFormat::yuv420p;
+    case pipeline::PixelLayout::bgra8:
+      return hal::PixelFormat::bgra8;
+    case pipeline::PixelLayout::rgba8:
+      return hal::PixelFormat::rgba8;
+    case pipeline::PixelLayout::yuv422p:
+    case pipeline::PixelLayout::yuv444p:
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
 std::unique_ptr<hal::IVideoDecoder> create_decoder_by_name(const core::BackendRegistry& backends,
                                                            std::string_view name,
                                                            bool probe_single_thread) {
@@ -227,7 +246,8 @@ std::unique_ptr<hal::IVideoDecoder> create_decoder_by_name(const core::BackendRe
   return std::make_unique<ffmpeg::FFmpegSoftVideoDecoder>(options);
 }
 
-hal::DecoderConfig decoder_config(const TrackRuntime& state, std::uint32_t fps) {
+hal::DecoderConfig decoder_config(const TrackRuntime& state, std::uint32_t fps,
+                                  bool prefer_platform_buffer) {
   hal::DecoderConfig config;
   config.selected_capabilities.codec =
       state.codec_name.empty() ? std::string_view("h264") : std::string_view(state.codec_name);
@@ -240,6 +260,7 @@ hal::DecoderConfig decoder_config(const TrackRuntime& state, std::uint32_t fps) 
   config.fps_numerator = fps;
   config.fps_denominator = 1;
   config.output_color = state.source_color;
+  config.prefer_platform_buffer = prefer_platform_buffer;
   config.parameter_sets.reserve(state.parameter_sets.size());
   for (const std::vector<std::uint8_t>& set : state.parameter_sets) {
     config.parameter_sets.emplace_back(set);
@@ -637,8 +658,9 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
     if (!decoder) {
       continue;
     }
-    const Status configured =
-        decoder->configure(decoder_config(runtime, runtime_.clock.fps_numerator()));
+    const Status configured = decoder->configure(
+        decoder_config(runtime, runtime_.clock.fps_numerator(),
+                       renderer_.color_processor() != nullptr));
     if (!configured.ok()) {
       last_error = configured;
       continue;
@@ -695,6 +717,7 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
     runtime.decoded_width = first_frame->width;
     runtime.decoded_height = first_frame->height;
     runtime.pixel_layout = *mapped;
+    runtime.decoded_texture_kind = first_frame->texture_kind;
     runtime.source_color =
         resolve_source_color(video->video.color, first_frame->color, first_frame->width,
                              first_frame->height);
@@ -794,7 +817,8 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
   }
 
   pipeline::VideoDecodeConfig decode_config;
-  decode_config.decoder = decoder_config(state, runtime_.clock.fps_numerator());
+  decode_config.decoder = decoder_config(state, runtime_.clock.fps_numerator(),
+                                         renderer_.color_processor() != nullptr);
 
   pipeline::ColorConvertConfig color_config;
   color_config.input = pipeline::VideoFrameFormat{state.pixel_layout, state.decoded_width,
@@ -842,6 +866,41 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
       name + ".decode", decode_executor, std::move(track_decoder), demux, std::move(decode_config));
   state.decode = &decode;
   state.continued_epoch = 0;
+
+  // 若渲染器提供单轨 GPU 色彩处理器且支持当前解码格式，走单轨 GPU 链路：
+  //   VideoDecode → UploadStage(native_texture) → GpuColorConvertStage(色转+朝向归一化)
+  // 否则回落跨平台 CPU SIMD 链路：
+  //   VideoDecode → ColorConvertStage(SIMD) → [TransformStage] → UploadStage(cpu_buffer)
+  hal::IGpuColorProcessor* gpu_color = renderer_.color_processor();
+  const std::optional<hal::PixelFormat> gpu_in_fmt =
+      hal_pixel_format_from_layout(state.pixel_layout);
+  if (gpu_color != nullptr && gpu_in_fmt.has_value() && gpu_color->supports_input(*gpu_in_fmt)) {
+    core::Executor& gpu_exec = renderer_.context().executor();
+    pipeline::UploadConfig gpu_upload;
+    gpu_upload.texture = hal::TextureDescriptor{hal::TextureKind::native_texture, *gpu_in_fmt,
+                                                state.decoded_width, state.decoded_height};
+    gpu_upload.color = state.source_color;
+    gpu_upload.input_kind = state.decoded_texture_kind;
+    auto& upload = builder.add_stage<pipeline::UploadStage>(
+        name + ".upload", gpu_exec, renderer_.context(), std::move(gpu_upload));
+
+    pipeline::GpuColorConvertConfig gpu_cc;
+    gpu_cc.output_width = upload_width;
+    gpu_cc.output_height = upload_height;
+    gpu_cc.output_format = hal::PixelFormat::bgra8;
+    gpu_cc.output_color = kWorkingColor;
+    gpu_cc.rotation_cw = display_geo.orientation.rotation_cw;
+    gpu_cc.flip_horizontal = display_geo.orientation.flip_horizontal;
+    auto& color = builder.add_stage<pipeline::GpuColorConvertStage>(
+        name + ".gpu_color", gpu_exec, *gpu_color, std::move(gpu_cc));
+
+    if (builder.connect(decode, upload) != core::FlowError::none ||
+        builder.connect(upload, color) != core::FlowError::none) {
+      return nullptr;
+    }
+    return &color;
+  }
+
   // ColorConvertStage 无共享可变状态（仅线程安全缓冲池），直接挂线程池实现多轨与多帧并行色转。
   auto& color = builder.add_stage<pipeline::ColorConvertStage>(name + ".color", runtime_.pool,
                                                                std::move(color_config));
@@ -866,13 +925,18 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
 
 core::VideoStage* VideoFlow::create_compositor(core::VideoFlowBuilder& builder,
                                                const std::vector<core::TrackId>& tracks) {
+  const bool use_gpu_native =
+      renderer_.color_processor() != nullptr && preview_presenter_ != nullptr;
   pipeline::CompositorConfig config;
-  config.renderer.output =
-      hal::TextureDescriptor{hal::TextureKind::cpu_buffer, hal::PixelFormat::bgra8,
-                             content_snapshot_.canvas_width, content_snapshot_.canvas_height};
+  config.renderer.output = hal::TextureDescriptor{
+      use_gpu_native ? hal::TextureKind::native_texture : hal::TextureKind::cpu_buffer,
+      hal::PixelFormat::bgra8, content_snapshot_.canvas_width, content_snapshot_.canvas_height};
   config.renderer.output_color = kWorkingColor;
+  core::Executor& comp_exec =
+      use_gpu_native ? static_cast<core::Executor&>(renderer_.context().executor())
+                     : static_cast<core::Executor&>(runtime_.render);
   return &builder.add_stage<pipeline::CompositorStage>(
-      "editor.compositor", runtime_.render, tracks, renderer_, config,
+      "editor.compositor", comp_exec, tracks, renderer_, config,
       core::TrackFallbackConfig{}, &runtime_.params);
 }
 

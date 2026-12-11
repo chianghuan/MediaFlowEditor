@@ -20,7 +20,8 @@ inline std::uint32_t swap_rb_u32(std::uint32_t px) noexcept {
 
 DesktopVideoSurface::DesktopVideoSurface(DesktopSurfaceConfig config)
     : window_(DesktopWindowConfig{config.width, config.height, std::move(config.title)}),
-      presenter_(window_) {}
+      presenter_(window_),
+      use_metal_(config.prefer_metal && metal_renderer_.valid()) {}
 
 DesktopVideoSurface::~DesktopVideoSurface() = default;
 
@@ -53,9 +54,15 @@ editor::SurfaceInfo DesktopVideoSurface::info() const {
   return editor::SurfaceInfo{width, height};
 }
 
-hal::IRenderer& DesktopVideoSurface::renderer() noexcept { return renderer_; }
+hal::IRenderer& DesktopVideoSurface::renderer() noexcept {
+  return use_metal_ ? static_cast<hal::IRenderer&>(metal_renderer_)
+                    : static_cast<hal::IRenderer&>(cpu_renderer_);
+}
 
-void DesktopVideoSurface::on_flow_destroy() noexcept { renderer_.release_resources(); }
+void DesktopVideoSurface::on_flow_destroy() noexcept {
+  metal_renderer_.reset_pools();
+  cpu_renderer_.release_resources();
+}
 
 core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
                                           const core::FrameRef& frame) {
@@ -63,11 +70,6 @@ core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
   if (texture == nullptr || texture->native_texture == nullptr || texture->width == 0 ||
       texture->height == 0) {
     return core::ErrorCode::invalid_argument;
-  }
-  if (texture->kind != hal::TextureKind::cpu_buffer ||
-      (texture->format != hal::PixelFormat::bgra8 &&
-       texture->format != hal::PixelFormat::rgba8)) {
-    return core::ErrorCode::unsupported_format;
   }
   if (!window_.is_open()) {
     return core::ErrorCode::shutting_down;
@@ -80,6 +82,23 @@ core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
     return core::ErrorCode::invalid_argument;
   }
   last_rect_ = rect;
+
+  // Metal 零回读上屏快路径：直接把合成输出的 MTLTexture 交给 CAMetalLayer（sRGB）。
+  if (texture->kind == hal::TextureKind::native_texture && use_metal_) {
+    const core::Status submitted = window_.present_metal_texture(
+        texture->native_texture, metal_renderer_.metal_context().native_command_queue(), rect.x,
+        rect.y, rect.width, rect.height);
+    if (submitted.ok()) {
+      ++presented_;
+    }
+    return submitted;
+  }
+
+  if (texture->kind != hal::TextureKind::cpu_buffer ||
+      (texture->format != hal::PixelFormat::bgra8 &&
+       texture->format != hal::PixelFormat::rgba8)) {
+    return core::ErrorCode::unsupported_format;
+  }
 
   const auto* source = static_cast<const std::uint8_t*>(texture->native_texture);
   const bool swap_red_blue = texture->format == hal::PixelFormat::rgba8;

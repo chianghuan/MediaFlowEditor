@@ -30,6 +30,7 @@
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/encoded_packet.hpp"
 #include "mediaflow/hal/media_info.hpp"
+#include "mediaflow/hal/renderer.hpp"
 
 namespace mediaflow::hal {
 
@@ -66,6 +67,9 @@ struct DecoderConfig {
   // 可选：期望的输出色彩描述。unspecified 表示由码流/后端决定。
   // 显式设置时后端必须按该描述输出，不支持则返回 unsupported_format。
   ColorInfo output_color;
+  // 渲染器支持零拷贝平台缓冲导入（如 CVPixelBuffer → CVMetalTextureCache）时置位，
+  // 平台硬解可直接输出 TextureKind::platform_buffer 省去整帧 CPU memcpy。
+  bool prefer_platform_buffer = false;
 };
 
 // 解码产出的紧凑平面 YUV 格式标识（自描述，供装配层按真实解码输出建色转链，
@@ -93,6 +97,7 @@ struct DecodedFrame {
   std::uint32_t width = 0;
   std::uint32_t height = 0;
   DecodedPixelFormat pixel_format = DecodedPixelFormat::unknown;
+  TextureKind texture_kind = TextureKind::cpu_buffer;
 };
 
 // 视频解码接口（平台后端必须实现）。

@@ -119,6 +119,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
   if(APPLE)
     target_sources(mediaflow_unit_tests PRIVATE
       unit/videotoolbox_decoder_test.cpp
+      unit/metal_renderer_test.cpp
     )
     target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_apple)
   endif()

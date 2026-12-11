@@ -78,6 +78,11 @@ class DesktopWindow {
   using ScrubCallback = std::function<void(ScrubPhase phase, double fraction)>;
   void set_scrub_callback(ScrubCallback callback);
 
+  // 直接将 Metal 纹理（id<MTLTexture>）经 CAMetalLayer（sRGB）绘制到窗口，零 CPU 回读。
+  core::Status present_metal_texture(const void* mtl_texture, const void* mtl_command_queue,
+                                     std::uint32_t rect_x, std::uint32_t rect_y,
+                                     std::uint32_t rect_w, std::uint32_t rect_h);
+
  private:
   std::shared_ptr<DesktopWindowImpl> impl_;
 

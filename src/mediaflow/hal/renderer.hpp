@@ -40,6 +40,7 @@ enum class PixelFormat : std::uint8_t {
   rgba8,
   bgra8,
   nv12,
+  yuv420p,
   p010,
   rgb10a2,  // 10bit RGB，A2 为填充位
   rgba16f,  // 半精度浮点 RGBA（线性工作空间）
@@ -166,6 +167,34 @@ struct RenderResult {
   std::chrono::nanoseconds render_latency{0}; // 从提交到输出就绪
 };
 
+// 单轨 GPU 色彩转换与展示朝向归一化请求。
+// 将上传后的原始纹理（NV12 / YUV420P / BGRA8 / RGBA8）经硬件双线性色度上采样、
+// Range/Matrix、线性光 Primaries 3×3 以及可选 SAR/翻转/旋转归一化为统一工作空间纹理。
+struct GpuColorConvertRequest {
+  core::FrameRef input;  // payload 为 GpuTexture
+  std::uint32_t output_width = 0;
+  std::uint32_t output_height = 0;
+  PixelFormat output_format = PixelFormat::bgra8;
+  ColorInfo output_color;
+  int rotation_cw = 0;        // 0 / 90 / 180 / 270
+  bool flip_horizontal = false;
+};
+
+// 单轨 GPU 色彩与朝向处理器（由支持 GPU 加速的 IRenderer 可选暴露）。
+// 约束：与所属 IRenderer 共享同一 IGpuContext 与执行器亲和。
+class IGpuColorProcessor {
+ public:
+  IGpuColorProcessor() = default;
+  IGpuColorProcessor(const IGpuColorProcessor&) = delete;
+  IGpuColorProcessor& operator=(const IGpuColorProcessor&) = delete;
+  virtual ~IGpuColorProcessor() = default;
+
+  virtual bool supports_input(PixelFormat format) const noexcept = 0;
+
+  virtual core::Task<core::Expected<RenderResult>> convert(
+      const GpuColorConvertRequest& request, const core::VideoToken& token) = 0;
+};
+
 // 渲染 / 合成接口（平台后端必须实现）。
 //
 // 生命周期：
@@ -196,6 +225,9 @@ class IRenderer {
 
   // 接口持有的 GPU 上下文（纹理池、导入、执行器亲和）。
   virtual IGpuContext& context() noexcept = 0;
+
+  // 可选的单轨 GPU 色彩转换处理器；CPU / Mock 渲染器返回 nullptr。
+  virtual IGpuColorProcessor* color_processor() noexcept { return nullptr; }
 };
 
 }  // namespace mediaflow::hal

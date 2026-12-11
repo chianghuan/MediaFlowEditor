@@ -112,6 +112,10 @@ class MediaFlowEditor::RendererProxy final : public hal::IRenderer {
 
   hal::IGpuContext& context() noexcept override { return context_proxy_; }
 
+  hal::IGpuColorProcessor* color_processor() noexcept override {
+    return active().color_processor();
+  }
+
  private:
   hal::IRenderer& active() noexcept {
     if (external_ != nullptr) {
@@ -380,7 +384,12 @@ Status MediaFlowEditor::detach_target() {
   if (target_ == EditorTarget::player) {
     preview_bookmark_playhead_ = player_->snapshot().playhead;
     has_preview_bookmark_ = true;
-    const Status st = player_->shutdown(/*preserve_shared_graph=*/true);
+    const bool gpu_graph = (renderer_proxy_->color_processor() != nullptr);
+    const Status st = player_->shutdown(/*preserve_shared_graph=*/!gpu_graph);
+    if (gpu_graph) {
+      shared_graph_.reset();
+      shared_graph_has_audio_ = false;
+    }
     renderer_proxy_->bind_internal();
     target_ = EditorTarget::none;
     return st;

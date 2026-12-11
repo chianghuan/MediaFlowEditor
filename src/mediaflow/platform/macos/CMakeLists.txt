@@ -26,6 +26,7 @@ target_link_libraries(mediaflow_platform_macos
     "-framework Cocoa"
     "-framework CoreGraphics"
     "-framework QuartzCore"
+    "-framework Metal"
     "-framework AudioToolbox"
     "-framework CoreAudio"
 )

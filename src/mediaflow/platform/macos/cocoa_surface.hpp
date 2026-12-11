@@ -14,6 +14,7 @@
 
 #include "mediaflow/editor/present_geometry.hpp"
 #include "mediaflow/editor/surface.hpp"
+#include "mediaflow/platform/apple/metal_renderer.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
 #include "mediaflow/platform/macos/cocoa_window.hpp"
 
@@ -23,6 +24,7 @@ struct DesktopSurfaceConfig {
   std::uint32_t width = 640;
   std::uint32_t height = 360;
   std::string title;
+  bool prefer_metal = true;
 };
 
 class DesktopVideoSurface final : public editor::VideoSurface {
@@ -58,7 +60,9 @@ class DesktopVideoSurface final : public editor::VideoSurface {
  private:
   DesktopWindow window_;
   DesktopPresenter presenter_;
-  common::DesktopCpuRenderer renderer_;
+  apple::MetalRenderer metal_renderer_;
+  common::DesktopCpuRenderer cpu_renderer_;
+  bool use_metal_ = false;
   std::vector<std::uint8_t> scaled_;
   editor::PresentRect last_rect_;
   std::uint64_t presented_ = 0;
