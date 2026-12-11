@@ -18,9 +18,8 @@ add_library(mediaflow_editor STATIC
   media_probe.cpp
   player.cpp
   player_graph.cpp
-  source_gate.cpp
-  source_runtime.cpp
   epoch_barrier.cpp
+  render_graph_evaluator.cpp
   video_flow.cpp
   present_geometry.cpp
 )

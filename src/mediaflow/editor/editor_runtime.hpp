@@ -20,7 +20,6 @@
 #include "mediaflow/core/runtime/effect_params.hpp"
 #include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/core/trace/metrics.hpp"
-#include "mediaflow/pipeline/session_budget.hpp"
 
 namespace mediaflow::editor {
 
@@ -45,29 +44,6 @@ struct EditorRuntime {
   // 声明在 present 之后，析构时先停定时器线程再拆 present 与 pool。
   core::TimerExecutor present_timer{present, "mf-present-tmr"};
 
-  // 每条轨道独占一条解码 strand（基底仍是同一个线程池），使各路解码可并行推进；
-  // 同一轨多次建链复用同一条 strand，避免重编译时无限增长。
-  core::SerialExecutor& track_executor(core::TrackId track) {
-    auto it = track_executors_.find(track);
-    if (it == track_executors_.end()) {
-      it = track_executors_
-               .emplace(track, std::make_unique<core::SerialExecutor>(pool))
-               .first;
-    }
-    return *it->second;
-  }
-
-  // 每条轨道独占一条容器 IO strand，使多轨预读与 seek 不再串行互锁。
-  core::SerialExecutor& track_io_executor(core::TrackId track) {
-    auto it = track_io_executors_.find(track);
-    if (it == track_io_executors_.end()) {
-      it = track_io_executors_
-               .emplace(track, std::make_unique<core::SerialExecutor>(pool))
-               .first;
-    }
-    return *it->second;
-  }
-
   // 每条音频轨道独占一条解码 strand，运行在专属 audio_pool 上与视频彻底隔离。
   core::SerialExecutor& audio_track_executor(core::TrackId track) {
     auto it = audio_track_executors_.find(track);
@@ -84,16 +60,10 @@ struct EditorRuntime {
   core::BackendRegistry backends;
   // 宿主注入可观测性采集器；VideoFlow::compile 时透传到 Flow。
   core::Metrics* metrics = nullptr;
-  // 全局解码会话预算（默认 12 路，clone() 共享同一实例）：
-  // playback / transition 必发（先抢占 prewarm，仍满则超发记账）；prewarm / thumbnail 严格封顶。
-  std::shared_ptr<pipeline::DecodeSessionBudget> decode_budget =
-      std::make_shared<pipeline::DecodeSessionBudget>(12);
+  // 解码器软上限（透传给 ClipSessionManager::soft_max_decoders，默认 12 路）。
+  std::size_t decode_session_soft_limit = 12;
 
   // 声明在 pool 之后：析构时先销毁各轨 strand，再销毁底层线程池。
-  std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>
-      track_executors_;
-  std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>
-      track_io_executors_;
   std::unordered_map<core::TrackId, std::unique_ptr<core::SerialExecutor>>
       audio_track_executors_;
 };

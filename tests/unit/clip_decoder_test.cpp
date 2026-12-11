@@ -16,9 +16,8 @@
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/video_token.hpp"
-#include "mediaflow/core/runtime/video_stage.hpp"
 #include "mediaflow/pipeline/demux_stage.hpp"
-#include "mediaflow/pipeline/video_decode_stage.hpp"
+#include "mediaflow/pipeline/clip_decoder.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -35,7 +34,7 @@ using mediaflow::pipeline::IEncodedPacketSource;
 using mediaflow::pipeline::SourcePacket;
 using mediaflow::pipeline::SourceReadContext;
 using mediaflow::pipeline::VideoDecodeConfig;
-using mediaflow::pipeline::VideoDecodeStage;
+using mediaflow::pipeline::ClipDecoder;
 
 std::chrono::nanoseconds ms(std::int64_t value) {
   return std::chrono::milliseconds(value);
@@ -186,7 +185,7 @@ std::int64_t stamp_of(const core::VideoResult& result) {
 
 }  // namespace
 
-TEST(VideoDecodeStage, ReusesDecoderAcross300Frames) {
+TEST(ClipDecoder, ReusesDecoderAcross300Frames) {
   FakeSource source;
   for (int index = 0; index < 300; ++index) {
     source.packets.push_back(make_packet(index * 33));
@@ -204,11 +203,11 @@ TEST(VideoDecodeStage, ReusesDecoderAcross300Frames) {
   config.decoder.width = 64;
   config.decoder.height = 48;
 
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   for (int index = 0; index < 300; ++index) {
     const core::VideoResult result =
-        core::sync_wait(stage.execute(make_token(1, index * 33, static_cast<core::TokenId>(index + 1))));
+        core::sync_wait(stage.decode(make_token(1, index * 33, static_cast<core::TokenId>(index + 1))));
     ASSERT_EQ(result.status, core::StageStatus::ok);
     ASSERT_TRUE(result.frame.valid());
     EXPECT_EQ(stamp_of(result), ms(index * 33).count());
@@ -220,7 +219,7 @@ TEST(VideoDecodeStage, ReusesDecoderAcross300Frames) {
   EXPECT_TRUE(&stage.decoder() == decoder);
 }
 
-TEST(VideoDecodeStage, EpochChangeFlushesAndContinuesFromSeek) {
+TEST(ClipDecoder, EpochChangeFlushesAndContinuesFromSeek) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66)};
 
@@ -233,19 +232,19 @@ TEST(VideoDecodeStage, EpochChangeFlushesAndContinuesFromSeek) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  const core::VideoResult first = core::sync_wait(stage.execute(make_token(1, 0)));
+  const core::VideoResult first = core::sync_wait(stage.decode(make_token(1, 0)));
   ASSERT_EQ(first.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(first), ms(0).count());
 
-  const core::VideoResult second = core::sync_wait(stage.execute(make_token(1, 33, 2)));
+  const core::VideoResult second = core::sync_wait(stage.decode(make_token(1, 33, 2)));
   ASSERT_EQ(second.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(second), ms(33).count());
   EXPECT_EQ(decoder->flush_calls, 0);
 
   // 代次变化：先 flush，再按新目标重新定位。
-  const core::VideoResult third = core::sync_wait(stage.execute(make_token(2, 66, 3)));
+  const core::VideoResult third = core::sync_wait(stage.decode(make_token(2, 66, 3)));
   ASSERT_EQ(third.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(third), ms(66).count());
   EXPECT_EQ(decoder->flush_calls, 1);
@@ -253,7 +252,7 @@ TEST(VideoDecodeStage, EpochChangeFlushesAndContinuesFromSeek) {
   EXPECT_EQ(source.seek_calls, 2);
 }
 
-TEST(VideoDecodeStage, EpochChangeAfterBarrierPositioningSkipsSourceSeek) {
+TEST(ClipDecoder, EpochChangeAfterBarrierPositioningSkipsSourceSeek) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66), make_packet(99)};
 
@@ -266,9 +265,9 @@ TEST(VideoDecodeStage, EpochChangeAfterBarrierPositioningSkipsSourceSeek) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  const core::VideoResult first = core::sync_wait(stage.execute(make_token(1, 0)));
+  const core::VideoResult first = core::sync_wait(stage.decode(make_token(1, 0)));
   ASSERT_EQ(first.status, core::StageStatus::ok);
   EXPECT_EQ(source.seek_calls, 1);
 
@@ -277,7 +276,7 @@ TEST(VideoDecodeStage, EpochChangeAfterBarrierPositioningSkipsSourceSeek) {
   const int seeks_after_position = source.seek_calls;
   demux.reset_after_reposition(2, ms(66));
 
-  const core::VideoResult second = core::sync_wait(stage.execute(make_token(2, 66, 2)));
+  const core::VideoResult second = core::sync_wait(stage.decode(make_token(2, 66, 2)));
   ASSERT_EQ(second.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(second), ms(66).count());
   EXPECT_EQ(decoder->flush_calls, 1);
@@ -285,7 +284,7 @@ TEST(VideoDecodeStage, EpochChangeAfterBarrierPositioningSkipsSourceSeek) {
   EXPECT_EQ(source.seek_calls, seeks_after_position);
 }
 
-TEST(VideoDecodeStage, ConsecutiveEpochChangesLeaveNoResidue) {
+TEST(ClipDecoder, ConsecutiveEpochChangesLeaveNoResidue) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66), make_packet(99)};
 
@@ -298,22 +297,22 @@ TEST(VideoDecodeStage, ConsecutiveEpochChangesLeaveNoResidue) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  ASSERT_EQ(core::sync_wait(stage.execute(make_token(1, 0))).status, core::StageStatus::ok);
-  const core::VideoResult forward = core::sync_wait(stage.execute(make_token(2, 66, 2)));
+  ASSERT_EQ(core::sync_wait(stage.decode(make_token(1, 0))).status, core::StageStatus::ok);
+  const core::VideoResult forward = core::sync_wait(stage.decode(make_token(2, 66, 2)));
   ASSERT_EQ(forward.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(forward), ms(66).count());
 
   // 连续反向 seek：必须清掉上一代次的重排缓冲，重新从 33ms 解起。
-  const core::VideoResult backward = core::sync_wait(stage.execute(make_token(3, 33, 3)));
+  const core::VideoResult backward = core::sync_wait(stage.decode(make_token(3, 33, 3)));
   ASSERT_EQ(backward.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(backward), ms(33).count());
   EXPECT_EQ(decoder->flush_calls, 2);
   EXPECT_EQ(source.seek_calls, 3);
 }
 
-TEST(VideoDecodeStage, DiscontinuityFlushesDecoder) {
+TEST(ClipDecoder, DiscontinuityFlushesDecoder) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33, true), make_packet(66)};
 
@@ -326,19 +325,19 @@ TEST(VideoDecodeStage, DiscontinuityFlushesDecoder) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  const core::VideoResult first = core::sync_wait(stage.execute(make_token(1, 0)));
+  const core::VideoResult first = core::sync_wait(stage.decode(make_token(1, 0)));
   ASSERT_EQ(first.status, core::StageStatus::ok);
 
-  const core::VideoResult second = core::sync_wait(stage.execute(make_token(1, 33, 2)));
+  const core::VideoResult second = core::sync_wait(stage.decode(make_token(1, 33, 2)));
   ASSERT_EQ(second.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(second), ms(33).count());
   EXPECT_EQ(decoder->flush_calls, 1);
   EXPECT_EQ(decoder->configure_calls, 1);
 }
 
-TEST(VideoDecodeStage, DecodeFailureMapsToFailedAndKeepsDecoder) {
+TEST(ClipDecoder, DecodeFailureMapsToFailedAndKeepsDecoder) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66)};
 
@@ -352,23 +351,23 @@ TEST(VideoDecodeStage, DecodeFailureMapsToFailedAndKeepsDecoder) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  const core::VideoResult failed = core::sync_wait(stage.execute(make_token(1, 0)));
+  const core::VideoResult failed = core::sync_wait(stage.decode(make_token(1, 0)));
   EXPECT_EQ(failed.status, core::StageStatus::failed);
   EXPECT_EQ(failed.error, core::StageError::execution_failed);
   EXPECT_TRUE(&stage.decoder() == decoder);
 
   // 失败不销毁解码器：下一次代次切换后仍可继续出帧。
   decoder->fail_retrieve = false;
-  const core::VideoResult recovered = core::sync_wait(stage.execute(make_token(2, 33, 2)));
+  const core::VideoResult recovered = core::sync_wait(stage.decode(make_token(2, 33, 2)));
   ASSERT_EQ(recovered.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(recovered), ms(33).count());
   EXPECT_EQ(decoder->configure_calls, 1);
   EXPECT_EQ(decoder->flush_calls, 1);
 }
 
-TEST(VideoDecodeStage, MissingWhenNoFrameAtOrBeforeTarget) {
+TEST(ClipDecoder, MissingWhenNoFrameAtOrBeforeTarget) {
   FakeSource source;
   source.packets = {make_packet(1000)};
 
@@ -380,9 +379,9 @@ TEST(VideoDecodeStage, MissingWhenNoFrameAtOrBeforeTarget) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  const core::VideoResult result = core::sync_wait(stage.execute(make_token(1, 0)));
+  const core::VideoResult result = core::sync_wait(stage.decode(make_token(1, 0)));
   EXPECT_EQ(result.status, core::StageStatus::missing);
 }
 
@@ -414,7 +413,7 @@ core::VideoToken make_clip_token(std::uint64_t epoch, core::ClipRequest request,
 
 }  // namespace
 
-TEST(VideoDecodeStage, ClipEndReturnsNoMaterialWithoutDecoding) {
+TEST(ClipDecoder, ClipEndReturnsNoMaterialWithoutDecoding) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66)};
 
@@ -427,23 +426,23 @@ TEST(VideoDecodeStage, ClipEndReturnsNoMaterialWithoutDecoding) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   // 片段终点不含：source_ts == source_out 属于编辑语义无素材，不应触发解码。
   const core::VideoResult ended =
-      core::sync_wait(stage.execute(make_clip_token(1, make_request(66, 0, 66))));
+      core::sync_wait(stage.decode(make_clip_token(1, make_request(66, 0, 66))));
   EXPECT_EQ(ended.status, core::StageStatus::no_material);
   EXPECT_EQ(decoder->configure_calls, 0);
   EXPECT_EQ(source.seek_calls, 0);
 
   // 片段内正常出帧。
   const core::VideoResult inside =
-      core::sync_wait(stage.execute(make_clip_token(1, make_request(33, 0, 66), 2)));
+      core::sync_wait(stage.decode(make_clip_token(1, make_request(33, 0, 66), 2)));
   ASSERT_EQ(inside.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(inside), ms(33).count());
 }
 
-TEST(VideoDecodeStage, ReverseClipWalksFramesBackwards) {
+TEST(ClipDecoder, ReverseClipWalksFramesBackwards) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33), make_packet(66), make_packet(99)};
   // 两个 GOP：0ms 与 99ms 是关键帧。倒放首帧只解 [99, 99]，
@@ -459,13 +458,13 @@ TEST(VideoDecodeStage, ReverseClipWalksFramesBackwards) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   // 倒放：源时刻从 source_in(99ms) 降到 source_out(-1ms，不含)。
   const std::vector<std::int64_t> targets{99, 66, 33, 0};
   for (std::size_t index = 0; index < targets.size(); ++index) {
     const core::VideoResult result = core::sync_wait(
-        stage.execute(make_clip_token(1, make_request(targets[index], 99, -1, true),
+        stage.decode(make_clip_token(1, make_request(targets[index], 99, -1, true),
                                       static_cast<core::TokenId>(index + 1))));
     ASSERT_EQ(result.status, core::StageStatus::ok);
     EXPECT_EQ(stamp_of(result), ms(targets[index]).count());
@@ -476,7 +475,7 @@ TEST(VideoDecodeStage, ReverseClipWalksFramesBackwards) {
   EXPECT_EQ(decoder->flush_calls, 1);
 }
 
-TEST(VideoDecodeStage, ReducedSpeedReusesHeldFrame) {
+TEST(ClipDecoder, ReducedSpeedReusesHeldFrame) {
   FakeSource source;
   source.packets = {make_packet(0), make_packet(33)};
 
@@ -488,18 +487,18 @@ TEST(VideoDecodeStage, ReducedSpeedReusesHeldFrame) {
 
   core::InlineExecutor executor;
   VideoDecodeConfig config;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   // speed < 1：同一目标时刻会连续请求两拍，第二拍必须复用当前帧而不是报告缺失。
   core::VideoToken first = make_token(1, 0, 1);
   first.context.speed = 0.5;
-  const core::VideoResult first_result = core::sync_wait(stage.execute(first));
+  const core::VideoResult first_result = core::sync_wait(stage.decode(first));
   ASSERT_EQ(first_result.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(first_result), ms(0).count());
 
   core::VideoToken second = make_token(1, 0, 2);
   second.context.speed = 0.5;
-  const core::VideoResult second_result = core::sync_wait(stage.execute(second));
+  const core::VideoResult second_result = core::sync_wait(stage.decode(second));
   ASSERT_EQ(second_result.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(second_result), ms(0).count());
 }
@@ -526,7 +525,7 @@ class CountingExecutor final : public core::Executor {
 
 }  // namespace
 
-TEST(VideoDecodeStage, LongSingleTokenDecodePeriodicallyYieldsExecutor) {
+TEST(ClipDecoder, LongSingleTokenDecodePeriodicallyYieldsExecutor) {
   // 单个 token 解码千级包：模拟倒放首帧 / seek 后补帧的长解码链。
   constexpr int kPackets = 1024;
   FakeSource source;
@@ -550,10 +549,10 @@ TEST(VideoDecodeStage, LongSingleTokenDecodePeriodicallyYieldsExecutor) {
 
   VideoDecodeConfig config;
   config.max_packets_per_token = 4096;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   // 目标指向最后一个包：单次 execute 必须连续解码全部包才能出帧。
-  const core::VideoResult result = core::sync_wait(stage.execute(make_token(1, kPackets - 1)));
+  const core::VideoResult result = core::sync_wait(stage.decode(make_token(1, kPackets - 1)));
   ASSERT_EQ(result.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(result), ms(kPackets - 1).count());
   // 每 32 包让出一次；未修复时只有 execute 起点的那一次投递。
@@ -561,7 +560,7 @@ TEST(VideoDecodeStage, LongSingleTokenDecodePeriodicallyYieldsExecutor) {
   EXPECT_EQ(decoder->submit_calls, kPackets);
 }
 
-TEST(VideoDecodeStage, HoldsLastFrameWhenTargetFallsPastItsPts) {
+TEST(ClipDecoder, HoldsLastFrameWhenTargetFallsPastItsPts) {
   // 正放素材读完后，目标时刻落在最后一帧的呈现区间内（下一帧起点之前）：
   // 必须复用最后一帧，而不是报 end_of_stream —— 否则 clip 交界会丢一层。
   FakeSource source;
@@ -574,16 +573,16 @@ TEST(VideoDecodeStage, HoldsLastFrameWhenTargetFallsPastItsPts) {
   auto owned = std::make_unique<FakeDecoder>();
 
   core::InlineExecutor executor;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+  ClipDecoder stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
 
   for (const std::int64_t ts : {std::int64_t{0}, std::int64_t{33}, std::int64_t{66}}) {
-    const core::VideoResult result = core::sync_wait(stage.execute(make_token(1, ts)));
+    const core::VideoResult result = core::sync_wait(stage.decode(make_token(1, ts)));
     ASSERT_EQ(result.status, core::StageStatus::ok);
     EXPECT_EQ(stamp_of(result), ms(ts).count());
   }
 
   // 66ms 帧覆盖到下一帧起点（99ms）之前，91ms 仍应命中它。
-  const core::VideoResult covered = core::sync_wait(stage.execute(make_token(1, 91)));
+  const core::VideoResult covered = core::sync_wait(stage.decode(make_token(1, 91)));
   ASSERT_EQ(covered.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(covered), ms(66).count());
 }
@@ -764,7 +763,7 @@ class OpenGopRadlDecoder final : public hal::IVideoDecoder {
 
 }  // namespace
 
-TEST(VideoDecodeStage, LongGopReverseRespectsFrameBudgetAndSubGopRollbacks) {
+TEST(ClipDecoder, LongGopReverseRespectsFrameBudgetAndSubGopRollbacks) {
   // 单一超长 GOP：仅 0ms 是关键帧，共 30 帧（0..290ms），帧预算上限设为 6 帧。
   FakeSource source;
   source.keyframes = {ms(0)};
@@ -783,20 +782,20 @@ TEST(VideoDecodeStage, LongGopReverseRespectsFrameBudgetAndSubGopRollbacks) {
   VideoDecodeConfig config;
   config.reorder_budget.max_frames = 6;
   config.reorder_budget.max_bytes = 0;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   core::TokenId id = 1;
   // 包含一个落在两帧间隙的目标 235ms（应落回 230ms，验证淘汰边界的间隙目标）。
   for (int i = 29; i >= 0; --i) {
     if (i == 23) {
       const core::VideoResult gap = core::sync_wait(
-          stage.execute(make_clip_token(1, make_request(235, 290, -1, true), id++)));
+          stage.decode(make_clip_token(1, make_request(235, 290, -1, true), id++)));
       ASSERT_EQ(gap.status, core::StageStatus::ok);
       EXPECT_EQ(stamp_of(gap), ms(230).count());
       EXPECT_TRUE(stage.reorder_cached_frames() <= std::size_t{6});
     }
     const core::VideoResult result = core::sync_wait(
-        stage.execute(make_clip_token(1, make_request(i * 10, 290, -1, true), id++)));
+        stage.decode(make_clip_token(1, make_request(i * 10, 290, -1, true), id++)));
     ASSERT_EQ(result.status, core::StageStatus::ok);
     EXPECT_EQ(stamp_of(result), ms(i * 10).count());
     EXPECT_TRUE(stage.reorder_cached_frames() <= std::size_t{6});
@@ -807,7 +806,7 @@ TEST(VideoDecodeStage, LongGopReverseRespectsFrameBudgetAndSubGopRollbacks) {
   EXPECT_TRUE(decoder->flush_calls > 0);
 }
 
-TEST(VideoDecodeStage, LongGopReverseRespectsByteBudget) {
+TEST(ClipDecoder, LongGopReverseRespectsByteBudget) {
   constexpr std::size_t kFrameBytes = 1024;
   constexpr std::size_t kBudgetBytes = 4 * kFrameBytes;
   FakeSource source;
@@ -827,10 +826,10 @@ TEST(VideoDecodeStage, LongGopReverseRespectsByteBudget) {
   VideoDecodeConfig config;
   config.reorder_budget.max_frames = 0;
   config.reorder_budget.max_bytes = kBudgetBytes;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   for (int i = 19; i >= 0; --i) {
-    const core::VideoResult result = core::sync_wait(stage.execute(
+    const core::VideoResult result = core::sync_wait(stage.decode(
         make_clip_token(1, make_request(i * 10, 190, -1, true), static_cast<core::TokenId>(20 - i))));
     ASSERT_EQ(result.status, core::StageStatus::ok);
     EXPECT_EQ(stamp_of(result), ms(i * 10).count());
@@ -839,7 +838,7 @@ TEST(VideoDecodeStage, LongGopReverseRespectsByteBudget) {
   EXPECT_TRUE(decoder->flush_calls > 0);
 }
 
-TEST(VideoDecodeStage, ReverseHierarchicalBFramesDoNotSkipReferencePackets) {
+TEST(ClipDecoder, ReverseHierarchicalBFramesDoNotSkipReferencePackets) {
   // 分层 B 帧解码顺序：I(0), P(80), B(40), P(120, ref for 60), B(60), P(160), P(200), P(240)。
   // 倒放目标 60ms 时，必须正常提交 PTS 大于目标的参考包 P(120ms)，使 B(60ms) 完整解码。
   FakeSource source;
@@ -854,11 +853,11 @@ TEST(VideoDecodeStage, ReverseHierarchicalBFramesDoNotSkipReferencePackets) {
   auto owned = std::make_unique<HierarchicalBFrameDecoder>();
 
   core::InlineExecutor executor;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+  ClipDecoder stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
 
   const std::vector<std::int64_t> targets{80, 60, 40, 0};
   for (std::size_t i = 0; i < targets.size(); ++i) {
-    const core::VideoResult result = core::sync_wait(stage.execute(
+    const core::VideoResult result = core::sync_wait(stage.decode(
         make_clip_token(1, make_request(targets[i], 80, -1, true),
                         static_cast<core::TokenId>(i + 1))));
     ASSERT_EQ(result.status, core::StageStatus::ok);
@@ -866,7 +865,7 @@ TEST(VideoDecodeStage, ReverseHierarchicalBFramesDoNotSkipReferencePackets) {
   }
 }
 
-TEST(VideoDecodeStage, OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped) {
+TEST(ClipDecoder, OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped) {
   // Open-GOP 解码顺序：首包是 CRA(100ms)，随后两包 RADL 引导帧 pts=33ms, 66ms 早于 CRA。
   FakeSource source;
   source.keyframes = {ms(100)};
@@ -881,25 +880,25 @@ TEST(VideoDecodeStage, OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped) {
   auto owned = std::make_unique<OpenGopRadlDecoder>();
 
   core::InlineExecutor executor;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+  ClipDecoder stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
 
   // 正放请求早于首包 CRA(100ms) 的引导帧 33ms 与 66ms：必须成功出帧，不得误判 missing。
-  const core::VideoResult f1 = core::sync_wait(stage.execute(make_token(1, 33, 1)));
+  const core::VideoResult f1 = core::sync_wait(stage.decode(make_token(1, 33, 1)));
   ASSERT_EQ(f1.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(f1), ms(33).count());
 
-  const core::VideoResult f2 = core::sync_wait(stage.execute(make_token(1, 66, 2)));
+  const core::VideoResult f2 = core::sync_wait(stage.decode(make_token(1, 66, 2)));
   ASSERT_EQ(f2.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(f2), ms(66).count());
 
-  const core::VideoResult f3 = core::sync_wait(stage.execute(make_token(1, 100, 3)));
+  const core::VideoResult f3 = core::sync_wait(stage.decode(make_token(1, 100, 3)));
   ASSERT_EQ(f3.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(f3), ms(100).count());
 
   // 倒放跨过 CRA(100ms) 继续回到 66ms / 33ms：不得因首包 100ms 提前误判 EOS。
   const std::vector<std::int64_t> rev_targets{133, 100, 66, 33};
   for (std::size_t i = 0; i < rev_targets.size(); ++i) {
-    const core::VideoResult rev = core::sync_wait(stage.execute(
+    const core::VideoResult rev = core::sync_wait(stage.decode(
         make_clip_token(2, make_request(rev_targets[i], 133, 0, true),
                         static_cast<core::TokenId>(10 + i))));
     ASSERT_EQ(rev.status, core::StageStatus::ok);
@@ -907,9 +906,9 @@ TEST(VideoDecodeStage, OpenGopLeadingRadlFramesBeforeKeyframePtsAreNotDropped) {
   }
 }
 
-TEST(VideoDecodeStage, DrainsBufferedTailFramesOnContainerEof) {
+TEST(ClipDecoder, DrainsBufferedTailFramesOnContainerEof) {
   // OpenGopRadlDecoder 内部 DPB 会保留最后 2 帧直到收到 signal_end_of_stream()。
-  // 验证容器到达 EOF 时，VideoDecodeStage 必须排空解码器尾帧，正放/倒放片尾均不丢帧。
+  // 验证容器到达 EOF 时，ClipDecoder 必须排空解码器尾帧，正放/倒放片尾均不丢帧。
   FakeSource source;
   source.keyframes = {ms(0)};
   source.seek_to_start = true;
@@ -924,12 +923,12 @@ TEST(VideoDecodeStage, DrainsBufferedTailFramesOnContainerEof) {
   OpenGopRadlDecoder* decoder = owned.get();
 
   core::InlineExecutor executor;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+  ClipDecoder stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
 
   // 正放取最尾两帧 99ms 与 132ms：若未 signal_end_of_stream 则会永远卡在 DPB 里取不到。
   for (const std::int64_t ts : {std::int64_t{0}, std::int64_t{33}, std::int64_t{66},
                                 std::int64_t{99}, std::int64_t{132}}) {
-    const core::VideoResult res = core::sync_wait(stage.execute(make_token(1, ts)));
+    const core::VideoResult res = core::sync_wait(stage.decode(make_token(1, ts)));
     ASSERT_EQ(res.status, core::StageStatus::ok);
     EXPECT_EQ(stamp_of(res), ms(ts).count());
   }
@@ -938,7 +937,7 @@ TEST(VideoDecodeStage, DrainsBufferedTailFramesOnContainerEof) {
   // 倒放直接从最后一帧 132ms 起播：也必须排空尾帧并完整回退到 0ms。
   const std::vector<std::int64_t> rev_targets{132, 99, 66, 33, 0};
   for (std::size_t i = 0; i < rev_targets.size(); ++i) {
-    const core::VideoResult res = core::sync_wait(stage.execute(
+    const core::VideoResult res = core::sync_wait(stage.decode(
         make_clip_token(2, make_request(rev_targets[i], 132, -1, true),
                         static_cast<core::TokenId>(20 + i))));
     ASSERT_EQ(res.status, core::StageStatus::ok);
@@ -947,7 +946,7 @@ TEST(VideoDecodeStage, DrainsBufferedTailFramesOnContainerEof) {
   EXPECT_EQ(decoder->eos_calls, 2);
 }
 
-TEST(VideoDecodeStage, ForwardLongGopSeekPrunesDeadFramesToConstantPoolFootprint) {
+TEST(ClipDecoder, ForwardLongGopSeekPrunesDeadFramesToConstantPoolFootprint) {
   // 正放 Seek 到 120 帧超长 GOP 尾部（1190ms）：即使预算设得很大（max_frames=1000），
   // 正放追帧期间也必须实时释放 <= target 的旧废帧，解码器帧池峰值仅占 1~2 帧而非 120 帧。
   class PoolPeakDecoder final : public hal::IVideoDecoder {
@@ -1010,9 +1009,9 @@ TEST(VideoDecodeStage, ForwardLongGopSeekPrunesDeadFramesToConstantPoolFootprint
   VideoDecodeConfig config;
   config.reorder_budget.max_frames = 1000;
   config.reorder_budget.max_bytes = 0;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
-  const core::VideoResult res = core::sync_wait(stage.execute(make_token(1, 1185, 1)));
+  const core::VideoResult res = core::sync_wait(stage.decode(make_token(1, 1185, 1)));
   ASSERT_EQ(res.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(res), ms(1180).count());
   // 追赶 119 帧过程中帧池并发占用与真实分配数均恒定 <= 2，绝不囤积整段 GOP。
@@ -1020,7 +1019,7 @@ TEST(VideoDecodeStage, ForwardLongGopSeekPrunesDeadFramesToConstantPoolFootprint
   EXPECT_TRUE(decoder->fabricated_count() <= std::size_t{2});
 }
 
-TEST(VideoDecodeStage, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotReturnEos) {
+TEST(ClipDecoder, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotReturnEos) {
   // 复现 60fps 长 GOP（250 帧）倒放跨 GOP / 子窗口回退时，时间线 30fps 有理数取整与源帧 PTS
   // 存在亚微秒差（如 333ns）导致的黑帧 bug：
   // 回退后刚解出比 target 仅小 333ns 的帧时，安全点尚未满足（frames_.back().pts < target），
@@ -1042,7 +1041,7 @@ TEST(VideoDecodeStage, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotRet
   VideoDecodeConfig config;
   config.reorder_budget.max_frames = 6;
   config.reorder_budget.max_bytes = 0;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, config);
+  ClipDecoder stage("decode", executor, std::move(owned), demux, config);
 
   auto make_ns_request = [](std::chrono::nanoseconds ts) {
     core::ClipRequest req;
@@ -1058,7 +1057,7 @@ TEST(VideoDecodeStage, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotRet
   core::TokenId id = 1;
   // 先从第二个 GOP（300ms）进入倒放。
   const core::VideoResult first = core::sync_wait(
-      stage.execute(make_clip_token(1, make_ns_request(ms(300)), id++)));
+      stage.decode(make_clip_token(1, make_ns_request(ms(300)), id++)));
   ASSERT_EQ(first.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(first), ms(300).count());
 
@@ -1068,13 +1067,13 @@ TEST(VideoDecodeStage, LongGopReverseSubMicrosecondOffsetAfterRollbackDoesNotRet
   for (std::int64_t target_ms : ms_targets) {
     const std::chrono::nanoseconds target_ns = ms(target_ms) + std::chrono::nanoseconds(333);
     const core::VideoResult res = core::sync_wait(
-        stage.execute(make_clip_token(1, make_ns_request(target_ns), id++)));
+        stage.decode(make_clip_token(1, make_ns_request(target_ns), id++)));
     ASSERT_EQ(res.status, core::StageStatus::ok);
     EXPECT_EQ(stamp_of(res), ms(target_ms).count());
   }
 }
 
-TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
+TEST(ClipDecoder, SameGopForwardContinuationSkipsFlushAndSeek) {
   FakeSource source;
   source.keyframes = {ms(0), ms(100)};
   for (int i = 0; i < 20; ++i) {
@@ -1089,7 +1088,7 @@ TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
   FakeDecoder* decoder = owned.get();
 
   core::InlineExecutor executor;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+  ClipDecoder stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
 
   auto make_fwd_request = [](std::int64_t ts_ms) {
     core::ClipRequest req;
@@ -1104,7 +1103,7 @@ TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
 
   // 代次 1：解码至 30ms（位于第 1 个 GOP 0..90ms 内）。
   const core::VideoResult r1 =
-      core::sync_wait(stage.execute(make_clip_token(1, make_fwd_request(30), 1)));
+      core::sync_wait(stage.decode(make_clip_token(1, make_fwd_request(30), 1)));
   ASSERT_EQ(r1.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(r1), ms(30).count());
   EXPECT_EQ(source.seek_calls, 1);
@@ -1124,7 +1123,7 @@ TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
   demux.clear_abort();
 
   const core::VideoResult r2 =
-      core::sync_wait(stage.execute(make_clip_token(2, make_fwd_request(70), 2)));
+      core::sync_wait(stage.decode(make_clip_token(2, make_fwd_request(70), 2)));
   ASSERT_EQ(r2.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(r2), ms(70).count());
   EXPECT_EQ(source.seek_calls, 1);
@@ -1135,7 +1134,7 @@ TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
   ASSERT_TRUE(source.seek(SourceReadContext{0, 3}, ms(140)).ok());
   demux.reset_after_reposition(3, ms(140));
   const core::VideoResult r3 =
-      core::sync_wait(stage.execute(make_clip_token(3, make_fwd_request(140), 3)));
+      core::sync_wait(stage.decode(make_clip_token(3, make_fwd_request(140), 3)));
   ASSERT_EQ(r3.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(r3), ms(140).count());
   EXPECT_EQ(source.seek_calls, 2);
@@ -1143,7 +1142,7 @@ TEST(VideoDecodeStage, SameGopForwardContinuationSkipsFlushAndSeek) {
   EXPECT_EQ(stage.flush_count(), std::uint64_t{1});
 }
 
-TEST(VideoDecodeStage, DroppedCachePreventsContinuationAndForcesSafeReset) {
+TEST(ClipDecoder, DroppedCachePreventsContinuationAndForcesSafeReset) {
   FakeSource source;
   source.keyframes = {ms(0), ms(100)};
   for (int i = 0; i < 20; ++i) {
@@ -1158,7 +1157,7 @@ TEST(VideoDecodeStage, DroppedCachePreventsContinuationAndForcesSafeReset) {
   FakeDecoder* decoder = owned.get();
 
   core::InlineExecutor executor;
-  VideoDecodeStage stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
+  ClipDecoder stage("decode", executor, std::move(owned), demux, VideoDecodeConfig{});
 
   auto make_fwd_request = [](std::int64_t ts_ms) {
     core::ClipRequest req;
@@ -1172,7 +1171,7 @@ TEST(VideoDecodeStage, DroppedCachePreventsContinuationAndForcesSafeReset) {
   };
 
   const core::VideoResult r1 =
-      core::sync_wait(stage.execute(make_clip_token(1, make_fwd_request(30), 1)));
+      core::sync_wait(stage.decode(make_clip_token(1, make_fwd_request(30), 1)));
   ASSERT_EQ(r1.status, core::StageStatus::ok);
   EXPECT_TRUE(demux.can_continue());
 
@@ -1187,7 +1186,7 @@ TEST(VideoDecodeStage, DroppedCachePreventsContinuationAndForcesSafeReset) {
   EXPECT_TRUE(demux.can_continue());
 
   const core::VideoResult r2 =
-      core::sync_wait(stage.execute(make_clip_token(2, make_fwd_request(70), 2)));
+      core::sync_wait(stage.decode(make_clip_token(2, make_fwd_request(70), 2)));
   ASSERT_EQ(r2.status, core::StageStatus::ok);
   EXPECT_EQ(stamp_of(r2), ms(70).count());
   EXPECT_EQ(decoder->flush_calls, 1);

@@ -2,6 +2,8 @@
 
 **已落地架构：复用图的骨架，分离音视频的 typed 执行契约，音视频与各轨道各自独占独立容器读取器。**
 
+> **架构演进说明**：`PlayerGraph` 仍作为音视频双引擎的统一协调根（统一 `FlowEpochBarrier`、时钟与生命周期管理）。其中**视频侧 `editor::VideoFlow`** 已演进为 [render_plan_architecture.md](render_plan_architecture.md) 中的 `RenderPlan + FrameGraphExecutor + ClipSessionManager + ClipDecoder + FrameSink` 架构；**音频侧 `editor::AudioFlow`** 继续沿用下文所述的 `BasicFlowCompiler` + `AudioFlowGraph` 持久图骨架。
+
 > 本文同步反映当前已落地的 `VideoFlow`、`AudioFlow`、`PlayerGraph`、`PlaybackClock` 与 Windows WASAPI 音频后端实现，并明确区分仍在规划中的演进项（如 WSOLA 变速不变调、移动端原生后端与 Filament GPU 渲染）。
 
 ## 1. 方案选择

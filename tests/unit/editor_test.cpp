@@ -20,7 +20,6 @@
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/player.hpp"
-#include "mediaflow/editor/source_runtime.hpp"
 #include "mediaflow/editor/surface.hpp"
 #include "mediaflow/editor/video_flow.hpp"
 #include "mediaflow/hal/mock/mock_renderer.hpp"
@@ -1041,7 +1040,7 @@ TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
   token.clip_plan = true;
   token.clips = mediaflow::core::resolve_clip_requests(content.timeline, token.timeline_ts);
   token.active_tracks = {10};
-  const auto res = mediaflow::core::sync_wait(flow.flow().execute(token));
+  const auto res = mediaflow::core::sync_wait(flow.execute(token));
   EXPECT_TRUE(res.status == mediaflow::core::StageStatus::ok);
   EXPECT_EQ(committer.committed, std::size_t{1});
 
@@ -1252,12 +1251,16 @@ TEST(EditorPlayer, Draft12BackwardScrub4To6sIsMonotonic) {
   ASSERT_TRUE(editor.detach_surface().ok());
 }
 
-TEST(EditorPlayer, DecodeSessionBudgetTracksTracksReclaimsOnDeleteAndOvershoots) {
-  const std::filesystem::path video_path =
-      std::filesystem::path(MEDIAFLOW_SOURCE_DIR) / "tests/data/media/sample-720p-10s.mp4";
-  if (!std::filesystem::exists(video_path)) {
+TEST(EditorPlayer, Draft13RenderPlanMultiSourceCutAndOverlapTransitionPresentCleanly) {
+  const std::filesystem::path draft_path =
+      std::filesystem::path(MEDIAFLOW_SOURCE_DIR) /
+      "tests/data/drafts/13-preview-renderplan-overlap-720p.json";
+  if (!std::filesystem::exists(draft_path)) {
     return;
   }
+  std::ifstream ifs(draft_path);
+  ASSERT_TRUE(static_cast<bool>(ifs));
+  std::string draft_json((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 
   class RealFileOpener final : public AssetOpener {
    public:
@@ -1273,46 +1276,36 @@ TEST(EditorPlayer, DecodeSessionBudgetTracksTracksReclaimsOnDeleteAndOvershoots)
   };
 
   RealFileOpener opener;
-  EditorConfig cfg;
-  cfg.resource_root = video_path.parent_path().string();
-  cfg.asset_opener = &opener;
-  cfg.decode_session_budget = 1;
-
+  EditorConfig cfg{draft_path.parent_path().string(), &opener};
   auto created = MediaFlowEditor::create(cfg);
   ASSERT_TRUE(created.has_value());
   MediaFlowEditor& editor = *created.value();
-  auto budget = editor.decode_session_budget();
-  ASSERT_TRUE(budget != nullptr);
-  EXPECT_EQ(editor.decode_session_watermarks().budget, std::size_t{1});
-
-  // clone() 必须共享同一份 DecodeSessionBudget 实例。
-  auto cloned = editor.clone();
-  ASSERT_TRUE(cloned.has_value());
-  EXPECT_EQ(cloned.value()->decode_session_budget().get(), budget.get());
-
-  // 先放一个 prewarm 占满 1 路预算；2 轨视频建图时应踢掉 prewarm 并超发记账为 active=2。
-  auto prewarm = budget->acquire(mediaflow::pipeline::SessionClass::prewarm);
-  ASSERT_TRUE(prewarm.has_value());
-  EXPECT_EQ(editor.decode_session_watermarks().prewarmed, std::size_t{1});
-
-  const std::string two_tracks = two_track_draft(video_path.filename().string(), 1000);
-  const std::string one_track = media_draft(video_path.filename().string(), 1000);
-  ASSERT_TRUE(editor.load(two_tracks).ok());
+  ASSERT_TRUE(editor.load(draft_json).ok());
+  EXPECT_TRUE(editor.warnings().empty());
 
   FakeSurface surface;
   ASSERT_TRUE(editor.attach_surface(surface).ok());
-  EXPECT_FALSE(prewarm.value().valid());
-  EXPECT_EQ(editor.decode_session_watermarks().prewarmed, std::size_t{0});
-  EXPECT_EQ(editor.decode_session_watermarks().active, std::size_t{2});
-  // 超载期间新的 prewarm / thumbnail 严格受阻。
-  EXPECT_FALSE(budget->acquire(mediaflow::pipeline::SessionClass::prewarm).has_value());
-  EXPECT_FALSE(budget->acquire(mediaflow::pipeline::SessionClass::thumbnail).has_value());
+  MediaFlowPlayer& player = editor.player();
 
-  // 增量删掉 1 条视频轨：被删轨的 Lease 立即 RAII 归还，active 从 2 降到 1。
-  ASSERT_TRUE(editor.load(one_track).ok());
-  EXPECT_EQ(editor.decode_session_watermarks().active, std::size_t{1});
+  // 1. Clip 1 (BigBuckBunny [0, 3s))
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(500)).ok());
+  const std::uint64_t p1 = surface.presented();
+  EXPECT_TRUE(p1 > 0);
 
-  // 彻底释放资源后归零。
+  // 2. 同源硬切 Clip 2 (BigBuckBunny [3s, 6s))
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(3500)).ok());
+  const std::uint64_t p2 = surface.presented();
+  EXPECT_TRUE(p2 > p1);
+
+  // 3. 异源硬切 Clip 3 (Sintel [6s, 10s))
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(7000)).ok());
+  const std::uint64_t p3 = surface.presented();
+  EXPECT_TRUE(p3 > p2);
+
+  // 4. 异源交叠转场 [9s, 10s) (Sintel + BigBuckBunny 双路并发叠化)
+  ASSERT_TRUE(player.seek(std::chrono::milliseconds(9500)).ok());
+  const std::uint64_t p4 = surface.presented();
+  EXPECT_TRUE(p4 > p3);
+
   ASSERT_TRUE(editor.release_resources().ok());
-  EXPECT_EQ(editor.decode_session_watermarks().active, std::size_t{0});
 }

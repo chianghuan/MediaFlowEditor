@@ -347,7 +347,7 @@ class MediaFlowGrabber::Impl {
       }
     }
 
-    const core::VideoResult result = core::sync_wait(graph_->video().flow().execute(token));
+    const core::VideoResult result = core::sync_wait(graph_->video().execute(token));
     if (result.status == core::StageStatus::cancelled) {
       return ErrorCode::cancelled;
     }

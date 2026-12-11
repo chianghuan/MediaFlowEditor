@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Jiang Huan. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
 
-#include "mediaflow/pipeline/video_decode_stage.hpp"
+#include "mediaflow/pipeline/clip_decoder.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <optional>
 #include <utility>
+
+#include "mediaflow/core/runtime/run_on.hpp"
 
 namespace mediaflow::pipeline {
 
@@ -56,23 +58,22 @@ bool trace_scrub_enabled() noexcept {
 
 }  // namespace
 
-VideoDecodeStage::VideoDecodeStage(std::string_view name, core::Executor& executor,
-                                   std::unique_ptr<hal::IVideoDecoder> decoder,
-                                   DemuxStage& demux, VideoDecodeConfig config,
-                                   DecodeSessionBudget::Lease session_lease)
-    : core::VideoStage(name, executor),
-      session_lease_(std::move(session_lease)),
+ClipDecoder::ClipDecoder(std::string_view name, core::Executor& executor,
+                         std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
+                         VideoDecodeConfig config)
+    : name_(name),
+      executor_(executor),
       decoder_(std::move(decoder)),
       demux_(demux),
-      config_(config),
-      reorder_(config.reorder_budget) {}
+      config_(std::move(config)),
+      reorder_(config_.reorder_budget) {}
 
-DecodeCursorSnapshot VideoDecodeStage::cursor_snapshot() const noexcept {
+DecodeCursorSnapshot ClipDecoder::cursor_snapshot() const noexcept {
   std::lock_guard<std::mutex> lock(cursor_mutex_);
   return cursor_snapshot_;
 }
 
-void VideoDecodeStage::publish_cursor() noexcept {
+void ClipDecoder::publish_cursor() noexcept {
   DecodeCursorSnapshot snap;
   snap.active = have_epoch_;
   snap.can_continue_forward = have_epoch_ && !stream_continuity_broken_ && !demux_exhausted_;
@@ -90,7 +91,13 @@ void VideoDecodeStage::publish_cursor() noexcept {
   cursor_snapshot_ = snap;
 }
 
-core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& token) {
+core::Task<VideoResult> ClipDecoder::decode(const core::VideoToken& token) {
+  return core::run_on<VideoResult>(
+      executor_, token, name_, metrics_,
+      [this, &token]() -> core::Task<VideoResult> { return decode_on_executor(token); });
+}
+
+core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& token) {
   if (token.cancelled()) {
     co_return VideoResult::cancelled();
   }
@@ -100,20 +107,19 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
   co_await execution_lock_.acquire();
   ExecutionLock::Guard lock_guard(execution_lock_);
   struct CursorPublisher {
-    VideoDecodeStage* self;
+    ClipDecoder* self;
     ~CursorPublisher() { self->publish_cursor(); }
   } cursor_publisher{this};
   if (token.cancelled()) {
     co_return VideoResult::cancelled();
   }
 
-  // 本拍的素材请求由控制面按时间线解析。转场重叠时本层只解 A 片段，
-  // B 片段的混合由后续阶段承担。
+  // 本拍的素材请求由上层 RenderPlan / 控制面解析。
   std::optional<core::ClipRequest> request;
   if (!token.clips.empty()) {
     request = token.clips.front();
   } else if (token.clip_plan) {
-    // 控制面已解析过且本轨没有片段：编辑语义上此刻无素材。
+    // 控制面已解析过且本片段此刻无素材。
     co_return VideoResult::no_material();
   }
 
@@ -189,10 +195,10 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       // 先发布本 token 的代次，旧代次的在途预读随之作废（design D4）。
       demux_.set_epoch(token.context.epoch);
       // barrier 已把 Source 物理定位到本次落点时，消费者只做本地重置，
-      // 禁止每条链各自再 seek reader（design D5）。
+      // 禁止各自再 seek reader（design D5）。
       if (!demux_.positioned_for(token.context.epoch, seek_target)) {
         // demux 取包/定位可能在 IO 执行器上推进；用 await_on 保证恢复后仍在解码 strand。
-        const core::Status sought = co_await core::await_on(executor(), demux_.seek(seek_target));
+        const core::Status sought = co_await core::await_on(executor_, demux_.seek(seek_target));
         if (!sought.ok()) {
           if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
             co_return VideoResult::cancelled();
@@ -222,7 +228,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
         co_return VideoResult::cancelled();
       }
       core::Expected<SourcePacket> packet = co_await core::await_on(
-          executor(), demux_.next(token.context.cancel, token.context.epoch));
+          executor_, demux_.next(token.context.cancel, token.context.epoch));
       if (!packet) {
         if (packet.error() == ErrorCode::cancelled || token.cancelled()) {
           co_return VideoResult::cancelled();
@@ -305,7 +311,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     // 长解码 token 周期性真实让出一次，回收同步恢复链累积的 C 栈帧。
     if (inline_packets >= kMaxInlinePacketsBeforeYield) {
       inline_packets = 0;
-      co_await RescheduleAwaiter{executor()};
+      co_await RescheduleAwaiter{executor_};
       if (token.cancelled()) {
         co_return VideoResult::cancelled();
       }
@@ -367,7 +373,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       last_decoded_pts_.reset();
       packets = 0;
       probes = 0;
-      const core::Status sought = co_await core::await_on(executor(), demux_.seek(source_ts));
+      const core::Status sought = co_await core::await_on(executor_, demux_.seek(source_ts));
       if (!sought.ok()) {
         if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
           co_return VideoResult::cancelled();
@@ -406,7 +412,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
 
     // 取包是异步的：容器 IO 在独立执行器上预读，解码线程不因等 IO 而阻塞。
     core::Expected<SourcePacket> packet = co_await core::await_on(
-        executor(), demux_.next(token.context.cancel, token.context.epoch));
+        executor_, demux_.next(token.context.cancel, token.context.epoch));
     if (!packet) {
       if (packet.error() == ErrorCode::cancelled || token.cancelled()) {
         co_return VideoResult::cancelled();
@@ -514,14 +520,6 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     // 本拍又前进了一个包：探测预算用于确认目标帧确实不会再来。
     ++probes;
   }
-}
-
-bool trace_scrub_enabled() noexcept {
-  static const bool enabled = [] {
-    const char* env = std::getenv("MEDIAFLOW_TRACE_SCRUB");
-    return env != nullptr && env[0] != '\0' && env[0] != '0';
-  }();
-  return enabled;
 }
 
 }  // namespace mediaflow::pipeline

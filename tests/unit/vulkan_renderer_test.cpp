@@ -10,8 +10,6 @@
 #include "mediaflow/core/runtime/epoch_source.hpp"
 #include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/hal/renderer.hpp"
-#include "mediaflow/pipeline/gpu_color_convert_stage.hpp"
-#include "mediaflow/pipeline/upload_stage.hpp"
 #include "mediaflow/platform/vulkan/vulkan_renderer.hpp"
 #include "support/test_framework.hpp"
 
@@ -321,76 +319,45 @@ TEST(VulkanRenderer, RespectsCancelledTokenAndResetsPoolsSafely) {
   renderer.reset_pools();
 }
 
-TEST(VulkanRenderer, UploadAndGpuColorConvertStageChainWorksEndToEnd) {
+TEST(VulkanRenderer, ImportAndGpuColorConvertNv12WorksEndToEnd) {
   VulkanRenderer renderer;
   if (!renderer.valid()) {
     return;
   }
 
-  class StaticNv12Source final : public mediaflow::core::VideoStage {
-   public:
-    StaticNv12Source(mediaflow::core::Executor& ex, std::uint32_t w, std::uint32_t h)
-        : mediaflow::core::VideoStage("src", ex),
-          pool_(mediaflow::core::byte_buffer_traits(static_cast<std::size_t>(w) * h * 3U / 2U), 2),
-          w_(w),
-          h_(h) {}
-
-   protected:
-    mediaflow::core::Task<mediaflow::core::VideoResult> on_execute(
-        const mediaflow::core::VideoToken&) override {
-      auto handle = pool_.acquire();
-      auto* data = static_cast<std::uint8_t*>(handle.data());
-      // BT.709 limited 纯蓝 (Y=32, U=240, V=118)
-      const std::size_t y_bytes = static_cast<std::size_t>(w_) * h_;
-      std::fill(data, data + y_bytes, std::uint8_t{32});
-      for (std::size_t i = y_bytes; i + 1 < y_bytes + y_bytes / 2U; i += 2) {
-        data[i] = 240;
-        data[i + 1] = 118;
-      }
-      co_return mediaflow::core::VideoResult::success(FrameRef(std::move(handle)));
-    }
-
-   private:
-    mediaflow::core::FrameBufferPool pool_;
-    std::uint32_t w_ = 0;
-    std::uint32_t h_ = 0;
-  };
-
   constexpr std::uint32_t kW = 8;
   constexpr std::uint32_t kH = 4;
-  auto& gpu_ex = renderer.context().executor();
+  std::vector<std::uint8_t> nv12(static_cast<std::size_t>(kW) * kH * 3U / 2U);
+  const std::size_t y_bytes = static_cast<std::size_t>(kW) * kH;
+  // BT.709 limited 纯蓝 (Y=32, U=240, V=118)
+  std::fill(nv12.begin(), nv12.begin() + static_cast<std::ptrdiff_t>(y_bytes), std::uint8_t{32});
+  for (std::size_t i = y_bytes; i + 1 < nv12.size(); i += 2) {
+    nv12[i] = 240;
+    nv12[i + 1] = 118;
+  }
 
-  mediaflow::pipeline::UploadConfig ucfg;
-  ucfg.input_kind = TextureKind::cpu_buffer;
-  ucfg.texture = TextureDescriptor{TextureKind::native_texture, PixelFormat::nv12, kW, kH};
-  ucfg.color = ColorInfo{ColorPrimaries::bt709, TransferFunction::sdr, MatrixCoefficients::bt709,
-                         ColorRange::limited, BitDepth::bit8};
+  ExternalTexture ext;
+  ext.native_handle = nv12.data();
+  ext.kind = TextureKind::cpu_buffer;
+  ext.format = PixelFormat::nv12;
+  ext.width = kW;
+  ext.height = kH;
+  ext.color = ColorInfo{ColorPrimaries::bt709, TransferFunction::sdr, MatrixCoefficients::bt709,
+                        ColorRange::limited, BitDepth::bit8};
+  auto imported = renderer.context().import_texture(ext);
+  ASSERT_TRUE(imported.has_value());
 
-  mediaflow::pipeline::GpuColorConvertConfig ccfg;
-  ccfg.output_width = kW;
-  ccfg.output_height = kH;
-  ccfg.output_format = PixelFormat::bgra8;
-  ccfg.output_color = working_color();
+  GpuColorConvertRequest creq;
+  creq.input = imported.value().frame;
+  creq.output_width = kW;
+  creq.output_height = kH;
+  creq.output_format = PixelFormat::bgra8;
+  creq.output_color = working_color();
+  auto converted = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  ASSERT_TRUE(converted.has_value());
+  ASSERT_TRUE(converted.value().frame.valid());
 
-  mediaflow::core::VideoFlowBuilder builder;
-  auto& src = builder.add_stage<StaticNv12Source>(gpu_ex, kW, kH);
-  auto& upload =
-      builder.add_stage<mediaflow::pipeline::UploadStage>("upload", gpu_ex, renderer.context(),
-                                                          ucfg);
-  auto& convert = builder.add_stage<mediaflow::pipeline::GpuColorConvertStage>(
-      "gpu_cc", gpu_ex, *renderer.color_processor(), ccfg);
-  ASSERT_EQ(builder.connect(src, upload), mediaflow::core::FlowError::none);
-  ASSERT_EQ(builder.connect(upload, convert), mediaflow::core::FlowError::none);
-  ASSERT_EQ(builder.set_output(convert), mediaflow::core::FlowError::none);
-
-  mediaflow::core::VideoFlowBuildResult built = builder.build();
-  ASSERT_TRUE(built.ok());
-
-  auto res = mediaflow::core::sync_wait(built.flow.execute(VideoToken{}));
-  ASSERT_EQ(res.status, mediaflow::core::StageStatus::ok);
-  ASSERT_TRUE(res.frame.valid());
-
-  const auto px = readback_texture(renderer, res.frame, kW, kH);
+  const auto px = readback_texture(renderer, converted.value().frame, kW, kH);
   ASSERT_EQ(px.size(), static_cast<std::size_t>(kW * kH * 4U));
   EXPECT_NEAR(px[0], 255, 5);  // B
   EXPECT_NEAR(px[1], 0, 5);    // G

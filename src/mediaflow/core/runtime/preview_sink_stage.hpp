@@ -49,6 +49,9 @@ class PreviewSinkStage final : public VideoStage {
   // 停机/拆除前调用：立刻取消定时器并以 cancelled 唤醒所有挂起的待呈帧，释放槽位。
   void abort() noexcept;
 
+  // 直接消费已算出的上游帧结果（供 RenderPlan 直线管线使用，不依赖 BasicFlow / inputs_）。
+  Task<VideoResult> consume(const VideoToken& token, VideoResult upstream);
+
   // 最近一次成功呈现的耗时；skipped / cancelled / 失败不更新该值。
   std::chrono::nanoseconds present_latency() const noexcept { return present_latency_; }
   std::size_t presented() const noexcept { return presented_; }
@@ -63,6 +66,8 @@ class PreviewSinkStage final : public VideoStage {
   struct PacerState;
 
   bool late(const VideoToken& token) const;
+  Task<VideoResult> consume_on_executor(const VideoToken& token, VideoResult upstream,
+                                        std::chrono::steady_clock::time_point started);
   void drive_paced();
   void schedule_drive_on_executor() noexcept;
 

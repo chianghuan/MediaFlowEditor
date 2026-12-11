@@ -15,7 +15,9 @@ add_library(mediaflow_core STATIC
   runtime/effect_stage.cpp
   runtime/epoch_source.cpp
   runtime/export_sink_stage.cpp
+  runtime/frame_graph_executor.cpp
   runtime/preview_sink_stage.cpp
+  runtime/render_plan.cpp
   runtime/keyframe_index.cpp
   runtime/lifecycle.cpp
   runtime/media_clock.cpp

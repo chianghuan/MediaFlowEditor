@@ -9,6 +9,8 @@
 - [flow_compiler.hpp](../src/mediaflow/core/runtime/flow_compiler.hpp)
 - [stage.hpp](../src/mediaflow/core/runtime/stage.hpp) / [video_stage.hpp](../src/mediaflow/core/runtime/video_stage.hpp) / [audio_stage.hpp](../src/mediaflow/core/runtime/audio_stage.hpp)
 
+> **架构演进说明**：视频渲染管线已全面迁移至每帧声明式微 DAG（`RenderPlan` + `FrameGraphExecutor` + `ClipSessionManager`），`editor::VideoFlow::execute()` 直接串联 `RenderPlan -> execute_render_plan() -> FrameSink::consume()`，不再通过 `BasicFlowCompiler` 为视频按轨编译静态持久链；详情请阅读 [render_plan_architecture.md](render_plan_architecture.md)。本文所述的 `BasicFlow` / `BasicFlowBuilder` / `BasicFlowCompiler` 当前主要服务于 `AudioFlow` 以及静态 DAG 核心运行时契约。
+
 > 注：原非模板 `Flow` / `FlowBuilder` / `FlowCompiler` / `Stage` 已重构为模板骨架 `BasicFlow<TokenT, Result>`、`BasicFlowBuilder`、`BasicFlowCompiler`、`BasicStage`，并对外提供视频别名 `VideoFlow` / `VideoFlowBuilder` / `VideoFlowCompiler` / `VideoStage` 与音频别名 `AudioFlowGraph` / `AudioFlowBuilder` / `AudioFlowCompiler` / `AudioStage`。下文中为简洁起见统称 `Flow` / `FlowBuilder` / `FlowCompiler` / `Stage`。
 
 ## 1. 定位与职责边界

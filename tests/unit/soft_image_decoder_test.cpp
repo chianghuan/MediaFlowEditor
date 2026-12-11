@@ -25,7 +25,6 @@ extern "C" {
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/exporter.hpp"
-#include "mediaflow/pipeline/image_source_stage.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
 #include "support/test_framework.hpp"
 
@@ -36,9 +35,7 @@ using mediaflow::core::ErrorCode;
 using mediaflow::core::Expected;
 using mediaflow::core::InlineExecutor;
 using mediaflow::core::SourceId;
-using mediaflow::core::StageStatus;
 using mediaflow::core::Status;
-using mediaflow::core::VideoResult;
 using mediaflow::core::VideoToken;
 using mediaflow::draft::AssetOpener;
 using mediaflow::editor::EditorConfig;
@@ -51,7 +48,6 @@ using mediaflow::hal::DecodedImage;
 using mediaflow::hal::IImageDecoder;
 using mediaflow::hal::ImageDecodeOptions;
 using mediaflow::hal::PixelFormat;
-using mediaflow::pipeline::ImageSourceStage;
 using mediaflow::platform::common::DesktopCpuRenderer;
 
 struct TempDir {
@@ -273,48 +269,7 @@ TEST(SoftImageDecoder, InvalidAndMissingPathsReturnErrors) {
             ErrorCode::container_open_failed);
 }
 
-TEST(ImageSourceStage, PrefersPlatformBackendAndFallsBackToFfmpegWithCaching) {
-  TempDir dir("stage_cache");
-  const std::filesystem::path bmp_path = dir.path / "card.bmp";
-  const std::vector<std::uint8_t> bgra(4U * 4U * 4U, 200U);
-  ASSERT_TRUE(write_bgra_bmp(bmp_path, 4, 4, bgra));
-
-  InlineExecutor exec;
-  DesktopCpuRenderer renderer;
-  int stub_calls = 0;
-  std::vector<std::unique_ptr<IImageDecoder>> decoders;
-  // 首位原生桩返回 unsupported_format，验证自动回落到第二位 FFmpeg 软解，且只解码一次。
-  decoders.push_back(std::make_unique<CountingStubImageDecoder>(false, &stub_calls));
-  decoders.push_back(std::make_unique<FFmpegSoftImageDecoder>());
-
-  std::unordered_map<SourceId, std::string> paths{{SourceId{7}, bmp_path.string()}};
-  ImageSourceStage stage("track.1.image", exec, renderer.context(), std::move(decoders),
-                         std::move(paths));
-
-  VideoToken token;
-  token.context.epoch = 1;
-  token.context.id = 1;
-  mediaflow::core::ClipRequest req;
-  req.clip_id = 1;
-  req.track = 1;
-  req.source = 7;
-  token.clips.push_back(req);
-
-  const VideoResult r1 = mediaflow::core::sync_wait(stage.execute(token));
-  ASSERT_EQ(r1.status, StageStatus::ok);
-  ASSERT_TRUE(r1.frame.valid());
-  EXPECT_EQ(stub_calls, 1);
-  EXPECT_EQ(stage.cached_count(), std::size_t{1});
-
-  // 第二拍直接命中缓存，不再调用任何解码器。
-  token.context.id = 2;
-  const VideoResult r2 = mediaflow::core::sync_wait(stage.execute(token));
-  ASSERT_EQ(r2.status, StageStatus::ok);
-  ASSERT_TRUE(r2.frame.valid());
-  EXPECT_EQ(stub_calls, 1);
-}
-
-TEST(ImageSourceStage, EndToEndImageDraftExportsToMp4) {
+TEST(SoftImageDecoder, EndToEndImageDraftExportsToMp4) {
   TempDir dir("e2e_export");
   const std::filesystem::path png_path = dir.path / "cover.png";
   std::vector<std::uint8_t> rgba(64U * 64U * 4U, 0);

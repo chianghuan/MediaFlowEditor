@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "canvas": {"width": 1280, "height": 720},
+  "assets": [
+    {"id": "bbb", "path": "../media-720p/BigBuckBunny-720p-av.mp4"},
+    {"id": "sintel", "path": "../media-720p/Sintel-720p.mp4"}
+  ],
+  "tracks": [
+    {
+      "id": "v-main",
+      "kind": "video",
+      "clips": [
+        {
+          "type": "video",
+          "asset": "bbb",
+          "layer": 0,
+          "volume": 0,
+          "timeline": {"start": 0, "end": 3000},
+          "source": {"in": 0, "out": 3000}
+        },
+        {
+          "type": "video",
+          "asset": "bbb",
+          "layer": 0,
+          "volume": 0,
+          "timeline": {"start": 3000, "end": 6000},
+          "source": {"in": 5000, "out": 8000}
+        },
+        {
+          "type": "video",
+          "asset": "sintel",
+          "layer": 0,
+          "volume": 0,
+          "timeline": {"start": 6000, "end": 10000},
+          "source": {"in": 0, "out": 4000}
+        },
+        {
+          "type": "video",
+          "asset": "bbb",
+          "layer": 0,
+          "volume": 0,
+          "timeline": {"start": 9000, "end": 13000},
+          "source": {"in": 1000, "out": 5000}
+        }
+      ]
+    }
+  ]
+}

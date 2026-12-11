@@ -9,8 +9,6 @@
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/video_flow.hpp"
 #include "mediaflow/hal/renderer.hpp"
-#include "mediaflow/pipeline/gpu_color_convert_stage.hpp"
-#include "mediaflow/pipeline/upload_stage.hpp"
 #include "mediaflow/platform/apple/metal_renderer.hpp"
 #include "support/test_framework.hpp"
 

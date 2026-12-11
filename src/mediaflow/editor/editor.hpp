@@ -30,7 +30,6 @@
 #include "mediaflow/editor/exporter.hpp"
 #include "mediaflow/editor/grabber.hpp"
 #include "mediaflow/editor/player.hpp"
-#include "mediaflow/pipeline/session_budget.hpp"
 
 namespace mediaflow::hal {
 class IAudioOutput;
@@ -61,11 +60,8 @@ struct EditorConfig {
   std::chrono::milliseconds drain_timeout{2000};
   // 暂停态单帧刷新的等待超时上限；<= 0 时回落到默认值 2000ms。
   std::chrono::milliseconds refresh_timeout{2000};
-  // 解码会话软预算上限（仅在 shared_decode_budget 为空时生效）：
-  // 限制 prewarm / thumbnail 并发并作为 playback / transition 的抢占水位。
-  std::size_t decode_session_budget = 12;
-  // 可选：多个独立 Editor 共享同一份全局解码会话预算。
-  std::shared_ptr<pipeline::DecodeSessionBudget> shared_decode_budget = nullptr;
+  // 解码会话软上限（传给 ClipSessionManager，默认 12 路；active 与交叠转场必达允许超发）。
+  std::size_t decode_session_soft_limit = 12;
 };
 
 class MediaFlowEditor {
@@ -92,10 +88,6 @@ class MediaFlowEditor {
   const std::vector<std::string>& warnings() const noexcept { return warnings_; }
   // 轨道显示顺序（草稿 tracks[] 原顺序）。
   const std::vector<core::TrackId>& track_order() const noexcept { return track_order_; }
-
-  // 查询当前解码会话预算水位（active / prewarmed / budget）。
-  pipeline::DecodeSessionBudget::Watermarks decode_session_watermarks() const noexcept;
-  std::shared_ptr<pipeline::DecodeSessionBudget> decode_session_budget() const noexcept;
 
   // 渲染参数版本：合成阶段每拍取用一次，替换版本不重建图。
   core::EffectParamsVersion& effect_params() noexcept;

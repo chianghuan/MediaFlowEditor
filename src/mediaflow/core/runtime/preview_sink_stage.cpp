@@ -11,6 +11,7 @@
 
 #include "mediaflow/core/coroutine/callback_awaiter.hpp"
 #include "mediaflow/core/coroutine/detached.hpp"
+#include "mediaflow/core/runtime/run_on.hpp"
 
 namespace mediaflow::core {
 
@@ -293,6 +294,25 @@ Task<VideoResult> PreviewSinkStage::on_execute(const VideoToken& token) {
   }
 
   VideoResult upstream = co_await execute_input(0, token);
+  co_return co_await consume_on_executor(token, std::move(upstream), started);
+}
+
+Task<VideoResult> PreviewSinkStage::consume(const VideoToken& token, VideoResult upstream) {
+  return run_on<VideoResult>(executor(), token, name(), metrics(),
+                             [this, &token, res = std::move(upstream)]() mutable -> Task<VideoResult> {
+                               {
+                                 std::lock_guard<std::mutex> lock(state_->mutex);
+                                 if (state_->aborted) {
+                                   co_return VideoResult::cancelled();
+                                 }
+                               }
+                               const std::chrono::steady_clock::time_point started = now_();
+                               co_return co_await consume_on_executor(token, std::move(res), started);
+                             });
+}
+
+Task<VideoResult> PreviewSinkStage::consume_on_executor(
+    const VideoToken& token, VideoResult upstream, std::chrono::steady_clock::time_point started) {
   if (upstream.status != StageStatus::ok) {
     if (upstream.status == StageStatus::skipped) {
       ++skipped_;

@@ -11,6 +11,7 @@
 
 #include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/executor/executor.hpp"
+#include "mediaflow/core/runtime/run_on.hpp"
 #include "mediaflow/core/runtime/stage_result.hpp"
 #include "mediaflow/core/trace/metrics.hpp"
 
@@ -26,22 +27,8 @@ class BasicStage {
   BasicStage& operator=(const BasicStage&) = delete;
 
   Task<Result> execute(const TokenT& token) {
-    if (token.context.cancelled()) {
-      co_return Result::cancelled();
-    }
-
-    co_await schedule_on(executor_);
-    if (token.context.cancelled()) {
-      co_return Result::cancelled();
-    }
-
-    PhaseTimer wall(metrics_);
-    Result result = co_await await_on(executor_, on_execute(token));
-    wall.record(WaitPhase::wall, name_, token.context);
-    if (token.context.cancelled()) {
-      co_return Result::cancelled();
-    }
-    co_return result;
+    return run_on<Result>(executor_, token, name_, metrics_,
+                          [this, &token]() { return on_execute(token); });
   }
 
   std::string_view name() const noexcept { return name_; }

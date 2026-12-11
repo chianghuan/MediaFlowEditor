@@ -575,7 +575,7 @@ TEST(VideoFlow, SameGopForwardSeekSkipsReaderSeekAndDecoderFlush) {
     token.active_tracks.push_back(1);
 
     const mediaflow::core::VideoResult res =
-        mediaflow::core::sync_wait(video.flow().execute(token));
+        mediaflow::core::sync_wait(video.execute(token));
     ASSERT_EQ(res.status, mediaflow::core::StageStatus::ok);
     ASSERT_TRUE(committer.last.valid());
   };

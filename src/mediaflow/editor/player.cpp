@@ -290,7 +290,7 @@ void retire_orphaned_session(OrphanedSession orphan) {
 
 core::Task<void> run_token(std::shared_ptr<PlayerSession> session, InFlightGuard guard,
                            VideoToken token, core::TokenAdmission::Slot slot) {
-  VideoResult result = co_await session->graph->video().flow().execute(token);
+  VideoResult result = co_await session->graph->video().execute(token);
   slot.release();
 
   if (result.status == StageStatus::ok) {
@@ -312,7 +312,7 @@ core::Task<void> run_token(std::shared_ptr<PlayerSession> session, InFlightGuard
 
 core::Task<void> run_refresh(std::shared_ptr<PlayerSession> session, InFlightGuard guard,
                              VideoToken token, std::shared_ptr<RefreshCompletion> completion) {
-  VideoResult result = co_await session->graph->video().flow().execute(token);
+  VideoResult result = co_await session->graph->video().execute(token);
   {
     std::lock_guard<std::mutex> lock(completion->mutex);
     completion->result = std::move(result);
@@ -762,6 +762,10 @@ class MediaFlowPlayer::Impl {
     // 音频水位驱动：只要 SPSC 环缓剩余空间 >= 1 块，异步预渲染下一块样本。
     pump_audio_async(state);
 
+    // Dry-Run 前瞻有界预热：按当前播放头探测未来 2s 活跃片段并推进 L0/L1 预热与冷却回收。
+    session_->graph->video().prewarm_ahead(state.playhead, /*direction=*/1,
+                                           /*keyframe_scrub_mode=*/false);
+
     // 长期过载追帧：如果主时钟已经越过待发视频帧号，先 skip_to 跳过尚未发出的过期帧。
     const std::uint64_t current = playback_index(state.playhead);
     if (current > pump_.next_index()) {
@@ -968,7 +972,7 @@ class MediaFlowPlayer::Impl {
     }
 
     // 从不早于当前播放头的下一帧号起泵：避免 pause seek / end_scrub 的 refresh_frame 在同代次下
-    // 已裁剪掉 playhead 之前的源帧，导致 floor 取整出的过期帧号在 VideoDecodeStage 里一路扫到 EOF。
+    // 已裁剪掉 playhead 之前的源帧，导致 floor 取整出的过期帧号在 ClipDecoder 里一路扫到 EOF。
     start_session(next_frame_index(playing_state.playhead), playing_state, now);
     return {};
   }
@@ -1156,6 +1160,9 @@ class MediaFlowPlayer::Impl {
     }
 
     session_->graph->video().set_scrub_hint(hint);
+    session_->graph->video().prewarm_ahead(
+        target, direction >= 0 ? 1 : -1,
+        /*keyframe_scrub_mode=*/(accuracy == core::SeekAccuracy::keyframe));
     if (const Status synced = sync_epoch(state.epoch, target); !synced.ok()) {
       return synced;
     }

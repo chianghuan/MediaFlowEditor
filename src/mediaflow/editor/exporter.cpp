@@ -147,7 +147,7 @@ core::Task<void> run_export_video_token(std::shared_ptr<PlayerGraph> graph,
                                         std::shared_ptr<ExportTokenSignal> signal,
                                         core::VideoToken token,
                                         core::TokenAdmission::Slot slot) {
-  const core::VideoResult result = co_await graph->video().flow().execute(token);
+  const core::VideoResult result = co_await graph->video().execute(token);
   slot.release();
   {
     std::lock_guard<std::mutex> lock(signal->mutex);

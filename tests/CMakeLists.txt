@@ -37,6 +37,7 @@ add_executable(mediaflow_unit_tests
   unit/lifecycle_test.cpp
   unit/observability_test.cpp
   unit/platform_queue_executor_test.cpp
+  unit/render_plan_test.cpp
   unit/renderer_test.cpp
   unit/effect_params_test.cpp
   unit/scrub_planner_test.cpp
@@ -47,16 +48,10 @@ add_executable(mediaflow_unit_tests
   unit/track_join_test.cpp
   unit/transport_test.cpp
   unit/thread_name_test.cpp
-  unit/upload_stage_test.cpp
   unit/video_decoder_test.cpp
-  unit/video_decode_stage_test.cpp
-  unit/source_prewarm_test.cpp
-  unit/color_convert_stage_test.cpp
-  unit/transform_stage_test.cpp
-  unit/transition_stage_test.cpp
-  unit/compositor_stage_test.cpp
+  unit/clip_decoder_test.cpp
+  unit/clip_session_manager_test.cpp
   unit/video_encode_mux_stage_test.cpp
-  unit/video_effect_stage_test.cpp
 )
 
 target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow::pipeline mediaflow_hal_mock)
@@ -116,9 +111,8 @@ if(MEDIAFLOW_FFMPEG_FOUND)
     unit/exporter_test.cpp
     unit/grabber_and_extract_test.cpp
     unit/present_geometry_test.cpp
+    unit/render_graph_e2e_test.cpp
     unit/soft_image_decoder_test.cpp
-    unit/source_gate_test.cpp
-    unit/source_runtime_test.cpp
     unit/epoch_barrier_test.cpp
     unit/video_surface_test.cpp
   )

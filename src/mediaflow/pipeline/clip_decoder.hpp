@@ -3,17 +3,19 @@
 
 #pragma once
 
-// VideoDecodeStage：视频解码阶段（design D3 实例复用 / D14 / 解码失败与 flush）。
+// ClipDecoder：无 Stage 壳的视频片段解码器（RenderPlan + run_on 架构下的核心解码单元）。
 //
 // 契约：
-// 1. 解码器实例由构造注入并持久持有，跨 token 复用；configure 只做一次。
-// 2. 压缩包按解码顺序从 DemuxStage 取，解码产物经 FrameReorderBuffer
+// 1. 不再继承 BasicStage，通过 core::run_on() 独立获得三道硬取消门、执行器切换与
+//    PhaseTimer 耗时埋点；与上游 DemuxStage 直接组合，不再存在空输入槽等图节点假象。
+// 2. 解码器实例由构造注入并持久持有，跨 token 复用；configure 只做一次。
+// 3. 压缩包按解码顺序从 DemuxStage 取，解码产物经 FrameReorderBuffer
 //    按呈现顺序（pts）释放；每个 token 至多产出一帧。
-// 3. epoch 变更（seek）、换片段/素材/方向都走 decoder.flush() + 重排缓冲清空；
-//    失败映射为 StageStatus::failed，不销毁解码器、不中断其它轨道。
-// 4. 解码目标由控制面解析的源时刻（ClipRequest::source_ts）给出；片段已越过
+// 4. epoch 变更（seek）、换片段/素材/方向都走 decoder.flush() + 重排缓冲清空；
+//    失败映射为 StageStatus::failed，不销毁解码器、不中断其它片段。
+// 5. 解码目标由控制面解析的源时刻（ClipRequest::source_ts）给出；片段已越过
 //    source_out 时返回 no_material，素材物理耗尽时返回 end_of_stream。
-// 5. 倒放复用正放的选择规则（pts <= source_ts 最近一帧），数据获取按 GOP 回退；
+// 6. 倒放复用正放的选择规则（pts <= source_ts 最近一帧），数据获取按 GOP 回退；
 //    重排缓冲始终保留当前帧：倒放、变速 < 1 与源帧率低于输出帧率都会重复请求同一帧。
 
 #include <atomic>
@@ -25,15 +27,18 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <string_view>
 
+#include "mediaflow/core/coroutine/task.hpp"
 #include "mediaflow/core/executor/executor.hpp"
-#include "mediaflow/core/runtime/video_stage.hpp"
+#include "mediaflow/core/runtime/video_result.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
+#include "mediaflow/core/trace/metrics.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
 #include "mediaflow/pipeline/demux_stage.hpp"
 #include "mediaflow/pipeline/frame_reorder.hpp"
 #include "mediaflow/pipeline/scrub_planner.hpp"
-#include "mediaflow/pipeline/session_budget.hpp"
 
 namespace mediaflow::pipeline {
 
@@ -62,15 +67,22 @@ struct DecodeCursorSnapshot {
   std::optional<std::chrono::nanoseconds> last_decoded_pts;
 };
 
-class VideoDecodeStage final : public core::VideoStage {
+class ClipDecoder final {
  public:
-  VideoDecodeStage(std::string_view name, core::Executor& executor,
-                   std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
-                   VideoDecodeConfig config, DecodeSessionBudget::Lease session_lease = {});
-  ~VideoDecodeStage() override = default;
+  ClipDecoder(std::string_view name, core::Executor& executor,
+              std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
+              VideoDecodeConfig config);
+  ~ClipDecoder() = default;
 
-  VideoDecodeStage(const VideoDecodeStage&) = delete;
-  VideoDecodeStage& operator=(const VideoDecodeStage&) = delete;
+  ClipDecoder(const ClipDecoder&) = delete;
+  ClipDecoder& operator=(const ClipDecoder&) = delete;
+
+  // 在专属解码执行器上受 run_on 治理（三道硬取消门 + PhaseTimer）解码一帧。
+  core::Task<core::VideoResult> decode(const core::VideoToken& token);
+
+  std::string_view name() const noexcept { return name_; }
+  core::Executor& executor() noexcept { return executor_; }
+  void set_metrics(const core::Metrics* metrics) noexcept { metrics_ = metrics; }
 
   const VideoDecodeConfig& config() const noexcept { return config_; }
   hal::IVideoDecoder& decoder() noexcept { return *decoder_; }
@@ -81,15 +93,14 @@ class VideoDecodeStage final : public core::VideoStage {
     return flush_count_.load(std::memory_order_relaxed);
   }
 
- protected:
-  core::Task<core::VideoResult> on_execute(const core::VideoToken& token) override;
-
  private:
+  core::Task<core::VideoResult> decode_on_executor(const core::VideoToken& token);
   void publish_cursor() noexcept;
 
-  // 声明顺序：session_lease_ 先于 decoder_ 构造、晚于 decoder_ 析构，
-  // 确保先释放底层硬解/软解资源，再归还解码会话预算名额。
-  DecodeSessionBudget::Lease session_lease_;
+  std::string name_;
+  core::Executor& executor_;
+  const core::Metrics* metrics_ = nullptr;
+
   std::unique_ptr<hal::IVideoDecoder> decoder_;
   DemuxStage& demux_;
   VideoDecodeConfig config_;
@@ -116,9 +127,9 @@ class VideoDecodeStage final : public core::VideoStage {
   // （seek 后段起点仍晚于目标）无限重试。
   bool gop_seek_armed_ = true;
 
-  // 同一时刻只允许一个 token 在解码器内推进：stage 的 epoch/重排缓冲/取包都不
+  // 同一时刻只允许一个 token 在解码器内推进：解码器的 epoch/重排缓冲/取包都不
   // 支持重入，而 strand 在协程挂起时会让出，其它 token 会落在同一段代码上。
-  // 分属其它 strand 的阶段不受此锁影响，仍可与解码并行（流水线重叠）。
+  // 分属其它 strand 的片段或渲染算子不受此锁影响，仍可与解码并行（流水线重叠）。
   class ExecutionLock {
    public:
     explicit ExecutionLock(core::Executor& executor) : executor_(executor) {}
@@ -175,7 +186,7 @@ class VideoDecodeStage final : public core::VideoStage {
     std::deque<std::coroutine_handle<>> waiters_;
   };
 
-  ExecutionLock execution_lock_{executor()};
+  ExecutionLock execution_lock_{executor_};
 };
 
 }  // namespace mediaflow::pipeline

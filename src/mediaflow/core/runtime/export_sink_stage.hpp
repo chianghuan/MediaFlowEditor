@@ -60,6 +60,9 @@ class ExportSinkStage final : public VideoStage {
   void resume(TokenId next_token_id, std::chrono::nanoseconds last_committed_ts,
               bool has_committed = true) noexcept;
 
+  // 直接消费已算出的上游帧结果（供 RenderPlan 直线管线使用，不依赖 BasicFlow / inputs_）。
+  Task<VideoResult> consume(const VideoToken& token, VideoResult upstream);
+
  protected:
   Task<VideoResult> on_execute(const VideoToken& token) override;
 
@@ -71,6 +74,7 @@ class ExportSinkStage final : public VideoStage {
 
   // 提交所有已到齐的连续前缀；返回首个错误。
   Status commit_ready();
+  VideoResult consume_on_executor(const VideoToken& token, VideoResult upstream);
 
   IFrameCommitter& committer_;
   TransparentFrameFactory transparent_frame_;

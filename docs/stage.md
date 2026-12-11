@@ -12,7 +12,9 @@
 - [frame_ref.hpp](../src/mediaflow/core/runtime/frame_ref.hpp) / [layer_sample.hpp](../src/mediaflow/core/runtime/layer_sample.hpp)
 - [track_join.hpp](../src/mediaflow/core/runtime/track_join.hpp) / [track_join.cpp](../src/mediaflow/core/runtime/track_join.cpp)
 
-> 注：`Stage` 已泛化为模板基类 `BasicStage<TokenT, Result>`，视频链路别名为 `VideoStage`（载荷 `VideoToken` / `VideoResult`），音频链路别名为 `AudioStage`（载荷 `AudioRequest` / `AudioResult`）。下文以视频侧 `VideoStage` / `VideoToken` / `VideoResult` 为主展开说明，通用契约同样适用于音频阶段。
+> **架构演进说明（视频 vs 音频）**：视频渲染主链路已迁移至 [render_plan_architecture.md](render_plan_architecture.md) 所述的 `RenderPlan + FrameGraphExecutor + run_on + ClipSessionManager + ClipDecoder` 架构（不再为视频构建静态多轨 `Stage` 链）。`BasicStage` 现将核心的协程取消门/切执行器/耗时打点委托给独立组合子 [run_on.hpp](../src/mediaflow/core/runtime/run_on.hpp)，并继续服务于音频图（`AudioFlow`）、离线导出编码封装（`VideoEncodeStage` / `MuxerStage`）以及终端 `PreviewSinkStage` / `ExportSinkStage`。
+
+> 注：`Stage` 已泛化为模板基类 `BasicStage<TokenT, Result>`，视频链路别名为 `VideoStage`（载荷 `VideoToken` / `VideoResult`），音频链路别名为 `AudioStage`（载荷 `AudioRequest` / `AudioResult`）。下文以通用契约展开说明。
 
 ## 1. 定位
 
@@ -58,22 +60,31 @@ graph LR
 
 ### 3.1 入口调度、自动取消检查与耗时打点
 
-`BasicStage::execute()` 的实现是固定的模板方法（[stage.hpp](../src/mediaflow/core/runtime/stage.hpp)）：
+`BasicStage::execute()` 是固定的模板方法（[stage.hpp](../src/mediaflow/core/runtime/stage.hpp)），其执行治理逻辑现已抽离为独立自由函数组合子 `core::run_on()`（[run_on.hpp](../src/mediaflow/core/runtime/run_on.hpp)），供 `BasicStage`、`ClipDecoder`、`FrameGraphExecutor` 以及 `PreviewSinkStage` / `ExportSinkStage::consume()` 共同复用：
 
 ```cpp
+// stage.hpp
 Task<Result> BasicStage::execute(const TokenT& token) {
+  return run_on<Result>(executor_, token, name_, metrics_,
+                        [this, &token]() -> Task<Result> { return on_execute(token); });
+}
+
+// run_on.hpp
+template <class Result, class TokenT, class Fn>
+Task<Result> run_on(Executor& executor, const TokenT& token, std::string_view metric_name,
+                    const Metrics* metrics, Fn fn) {
   if (token.context.cancelled()) {
     co_return Result::cancelled();
   }
 
-  co_await schedule_on(executor_);
+  co_await schedule_on(executor);
   if (token.context.cancelled()) {
     co_return Result::cancelled();
   }
 
-  PhaseTimer wall(metrics_);
-  Result result = co_await await_on(executor_, on_execute(token));
-  wall.record(WaitPhase::wall, name_, token.context);
+  PhaseTimer wall(metrics);
+  Result result = co_await await_on(executor, fn());
+  wall.record(WaitPhase::wall, metric_name, token.context);
   if (token.context.cancelled()) {
     co_return Result::cancelled();
   }

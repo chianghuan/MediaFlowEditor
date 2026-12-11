@@ -5,6 +5,8 @@
 
 #include <utility>
 
+#include "mediaflow/core/runtime/run_on.hpp"
+
 namespace mediaflow::core {
 
 ExportSinkStage::ExportSinkStage(std::string_view name, Executor& executor,
@@ -46,26 +48,41 @@ Task<VideoResult> ExportSinkStage::on_execute(const VideoToken& token) {
   }
 
   VideoResult upstream = co_await execute_input(0, token);
+  co_return consume_on_executor(token, std::move(upstream));
+}
+
+Task<VideoResult> ExportSinkStage::consume(const VideoToken& token, VideoResult upstream) {
+  return run_on<VideoResult>(
+      executor(), token, name(), metrics(),
+      [this, &token, res = std::move(upstream)]() mutable -> Task<VideoResult> {
+        if (aborted_ || token.cancelled()) {
+          co_return VideoResult::cancelled();
+        }
+        co_return consume_on_executor(token, std::move(res));
+      });
+}
+
+VideoResult ExportSinkStage::consume_on_executor(const VideoToken& token, VideoResult upstream) {
   if (upstream.status == StageStatus::failed || upstream.status == StageStatus::cancelled ||
       upstream.status == StageStatus::skipped) {
-    co_return upstream;
+    return upstream;
   }
   // CFR 导出：上游无帧（missing / no_material / end_of_stream）时用透明帧占位，
   // 输出帧数与时间线时长严格一致；未配置工厂时保持原样返回。
   FrameRef frame = upstream.frame;
   if (!frame.valid()) {
     if (!transparent_frame_) {
-      co_return upstream;
+      return upstream;
     }
     frame = transparent_frame_();
     if (!frame.valid()) {
-      co_return VideoResult::missing();
+      return VideoResult::missing();
     }
   }
 
   // 等上游期间被取消：不进入待提交队列。
   if (aborted_ || token.cancelled()) {
-    co_return VideoResult::cancelled();
+    return VideoResult::cancelled();
   }
 
   if (!epoch_initialized_) {
@@ -74,23 +91,23 @@ Task<VideoResult> ExportSinkStage::on_execute(const VideoToken& token) {
   } else if (token.context.epoch != epoch_) {
     // 单次导出行内 epoch 必须恒定；不同代次属于另一次运行（或旧运行迟到帧），
     // 直接丢弃，不清空当前 pending、也不重置序号。
-    co_return VideoResult::cancelled();
+    return VideoResult::cancelled();
   }
   if (token.context.id < next_id_) {
-    co_return VideoResult::failed(StageError::invalid_flow);
+    return VideoResult::failed(StageError::invalid_flow);
   }
 
   const auto inserted = pending_.try_emplace(token.context.id, PendingFrame{token, frame});
   if (!inserted.second) {
-    co_return VideoResult::failed(StageError::invalid_flow);
+    return VideoResult::failed(StageError::invalid_flow);
   }
 
   const Status status = commit_ready();
   if (!status.ok()) {
-    co_return VideoResult::failed(StageError::execution_failed);
+    return VideoResult::failed(StageError::execution_failed);
   }
 
-  co_return upstream;
+  return upstream;
 }
 
 Status ExportSinkStage::commit_ready() {
