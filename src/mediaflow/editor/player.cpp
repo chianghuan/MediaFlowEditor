@@ -414,6 +414,25 @@ class MediaFlowPlayer::Impl {
   void start() {
     driver_ = std::thread([this] { run(); });
     driver_id_.store(driver_.get_id(), std::memory_order_release);
+    // 激活播放器即自动向独立后台 mf-prewarm 线程异步投递首拍预热（不阻塞主线程，避免首拍冷开）。
+    if (session_ && session_->graph) {
+      static_cast<void>(session_->graph->video().prepare(
+          snapshot().playhead, /*direction=*/1, /*wait_ready=*/false));
+    }
+  }
+
+  Status prepare(PrepareOptions options) {
+    if (shut_down_ || !session_ || !session_->graph) {
+      return core::ErrorCode::not_ready;
+    }
+    const std::chrono::nanoseconds dur = duration();
+    std::chrono::nanoseconds target = options.position.value_or(snapshot().playhead);
+    if (target < std::chrono::nanoseconds::zero()) {
+      target = std::chrono::nanoseconds::zero();
+    } else if (dur > std::chrono::nanoseconds::zero() && target > dur) {
+      target = dur;
+    }
+    return session_->graph->video().prepare(target, /*direction=*/1, options.wait_ready);
   }
 
   Status play() { return submit(PlayerCommand::Kind::play); }
@@ -1237,7 +1256,12 @@ class MediaFlowPlayer::Impl {
     core::sync_wait(transport_.seek(std::chrono::nanoseconds::zero(), admission_));
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
-    return sync_epoch(state.epoch, state.playhead);
+    const Status synced = sync_epoch(state.epoch, state.playhead);
+    if (synced.ok() && session_ && session_->graph) {
+      static_cast<void>(session_->graph->video().prepare(
+          state.playhead, /*direction=*/1, /*wait_ready=*/false));
+    }
+    return synced;
   }
 
   Status do_rebuild(PlayerContent content) {
@@ -1263,7 +1287,12 @@ class MediaFlowPlayer::Impl {
     core::sync_wait(transport_.seek(std::chrono::nanoseconds::zero(), admission_));
     const core::TransportSnapshot state = core::sync_wait(transport_.snapshot());
     sync_clock(state);
-    return sync_epoch(state.epoch, state.playhead);
+    const Status synced = sync_epoch(state.epoch, state.playhead);
+    if (synced.ok() && session_ && session_->graph) {
+      static_cast<void>(session_->graph->video().prepare(
+          state.playhead, /*direction=*/1, /*wait_ready=*/false));
+    }
+    return synced;
   }
 
   void start_session(std::uint64_t start_index, const core::TransportSnapshot& state,
@@ -1548,6 +1577,13 @@ MediaFlowPlayer::MediaFlowPlayer() = default;
 MediaFlowPlayer::MediaFlowPlayer(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 MediaFlowPlayer::~MediaFlowPlayer() { static_cast<void>(shutdown(false)); }
+
+core::Status MediaFlowPlayer::prepare(PrepareOptions options) {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->prepare(options);
+}
 
 core::Status MediaFlowPlayer::play() {
   if (!impl_) {

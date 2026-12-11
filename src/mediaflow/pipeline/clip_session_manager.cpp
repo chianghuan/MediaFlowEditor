@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace mediaflow::pipeline {
@@ -55,18 +57,26 @@ struct ClipSessionManager::Impl {
     return count;
   }
 
-  // 驱逐 1 个最适合腾出名额的非 active 解码器（先踢最远未锁定 warm_l1，再踢最老 cooldown）。
+  static bool is_pinned(core::ClipId clip_id,
+                        const std::vector<core::ClipId>* pinned_clips) noexcept {
+    if (pinned_clips == nullptr) {
+      return false;
+    }
+    return std::find(pinned_clips->begin(), pinned_clips->end(), clip_id) != pinned_clips->end();
+  }
+
+  // 驱逐 1 个最适合腾出名额的非 active 解码器（先踢最远未锁定 warm_l1，再踢最老非置顶 cooldown）。
   // 返回被驱逐需在锁外 close() 的会话。
-  std::shared_ptr<IClipDecodeSession> evict_one_locked(std::chrono::nanoseconds playhead,
-                                                       bool allow_evict_cooldown,
-                                                       core::ClipId protect_clip = 0) {
+  std::shared_ptr<IClipDecodeSession> evict_one_locked(
+      std::chrono::nanoseconds playhead, bool allow_evict_cooldown,
+      core::ClipId protect_clip = 0, const std::vector<core::ClipId>* pinned_clips = nullptr) {
     // 1. 优先驱逐未锁定的 warm_l1 中距 playhead 最远的条目。
     auto farthest_warm = entries.end();
     std::int64_t farthest_dist = -1;
     for (auto it = entries.begin(); it != entries.end(); ++it) {
       const Entry& e = it->second;
       if (e.clip_id == protect_clip || e.state != ClipSessionState::warm_l1 ||
-          e.overlap_committed) {
+          e.overlap_committed || is_pinned(e.clip_id, pinned_clips)) {
         continue;
       }
       const std::int64_t dist = std::llabs((e.boundary - playhead).count());
@@ -86,11 +96,12 @@ struct ClipSessionManager::Impl {
       return nullptr;
     }
 
-    // 2. 其次按 LRU 驱逐最久未使用的空闲 cooldown 条目。
+    // 2. 其次按 LRU 驱逐最久未使用的非置顶空闲 cooldown 条目。
     auto oldest_cool = entries.end();
     for (auto it = entries.begin(); it != entries.end(); ++it) {
       const Entry& e = it->second;
-      if (e.clip_id == protect_clip || e.state != ClipSessionState::cooldown || e.in_flight > 0) {
+      if (e.clip_id == protect_clip || e.state != ClipSessionState::cooldown || e.in_flight > 0 ||
+          is_pinned(e.clip_id, pinned_clips)) {
         continue;
       }
       if (oldest_cool == entries.end() || e.last_used < oldest_cool->second.last_used) {
@@ -106,9 +117,41 @@ struct ClipSessionManager::Impl {
     return nullptr;
   }
 
+  // 按 max_idle_cooldown_sessions 裁剪超出上限的纯闲置 cooldown 条目（不驱逐 pinned_clips）。
+  void trim_idle_cooldown_locked(const std::vector<core::ClipId>* pinned_clips,
+                                 std::vector<std::shared_ptr<IClipDecodeSession>>& to_close) {
+    if (config.max_idle_cooldown_sessions == 0) {
+      return;
+    }
+    for (;;) {
+      std::size_t idle_count = 0;
+      auto oldest_idle = entries.end();
+      for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const Entry& e = it->second;
+        if (e.state == ClipSessionState::cooldown && e.in_flight == 0 &&
+            !is_pinned(e.clip_id, pinned_clips)) {
+          ++idle_count;
+          if (oldest_idle == entries.end() || e.last_used < oldest_idle->second.last_used) {
+            oldest_idle = it;
+          }
+        }
+      }
+      if (idle_count <= config.max_idle_cooldown_sessions || oldest_idle == entries.end()) {
+        break;
+      }
+      if (oldest_idle->second.session) {
+        to_close.push_back(std::move(oldest_idle->second.session));
+      }
+      entries.erase(oldest_idle);
+      ++evictions;
+    }
+  }
+
   ClipSessionManagerConfig config;
   SessionFactory factory;
   mutable std::mutex mutex;
+  std::condition_variable open_cv;
+  std::unordered_set<core::ClipId> opening_clips;
   std::unordered_map<core::ClipId, Entry> entries;
   std::uint64_t prewarm_hits = 0;
   std::uint64_t cooldown_hits = 0;
@@ -177,7 +220,11 @@ core::Expected<ClipSessionManager::ActiveGuard> ClipSessionManager::acquire_acti
   std::vector<std::shared_ptr<IClipDecodeSession>> evicted_to_close;
 
   {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    // 若后台 mf-prewarm 线程正在打开同一个 clip_id，等待其完成即可直接命中复用，避免重复开文件与探测。
+    impl_->open_cv.wait(lock, [this, clip_id]() {
+      return impl_->opening_clips.find(clip_id) == impl_->opening_clips.end();
+    });
     if (auto it = impl_->entries.find(clip_id); it != impl_->entries.end()) {
       Entry& entry = it->second;
       if (entry.state == ClipSessionState::warm_l1) {
@@ -228,11 +275,28 @@ core::Expected<ClipSessionManager::ActiveGuard> ClipSessionManager::acquire_acti
           }
           evicted_to_close.push_back(std::move(ev));
         }
+        impl_->opening_clips.insert(clip_id);
         need_open = true;
         need_configure = true;
       }
     }
   }
+
+  struct OpeningGuard {
+    std::shared_ptr<Impl> impl;
+    core::ClipId id = 0;
+    bool armed = false;
+    void finish() noexcept {
+      if (!armed) return;
+      armed = false;
+      {
+        std::lock_guard<std::mutex> lock(impl->mutex);
+        impl->opening_clips.erase(id);
+      }
+      impl->open_cv.notify_all();
+    }
+    ~OpeningGuard() { finish(); }
+  } open_guard{impl_, clip_id, need_open};
 
   for (auto& ev : evicted_to_close) {
     ev->close();
@@ -272,25 +336,68 @@ core::Expected<ClipSessionManager::ActiveGuard> ClipSessionManager::acquire_acti
   }
 
   if (need_open) {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    Entry next;
-    next.clip_id = clip_id;
-    next.source_id = source_id;
-    next.state = ClipSessionState::active;
-    next.session = session;
-    next.in_flight = 1;
-    next.last_used = now_wall;
-    impl_->entries.emplace(clip_id, std::move(next));
+    std::shared_ptr<IClipDecodeSession> discard_to_close;
+    {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      if (auto it = impl_->entries.find(clip_id); it != impl_->entries.end()) {
+        // 后台预热线程在冷开期间并发插入了同一 clip_id：
+        // 若已 active 则复用并关闭本地副本；否则替换掉非 active 预热副本并在锁外关闭。
+        if (it->second.state == ClipSessionState::active && it->second.session != nullptr) {
+          discard_to_close = std::move(session);
+          session = it->second.session;
+          ++it->second.in_flight;
+          it->second.last_used = now_wall;
+        } else {
+          discard_to_close = std::move(it->second.session);
+          it->second.session = session;
+          it->second.source_id = source_id;
+          it->second.state = ClipSessionState::active;
+          it->second.in_flight = 1;
+          it->second.overlap_committed = false;
+          it->second.last_used = now_wall;
+        }
+      } else {
+        Entry next;
+        next.clip_id = clip_id;
+        next.source_id = source_id;
+        next.state = ClipSessionState::active;
+        next.session = session;
+        next.in_flight = 1;
+        next.last_used = now_wall;
+        impl_->entries.emplace(clip_id, std::move(next));
+      }
+    }
+    open_guard.finish();
+    if (discard_to_close != nullptr) {
+      discard_to_close->close();
+    }
   }
 
   return ActiveGuard(impl_, clip_id, std::move(session));
 }
 
+void ClipSessionManager::set_max_idle_cooldown_sessions(std::size_t limit) noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->config.max_idle_cooldown_sessions = limit;
+}
+
 void ClipSessionManager::sync_window(WallClock::time_point now_wall,
                                      std::chrono::nanoseconds playhead, int direction,
                                      const std::vector<ClipPrewarmTarget>& future_targets,
-                                     bool keyframe_scrub_mode) {
+                                     bool keyframe_scrub_mode,
+                                     const std::vector<core::ClipId>& active_now_clips) {
   static_cast<void>(gc_expired(now_wall));
+
+  {
+    std::vector<std::shared_ptr<IClipDecodeSession>> trimmed;
+    {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      impl_->trim_idle_cooldown_locked(&active_now_clips, trimmed);
+    }
+    for (auto& sess : trimmed) {
+      sess->close();
+    }
+  }
 
   const int dir = direction < 0 ? -1 : 1;
 
@@ -301,7 +408,8 @@ void ClipSessionManager::sync_window(WallClock::time_point now_wall,
     {
       std::lock_guard<std::mutex> lock(impl_->mutex);
       while (impl_->open_decoders_locked() > impl_->config.soft_max_decoders) {
-        auto ev = impl_->evict_one_locked(playhead, /*allow_evict_cooldown=*/true);
+        auto ev = impl_->evict_one_locked(playhead, /*allow_evict_cooldown=*/true, 0,
+                                          &active_now_clips);
         if (!ev) break;
         to_close.push_back(std::move(ev));
       }
@@ -325,7 +433,9 @@ void ClipSessionManager::sync_window(WallClock::time_point now_wall,
 
     {
       std::lock_guard<std::mutex> lock(impl_->mutex);
-      if (auto it = impl_->entries.find(target.clip_id); it != impl_->entries.end()) {
+      if (impl_->opening_clips.find(target.clip_id) != impl_->opening_clips.end()) {
+        already_satisfied = true;
+      } else if (auto it = impl_->entries.find(target.clip_id); it != impl_->entries.end()) {
         Entry& e = it->second;
         e.boundary = target.boundary;
         if (e.state == ClipSessionState::active || e.state == ClipSessionState::cooldown) {
@@ -343,6 +453,7 @@ void ClipSessionManager::sync_window(WallClock::time_point now_wall,
           }
         }
       } else {
+        impl_->opening_clips.insert(target.clip_id);
         need_new_session = true;
       }
 
@@ -350,7 +461,7 @@ void ClipSessionManager::sync_window(WallClock::time_point now_wall,
         // 若达软上限：尝试腾出名额；非必达投机预热只能踢比自己更远的 warm_l1 或旧 cooldown。
         while (impl_->open_decoders_locked() >= impl_->config.soft_max_decoders) {
           auto ev = impl_->evict_one_locked(playhead, /*allow_evict_cooldown=*/true,
-                                            target.clip_id);
+                                            target.clip_id, &active_now_clips);
           if (!ev) {
             break;
           }
@@ -358,6 +469,22 @@ void ClipSessionManager::sync_window(WallClock::time_point now_wall,
         }
       }
     }
+
+    struct PrewarmOpenGuard {
+      std::shared_ptr<Impl> impl;
+      core::ClipId id = 0;
+      bool armed = false;
+      void finish() noexcept {
+        if (!armed) return;
+        armed = false;
+        {
+          std::lock_guard<std::mutex> lock(impl->mutex);
+          impl->opening_clips.erase(id);
+        }
+        impl->open_cv.notify_all();
+      }
+      ~PrewarmOpenGuard() { finish(); }
+    } prewarm_open_guard{impl_, target.clip_id, need_new_session};
 
     for (auto& ev : evicted_to_close) {
       ev->close();
@@ -397,24 +524,34 @@ void ClipSessionManager::sync_window(WallClock::time_point now_wall,
       achieved = ClipSessionState::warm_l1;
     }
 
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (auto it = impl_->entries.find(target.clip_id); it != impl_->entries.end()) {
-      if (it->second.state == ClipSessionState::warm_l0 && achieved == ClipSessionState::warm_l1) {
-        it->second.state = ClipSessionState::warm_l1;
-        it->second.overlap_committed = in_overlap_commit;
-        it->second.boundary = target.boundary;
-        it->second.last_used = now_wall;
+    std::shared_ptr<IClipDecodeSession> discard_to_close;
+    {
+      std::lock_guard<std::mutex> lock(impl_->mutex);
+      if (auto it = impl_->entries.find(target.clip_id); it != impl_->entries.end()) {
+        if (it->second.state == ClipSessionState::warm_l0 &&
+            achieved == ClipSessionState::warm_l1 && !need_new_session) {
+          it->second.state = ClipSessionState::warm_l1;
+          it->second.overlap_committed = in_overlap_commit;
+          it->second.boundary = target.boundary;
+          it->second.last_used = now_wall;
+        } else if (need_new_session) {
+          discard_to_close = std::move(session);
+        }
+      } else {
+        Entry next;
+        next.clip_id = target.clip_id;
+        next.source_id = target.source_id;
+        next.state = achieved;
+        next.session = std::move(session);
+        next.overlap_committed = (achieved == ClipSessionState::warm_l1) && in_overlap_commit;
+        next.boundary = target.boundary;
+        next.last_used = now_wall;
+        impl_->entries.emplace(target.clip_id, std::move(next));
       }
-    } else {
-      Entry next;
-      next.clip_id = target.clip_id;
-      next.source_id = target.source_id;
-      next.state = achieved;
-      next.session = std::move(session);
-      next.overlap_committed = (achieved == ClipSessionState::warm_l1) && in_overlap_commit;
-      next.boundary = target.boundary;
-      next.last_used = now_wall;
-      impl_->entries.emplace(target.clip_id, std::move(next));
+    }
+    prewarm_open_guard.finish();
+    if (discard_to_close != nullptr) {
+      discard_to_close->close();
     }
   }
 }

@@ -247,3 +247,37 @@ TEST(ClipSessionManager, DryRunRenderPlanFeedsPrewarmEndToEnd) {
   EXPECT_EQ(mgr.state_of(ClipId{2}), ClipSessionState::warm_l1);
   EXPECT_EQ(mgr.stats().warm_l1_decoders, std::size_t{1});
 }
+
+TEST(ClipSessionManager, IdleCooldownCapProtectsActiveNowAndEvictsOldestIdle) {
+  SessionRecorder rec;
+  ClipSessionManagerConfig cfg;
+  cfg.soft_max_decoders = 12;
+  cfg.max_idle_cooldown_sessions = 1;
+  cfg.cooldown_ttl = std::chrono::milliseconds(10000);
+  ClipSessionManager mgr(cfg, rec.factory());
+
+  const auto t0 = ClipSessionManager::WallClock::now();
+  // 激活 3 个异源片段后释放进入 cooldown（模拟当前帧仅 Clip 3 在播，Clip 1/2 已离开播放头）。
+  {
+    auto g1 = mgr.acquire_active(ClipId{1}, SourceId{101}, t0);
+    ASSERT_TRUE(g1.has_value());
+  }
+  {
+    auto g2 = mgr.acquire_active(ClipId{2}, SourceId{102}, t0 + std::chrono::milliseconds(10));
+    ASSERT_TRUE(g2.has_value());
+  }
+  {
+    auto g3 = mgr.acquire_active(ClipId{3}, SourceId{103}, t0 + std::chrono::milliseconds(20));
+    ASSERT_TRUE(g3.has_value());
+  }
+  EXPECT_EQ(mgr.stats().cooldown_decoders, std::size_t{3});
+
+  // 传入 active_now_clips = {3}：Clip 3 受保护不计入闲置槽，
+  // 其余 2 个闲置 cooldown（Clip 1 / Clip 2）超过 max_idle_cooldown_sessions=1，
+  // 最老的 Clip 1 被立即回收，Clip 2（保留 1 个闲置备用槽）与 Clip 3（当前帧活跃）保留！
+  mgr.sync_window(t0 + std::chrono::milliseconds(50), ms(5000), +1, {}, false, {ClipId{3}});
+  EXPECT_EQ(mgr.state_of(ClipId{1}), ClipSessionState::cold);
+  EXPECT_EQ(mgr.state_of(ClipId{2}), ClipSessionState::cooldown);
+  EXPECT_EQ(mgr.state_of(ClipId{3}), ClipSessionState::cooldown);
+  EXPECT_EQ(mgr.stats().cooldown_decoders, std::size_t{2});
+}

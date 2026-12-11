@@ -51,6 +51,9 @@ class RenderGraphEvaluator final : public core::IRenderNodeEvaluator {
   // 更新当前草稿素材表（用于解析 SourceId -> 文件路径）；轻量操作，不触发重资源打开。
   void set_sources(std::unordered_map<core::SourceId, SourceEntry> sources);
 
+  // 按当前草稿有效视频轨道数动态按比例调节非活跃 cooldown 槽数上限。
+  void set_track_count(std::size_t track_count) noexcept;
+
   // 预览/导出热切换时动态切换合成输出形态（native_texture vs cpu_buffer）。
   void set_prefer_gpu_native_output(bool prefer_native) noexcept;
 
@@ -62,8 +65,9 @@ class RenderGraphEvaluator final : public core::IRenderNodeEvaluator {
 
   // Dry-Run 前瞻预热：对 spec 在 playhead + dir * lookahead 上跑一次纯函数 build_render_plan，
   // 精准将即将出场的 Clip（含复合片段内部与交叠转场）推入 ClipSessionManager 预热窗口。
+  // include_now_clips=true 时同时预热 playhead 当前帧的冷片段（用于 compile() 后的零阻塞首拍预热）。
   void prewarm_dry_run(const core::SequenceSpec& spec, core::Timestamp playhead, int direction = 1,
-                       bool keyframe_scrub_mode = false);
+                       bool keyframe_scrub_mode = false, bool include_now_clips = false);
 
   // ---- FlowEpochBarrier / 播放控制面协同 --------------------------------
   void abort_in_flight(bool permanent = false) noexcept;

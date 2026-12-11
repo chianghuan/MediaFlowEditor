@@ -66,6 +66,9 @@ struct ClipSessionManagerConfig {
   // active 与进入必达窗口的 overlap_transition 允许超发并如实记账，
   // 投机 warm_l1 与 cooldown 严格服从软上限与 LRU 淘汰。
   std::size_t soft_max_decoders = 12;
+  // 非当前活跃帧的纯空闲 cooldown 槽数上限（0 表示不额外限制，仅受 soft_max_decoders 与 TTL 约束）；
+  // 编辑器层可按有效视频轨道数动态按比例配置，控制多段切换/Scrub 时的峰值内存。
+  std::size_t max_idle_cooldown_sessions = 0;
   // 离开 active 后的冷却保留时长：防 Scrub 来回微调反复开关解码器。
   std::chrono::milliseconds cooldown_ttl{1500};
   // 交叠转场必达窗口：远于此窗口只做 L0，进入此窗口直接升 L1 且不可被淘汰。
@@ -143,13 +146,18 @@ class ClipSessionManager {
       core::ClipId clip_id, core::SourceId source_id,
       WallClock::time_point now_wall = WallClock::now());
 
-  // 驱动窗口预热与冷却淘汰（可由 Dry-Run RenderPlan 提取的 targets 喂入）：
+  // 驱动窗口预热与冷却淘汰（可由 Dry-Run RenderPlan 提取的 targets 喂入，支持独立后台线程并发调用）：
+  // - active_now_clips：当前播放头所在帧的活跃片段集合，帧间短暂处于 cooldown 时受保护不被当作闲置驱逐；
   // - keyframe_scrub_mode=true（高速拖进度条）时自动抑制投机 L1 预热防预热风暴；
-  // - 过期 cooldown 自动关闭回收；
-  // - 超软上限时按「未锁定 warm_l1（最远） -> cooldown（最老 LRU）」驱逐。
+  // - 过期 cooldown 与超出 max_idle_cooldown_sessions 的纯闲置 cooldown 自动按 LRU 关闭回收；
+  // - 超软上限时按「未锁定 warm_l1（最远） -> 非活跃 cooldown（最老 LRU）」驱逐。
   void sync_window(WallClock::time_point now_wall, std::chrono::nanoseconds playhead,
                    int direction, const std::vector<ClipPrewarmTarget>& future_targets,
-                   bool keyframe_scrub_mode = false);
+                   bool keyframe_scrub_mode = false,
+                   const std::vector<core::ClipId>& active_now_clips = {});
+
+  // 运行期动态调整非活跃 cooldown 槽数上限（如随轨道数按比例更新）。
+  void set_max_idle_cooldown_sessions(std::size_t limit) noexcept;
 
   // 仅回收过期 cooldown（供定时巡检或停播后清理）。
   std::size_t gc_expired(WallClock::time_point now_wall = WallClock::now());

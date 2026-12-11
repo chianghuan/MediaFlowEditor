@@ -1309,3 +1309,38 @@ TEST(EditorPlayer, Draft13RenderPlanMultiSourceCutAndOverlapTransitionPresentCle
 
   ASSERT_TRUE(editor.release_resources().ok());
 }
+
+TEST(EditorPlayer, AutoPrewarmsOnActivateAndSupportsExplicitPrepare) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 1500)).ok());
+
+  // 未激活播放器时 prepare() 返回 not_ready。
+  EXPECT_EQ(editor.player().prepare().error(), ErrorCode::not_ready);
+
+  // attach_surface() 激活播放器后自动向后台 mf-prewarm 线程投递非阻塞首拍预热（不阻塞主线程）。
+  FakeSurface surface;
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+  MediaFlowPlayer& player = editor.player();
+
+  // 显式非阻塞 prepare() 与强同步 wait_ready=true 均可安全调用。
+  ASSERT_TRUE(player.prepare().ok());
+  ASSERT_TRUE(player.prepare(mediaflow::editor::PrepareOptions{
+                                 std::chrono::milliseconds(200), /*wait_ready=*/true})
+                  .ok());
+
+  ASSERT_TRUE(player.play().ok());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (surface.presented() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(surface.presented() > 0);
+  ASSERT_TRUE(editor.detach_surface().ok());
+}

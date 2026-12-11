@@ -435,19 +435,56 @@ class SessionPacketSource final : public pipeline::IEncodedPacketSource {
   std::uint64_t epoch_ = 0;
 };
 
+// 同源探测元数据缓存：同一路径文件的解码像素格式/分辨率/VUI 色彩/首选后端只探测一次，
+// 同源后续片段或冷却重开时免去重复创建单线程探测解码器与首帧解码开销。
+struct SourceProbeMeta {
+  std::string decoder_backend;
+  std::uint32_t decoded_width = 0;
+  std::uint32_t decoded_height = 0;
+  pipeline::PixelLayout layout = pipeline::PixelLayout::yuv420p;
+  hal::TextureKind texture_kind = hal::TextureKind::cpu_buffer;
+  hal::ColorInfo source_color{};
+};
+
+struct SourceProbeCache {
+  std::mutex mutex;
+  std::unordered_map<std::string, SourceProbeMeta> entries;
+
+  std::optional<SourceProbeMeta> find(const std::string& path) {
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto it = entries.find(path);
+    if (it == entries.end()) {
+      return std::nullopt;
+    }
+    return it->second;
+  }
+
+  void store(const std::string& path, SourceProbeMeta meta) {
+    std::lock_guard<std::mutex> lock(mutex);
+    entries.insert_or_assign(path, std::move(meta));
+  }
+
+  void clear() {
+    std::lock_guard<std::mutex> lock(mutex);
+    entries.clear();
+  }
+};
+
 // 真实片段解码会话：按 ClipId 独立持有 Reader + DemuxStage + ClipDecoder（复用了全部
 // B 帧重排、倒放、长 GOP 预算与 Scrub 优化）。
 class RealClipDecodeSession final : public pipeline::IClipDecodeSession {
  public:
   RealClipDecodeSession(std::string path, const core::BackendRegistry& backends,
                         core::SerialExecutor& io_exec, core::SerialExecutor& decode_exec,
-                        std::uint32_t fps_numerator, bool prefer_platform_buffer)
+                        std::uint32_t fps_numerator, bool prefer_platform_buffer,
+                        SourceProbeCache* probe_cache)
       : path_(std::move(path)),
         backends_(backends),
         io_exec_(io_exec),
         decode_exec_(decode_exec),
         fps_numerator_(fps_numerator),
-        prefer_platform_buffer_(prefer_platform_buffer) {}
+        prefer_platform_buffer_(prefer_platform_buffer),
+        probe_cache_(probe_cache) {}
 
   ~RealClipDecodeSession() override { close(); }
 
@@ -486,69 +523,90 @@ class RealClipDecodeSession final : public pipeline::IClipDecodeSession {
       parameter_sets_.emplace_back(set.begin(), set.end());
     }
 
-    // 探测首帧像素格式与 VUI 色彩（单线程轻量探测，完即销毁临时探测解码器）。
-    std::vector<std::string> candidates;
-    for (const core::BackendInfo& info : backends_.available(core::BackendKind::decoder)) {
-      candidates.push_back(info.name);
-    }
-    candidates.emplace_back();
-
+    // 优先命中同源路径探测缓存：跳过单线程探测解码器创建与首帧试解（1080p 可省 50~100ms）。
     bool probed = false;
-    Status last_err = ErrorCode::decode_failed;
-    for (const std::string& candidate : candidates) {
-      auto dec = create_video_decoder(backends_, candidate, /*single_thread=*/true);
-      if (!dec) continue;
-      if (const Status st = dec->configure(build_decoder_config()); !st.ok()) {
-        last_err = st;
-        continue;
+    if (probe_cache_ != nullptr) {
+      if (const std::optional<SourceProbeMeta> cached = probe_cache_->find(path_);
+          cached.has_value()) {
+        decoder_backend_ = cached->decoder_backend;
+        decoded_width_ = cached->decoded_width;
+        decoded_height_ = cached->decoded_height;
+        layout_ = cached->layout;
+        texture_kind_ = cached->texture_kind;
+        source_color_ = cached->source_color;
+        probed = true;
+      }
+    }
+
+    // 探测首帧像素格式与 VUI 色彩（单线程轻量探测，完即销毁临时探测解码器）。
+    if (!probed) {
+      std::vector<std::string> candidates;
+      for (const core::BackendInfo& info : backends_.available(core::BackendKind::decoder)) {
+        candidates.push_back(info.name);
+      }
+      candidates.emplace_back();
+
+      Status last_err = ErrorCode::decode_failed;
+      for (const std::string& candidate : candidates) {
+        auto dec = create_video_decoder(backends_, candidate, /*single_thread=*/true);
+        if (!dec) continue;
+        if (const Status st = dec->configure(build_decoder_config()); !st.ok()) {
+          last_err = st;
+          continue;
+        }
+        if (const Status rw = reader->seek(std::chrono::nanoseconds::zero()); !rw.ok()) {
+          return rw;
+        }
+        core::VideoToken probe_token;
+        std::optional<hal::DecodedFrame> first;
+        for (std::size_t i = 0; i < 1024 && !first.has_value(); ++i) {
+          auto pkt = core::sync_wait(reader->next_packet(StreamKind::video));
+          if (!pkt) {
+            if (pkt.error() == ErrorCode::container_eof) {
+              static_cast<void>(dec->signal_end_of_stream());
+              auto drained = core::sync_wait(dec->retrieve(probe_token));
+              if (drained && drained.value().frame.valid()) {
+                first = std::move(drained.value());
+              }
+            }
+            break;
+          }
+          if (!dec->submit_packet(pkt.value()).ok()) break;
+          auto frame = core::sync_wait(dec->retrieve(probe_token));
+          if (frame && frame.value().frame.valid()) {
+            first = std::move(frame.value());
+          } else if (!frame && frame.error() != ErrorCode::not_ready) {
+            break;
+          }
+        }
+        if (first.has_value() && first->width > 0 && first->height > 0) {
+          const auto mapped = pixel_layout_from_decoded(first->pixel_format);
+          if (!mapped.has_value()) {
+            last_err = ErrorCode::unsupported_format;
+            continue;
+          }
+          decoder_backend_ = candidate;
+          decoded_width_ = first->width;
+          decoded_height_ = first->height;
+          layout_ = *mapped;
+          texture_kind_ = first->texture_kind;
+          source_color_ = resolve_source_color(video->video.color, first->color, first->width,
+                                               first->height);
+          if (probe_cache_ != nullptr) {
+            probe_cache_->store(path_, SourceProbeMeta{decoder_backend_, decoded_width_,
+                                                       decoded_height_, layout_, texture_kind_,
+                                                       source_color_});
+          }
+          probed = true;
+          break;
+        }
+      }
+      if (!probed) {
+        return last_err;
       }
       if (const Status rw = reader->seek(std::chrono::nanoseconds::zero()); !rw.ok()) {
         return rw;
       }
-      core::VideoToken probe_token;
-      std::optional<hal::DecodedFrame> first;
-      for (std::size_t i = 0; i < 1024 && !first.has_value(); ++i) {
-        auto pkt = core::sync_wait(reader->next_packet(StreamKind::video));
-        if (!pkt) {
-          if (pkt.error() == ErrorCode::container_eof) {
-            static_cast<void>(dec->signal_end_of_stream());
-            auto drained = core::sync_wait(dec->retrieve(probe_token));
-            if (drained && drained.value().frame.valid()) {
-              first = std::move(drained.value());
-            }
-          }
-          break;
-        }
-        if (!dec->submit_packet(pkt.value()).ok()) break;
-        auto frame = core::sync_wait(dec->retrieve(probe_token));
-        if (frame && frame.value().frame.valid()) {
-          first = std::move(frame.value());
-        } else if (!frame && frame.error() != ErrorCode::not_ready) {
-          break;
-        }
-      }
-      if (first.has_value() && first->width > 0 && first->height > 0) {
-        const auto mapped = pixel_layout_from_decoded(first->pixel_format);
-        if (!mapped.has_value()) {
-          last_err = ErrorCode::unsupported_format;
-          continue;
-        }
-        decoder_backend_ = candidate;
-        decoded_width_ = first->width;
-        decoded_height_ = first->height;
-        layout_ = *mapped;
-        texture_kind_ = first->texture_kind;
-        source_color_ = resolve_source_color(video->video.color, first->color, first->width,
-                                             first->height);
-        probed = true;
-        break;
-      }
-    }
-    if (!probed) {
-      return last_err;
-    }
-    if (const Status rw = reader->seek(std::chrono::nanoseconds::zero()); !rw.ok()) {
-      return rw;
     }
     reader_ = std::move(reader);
     packets_ = std::make_unique<SessionPacketSource>(*reader_);
@@ -556,6 +614,7 @@ class RealClipDecodeSession final : public pipeline::IClipDecodeSession {
   }
 
   Status configure_decoder() override {
+    std::lock_guard<std::mutex> lock(configure_mutex_);
     if (clip_decoder_ != nullptr) {
       return {};
     }
@@ -779,6 +838,8 @@ class RealClipDecodeSession final : public pipeline::IClipDecodeSession {
   core::SerialExecutor& decode_exec_;
   std::uint32_t fps_numerator_ = 30;
   bool prefer_platform_buffer_ = false;
+  SourceProbeCache* probe_cache_ = nullptr;
+  std::mutex configure_mutex_;
 
   std::unique_ptr<ffmpeg::MediaStreamReader> reader_;
   std::unique_ptr<SessionPacketSource> packets_;
@@ -828,7 +889,7 @@ struct RenderGraphEvaluator::Impl {
               return std::make_unique<RealClipDecodeSession>(
                   std::move(path), runtime.backends, clip_io_exec(clip_id),
                   clip_decode_exec(clip_id), runtime.clock.fps_numerator(),
-                  renderer.color_processor() != nullptr);
+                  renderer.color_processor() != nullptr, &probe_cache);
             }) {}
 
   ~Impl() { shutdown(); }
@@ -914,6 +975,7 @@ struct RenderGraphEvaluator::Impl {
 
   std::mutex sources_mutex;
   std::unordered_map<core::SourceId, SourceEntry> sources;
+  SourceProbeCache probe_cache;
 
   std::mutex exec_mutex;
   std::unordered_map<core::ClipId, std::unique_ptr<core::SerialExecutor>> clip_decode_execs;
@@ -946,6 +1008,16 @@ RenderGraphEvaluator::~RenderGraphEvaluator() = default;
 void RenderGraphEvaluator::set_sources(std::unordered_map<core::SourceId, SourceEntry> sources) {
   std::lock_guard<std::mutex> lock(impl_->sources_mutex);
   impl_->sources = std::move(sources);
+}
+
+void RenderGraphEvaluator::set_track_count(std::size_t track_count) noexcept {
+  // 纯闲置 cooldown 槽数与有效视频轨道数按比例挂钩（约 0.5x，夹在 [1, soft_max / 3]）：
+  // 当前帧活跃片段受 active_now_clips 保护不计入闲置槽，避免多段切点/Scrub 堆积过多冗余解码器。
+  const std::size_t soft_cap =
+      std::max<std::size_t>(1U, impl_->config.session_config.soft_max_decoders / 3U);
+  const std::size_t proportional = (track_count + 1U) / 2U;
+  const std::size_t idle_limit = std::clamp<std::size_t>(proportional, 1U, soft_cap);
+  impl_->session_manager.set_max_idle_cooldown_sessions(idle_limit);
 }
 
 void RenderGraphEvaluator::set_prefer_gpu_native_output(bool prefer_native) noexcept {
@@ -1279,14 +1351,86 @@ core::Task<core::NodeOutputs> RenderGraphEvaluator::evaluate(
 
 void RenderGraphEvaluator::prewarm_dry_run(const core::SequenceSpec& spec,
                                            core::Timestamp playhead, int direction,
-                                           bool keyframe_scrub_mode) {
+                                           bool keyframe_scrub_mode, bool include_now_clips) {
   const int dir = direction < 0 ? -1 : 1;
   const core::Timestamp probe_ts =
       dir > 0 ? (playhead + impl_->config.prewarm_lookahead)
               : std::max(core::Timestamp{0}, playhead - impl_->config.prewarm_lookahead);
-  const core::RenderPlan future = core::build_render_plan(spec, probe_ts);
+
+  const core::RenderPlan now_plan = core::build_render_plan(spec, playhead);
+  const core::RenderPlan future_plan = core::build_render_plan(spec, probe_ts);
+  const std::vector<core::ClipDecodeOp> now_ops = core::extract_decode_targets(now_plan);
+  const std::vector<core::ClipDecodeOp> future_ops = core::extract_decode_targets(future_plan);
+
+  // 建立当前帧活跃片段集合（既保护当前帧热会话不被闲置裁剪，又用于判定同源无交叠硬切可过户复用）。
+  std::vector<core::ClipId> active_now_clips;
+  active_now_clips.reserve(now_ops.size());
+  for (const core::ClipDecodeOp& op : now_ops) {
+    active_now_clips.push_back(op.clip_id);
+  }
+
+  // 构建片段时间线区间查询表，用于精确区分「同源无交叠硬切（复用过户）」与「同源交叠/跨轨并行（必须独立预热）」。
+  std::unordered_map<core::ClipId, std::pair<core::Timestamp, core::Timestamp>> clip_intervals;
+  if (spec.timeline != nullptr) {
+    clip_intervals.reserve(spec.timeline->clips().size());
+    for (const core::Clip& c : spec.timeline->clips()) {
+      clip_intervals.emplace(c.id, std::pair{c.timeline_start, core::clip_end(c)});
+    }
+  }
+  auto intervals_overlap = [&](core::ClipId a, core::ClipId b) noexcept -> bool {
+    const auto ia = clip_intervals.find(a);
+    const auto ib = clip_intervals.find(b);
+    if (ia == clip_intervals.end() || ib == clip_intervals.end()) {
+      return true;  // 未知区间时保守按交叠处理，避免漏预热。
+    }
+    return ia->second.first < ib->second.second && ib->second.first < ia->second.second;
+  };
+
+  std::vector<bool> donor_claimed(now_ops.size(), false);
   std::vector<pipeline::ClipPrewarmTarget> targets;
-  for (const core::ClipDecodeOp& dec : core::extract_decode_targets(future)) {
+  targets.reserve(now_ops.size() + future_ops.size());
+
+  // compile() 初始零阻塞预热模式：先把 playhead 当前帧（如 t=0）的冷片段送入预热队列，
+  // 消除首帧冷启动探测延迟，同时不提前打开更远轨道的闲置解码器。
+  if (include_now_clips) {
+    for (const core::ClipDecodeOp& dec : now_ops) {
+      pipeline::ClipPrewarmTarget t;
+      t.clip_id = dec.clip_id;
+      t.source_id = dec.source_id;
+      t.boundary = playhead;
+      t.is_overlap_transition = dec.is_overlap_transition;
+      targets.push_back(t);
+    }
+  }
+
+  for (const core::ClipDecodeOp& dec : future_ops) {
+    if (std::find(active_now_clips.begin(), active_now_clips.end(), dec.clip_id) !=
+        active_now_clips.end()) {
+      continue;
+    }
+
+    // 同源无交叠硬切复用优化：若当前活跃集合中存在同 SourceId 且时间区间严格不交叠的片段 A，
+    // 切点到达时 ClipSessionManager::acquire_active 会零重开原位过户 A 的热解码器给 dec，
+    // 无需提前为 dec 多开一份冗余 L1 解码器（显著削减多段剪辑的峰值内存）。
+    bool covered_by_same_source_handoff = false;
+    if (!dec.is_overlap_transition) {
+      for (std::size_t i = 0; i < now_ops.size(); ++i) {
+        if (donor_claimed[i]) {
+          continue;
+        }
+        const core::ClipDecodeOp& active_op = now_ops[i];
+        if (active_op.source_id == dec.source_id && active_op.clip_id != dec.clip_id &&
+            !intervals_overlap(active_op.clip_id, dec.clip_id)) {
+          donor_claimed[i] = true;
+          covered_by_same_source_handoff = true;
+          break;
+        }
+      }
+    }
+    if (covered_by_same_source_handoff) {
+      continue;
+    }
+
     pipeline::ClipPrewarmTarget t;
     t.clip_id = dec.clip_id;
     t.source_id = dec.source_id;
@@ -1294,9 +1438,10 @@ void RenderGraphEvaluator::prewarm_dry_run(const core::SequenceSpec& spec,
     t.is_overlap_transition = dec.is_overlap_transition;
     targets.push_back(t);
   }
+
   const auto before_stats = impl_->session_manager.stats();
   impl_->session_manager.sync_window(pipeline::ClipSessionManager::WallClock::now(), playhead, dir,
-                                     targets, keyframe_scrub_mode);
+                                     targets, keyframe_scrub_mode, active_now_clips);
   if (trace_prewarm_enabled()) {
     const auto after_stats = impl_->session_manager.stats();
     if (after_stats.warm_l1_decoders != before_stats.warm_l1_decoders ||

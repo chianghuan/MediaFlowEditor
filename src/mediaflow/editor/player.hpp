@@ -58,6 +58,16 @@ struct ScrubOptions {
   ScrubAccuracy accuracy = ScrubAccuracy::auto_velocity;
 };
 
+// 显式预热选项：播放器在激活（attach_surface）及草稿重建时已自动在后台 mf-prewarm 线程
+// 非阻塞预热当前播头首拍（不占用主线程时间）；宿主也可按需对其它目标位置主动预热。
+//  - position：预热基准时刻；未指定时默认使用当前播放头位置；
+//  - wait_ready：默认 false（向后台 mf-prewarm 线程异步投递立即返回，绝不阻塞主线程）；
+//    true 时同步等待该次预热完成（仅用于需要强同步就绪点的场景）。
+struct PrepareOptions {
+  std::optional<std::chrono::nanoseconds> position = std::nullopt;
+  bool wait_ready = false;
+};
+
 class MediaFlowPlayer {
  public:
   using ProgressCallback = std::function<void(const PlayerProgress&)>;
@@ -67,6 +77,7 @@ class MediaFlowPlayer {
   MediaFlowPlayer(const MediaFlowPlayer&) = delete;
   MediaFlowPlayer& operator=(const MediaFlowPlayer&) = delete;
 
+  core::Status prepare(PrepareOptions options = {});
   core::Status play();
   core::Status pause();
   core::Status seek(std::chrono::nanoseconds position);

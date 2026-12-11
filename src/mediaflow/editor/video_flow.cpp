@@ -4,9 +4,12 @@
 #include "mediaflow/editor/video_flow.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <utility>
 
+#include "mediaflow/core/executor/thread_name.hpp"
 #include "mediaflow/editor/surface.hpp"
 
 namespace mediaflow::editor {
@@ -158,10 +161,17 @@ core::VideoFlowUpdateResult VideoFlow::compile(const PlayerContent& content) {
 
   if (evaluator_ != nullptr) {
     evaluator_->set_sources(content.sources);
+    evaluator_->set_track_count(next_tracks.size());
     evaluator_->set_prefer_gpu_native_output(preview_presenter_ != nullptr);
     if (result.removed_tracks > 0) {
       evaluator_->clear_idle();
     }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    prewarm_stopping_ = false;
+    prewarm_has_last_ = false;
   }
 
   if (!sink_initialized_) {
@@ -210,6 +220,10 @@ void VideoFlow::detach_sink() noexcept {
 }
 
 void VideoFlow::abort_in_flight(bool permanent) noexcept {
+  if (permanent) {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    pending_prewarm_.reset();
+  }
   if (permanent && sink_ != nullptr) {
     sink_->abort();
   }
@@ -222,6 +236,7 @@ void VideoFlow::abort_in_flight(bool permanent) noexcept {
 }
 
 void VideoFlow::shutdown() noexcept {
+  stop_prewarm_worker();
   if (sink_ != nullptr) {
     sink_->abort();
   }
@@ -250,28 +265,184 @@ std::uint64_t VideoFlow::total_decoder_flushes() const noexcept {
   return evaluator_ != nullptr ? evaluator_->total_decoder_flushes() : 0;
 }
 
+void VideoFlow::start_prewarm_worker_locked() {
+  if (prewarm_thread_.joinable()) {
+    return;
+  }
+  prewarm_stopping_ = false;
+  prewarm_thread_ = std::thread([this]() { prewarm_worker_loop(); });
+}
+
+void VideoFlow::stop_prewarm_worker() noexcept {
+  std::thread worker;
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    prewarm_stopping_ = true;
+    pending_prewarm_.reset();
+    prewarm_has_last_ = false;
+    worker = std::move(prewarm_thread_);
+  }
+  prewarm_cv_.notify_all();
+  prewarm_done_cv_.notify_all();
+  if (worker.joinable()) {
+    worker.join();
+  }
+}
+
+void VideoFlow::prewarm_worker_loop() {
+  core::detail::set_current_thread_name("mf-prewarm");
+  for (;;) {
+    std::optional<PrewarmJob> job;
+    bool timed_out = false;
+    {
+      std::unique_lock<std::mutex> lock(prewarm_mutex_);
+      const bool has_cooldown =
+          evaluator_ != nullptr && evaluator_->session_stats().cooldown_decoders > 0;
+      if (has_cooldown) {
+        timed_out = !prewarm_cv_.wait_for(
+            lock, std::chrono::milliseconds(500),
+            [this]() { return prewarm_stopping_ || pending_prewarm_.has_value(); });
+      } else {
+        prewarm_cv_.wait(lock, [this]() { return prewarm_stopping_ || pending_prewarm_.has_value(); });
+      }
+      if (prewarm_stopping_) {
+        return;
+      }
+      if (pending_prewarm_.has_value()) {
+        job = std::move(pending_prewarm_);
+        pending_prewarm_.reset();
+      }
+    }
+    if (evaluator_ == nullptr) {
+      continue;
+    }
+    if (!job.has_value()) {
+      if (timed_out) {
+        static_cast<void>(evaluator_->gc_expired());
+      }
+      continue;
+    }
+    core::SequenceSpec spec;
+    spec.timeline = &job->timeline;
+    spec.canvas_width = job->canvas_width;
+    spec.canvas_height = job->canvas_height;
+    spec.version = job->spec_version;
+    evaluator_->prewarm_dry_run(spec, job->playhead, job->direction, job->keyframe_scrub_mode,
+                                job->include_now_clips);
+    if (job->seq > 0) {
+      {
+        std::lock_guard<std::mutex> lock(prewarm_mutex_);
+        if (job->seq > prewarm_completed_seq_) {
+          prewarm_completed_seq_ = job->seq;
+        }
+      }
+      prewarm_done_cv_.notify_all();
+    }
+  }
+}
+
+core::Status VideoFlow::prepare(std::chrono::nanoseconds playhead, int direction, bool wait_ready) {
+  if (evaluator_ == nullptr) {
+    return core::ErrorCode::not_ready;
+  }
+  const int dir = direction < 0 ? -1 : 1;
+
+  PrewarmJob job;
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    if (active_tracks_.empty()) {
+      return {};
+    }
+    job.timeline = video_timeline_;
+    job.canvas_width = content_snapshot_.canvas_width;
+    job.canvas_height = content_snapshot_.canvas_height;
+    job.spec_version = spec_version_;
+  }
+  job.playhead = playhead;
+  job.direction = dir;
+  job.keyframe_scrub_mode = false;
+  job.include_now_clips = true;
+
+  std::uint64_t target_seq = 0;
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_stopping_) {
+      return core::ErrorCode::cancelled;
+    }
+    start_prewarm_worker_locked();
+    target_seq = ++prewarm_enqueued_seq_;
+    job.seq = target_seq;
+    last_enqueued_playhead_ = playhead;
+    last_enqueued_direction_ = dir;
+    last_enqueued_keyframe_mode_ = false;
+    last_enqueued_spec_version_ = job.spec_version;
+    prewarm_has_last_ = true;
+    pending_prewarm_ = std::move(job);
+  }
+  prewarm_cv_.notify_one();
+
+  if (!wait_ready) {
+    return {};
+  }
+
+  std::unique_lock<std::mutex> lock(prewarm_mutex_);
+  prewarm_done_cv_.wait(lock, [this, target_seq]() {
+    return prewarm_stopping_ || prewarm_completed_seq_ >= target_seq;
+  });
+  return prewarm_stopping_ ? core::ErrorCode::cancelled : core::Status{};
+}
+
 void VideoFlow::prewarm_ahead(std::chrono::nanoseconds playhead, int direction,
-                              bool keyframe_scrub_mode) {
+                              bool keyframe_scrub_mode, bool include_now_clips) {
   if (evaluator_ == nullptr) {
     return;
   }
-  core::Timeline tl_copy;
-  std::uint32_t w = 0;
-  std::uint32_t h = 0;
-  std::uint64_t ver = 0;
+  const int dir = direction < 0 ? -1 : 1;
+
+  // 轻量节流 + 最新值合并：同方向同版本同模式下播放头推进不足 80ms 时跳过重复投递，
+  // 避免 30fps 主泵线程每帧拷贝 Timeline；真正打开/探测全部在独立 mf-prewarm 线程异步完成。
+  constexpr std::chrono::nanoseconds kPrewarmEnqueueStep = std::chrono::milliseconds(80);
+  std::uint64_t current_ver = 0;
   {
     std::lock_guard<std::mutex> lock(plan_mutex_);
-    tl_copy = video_timeline_;
-    w = content_snapshot_.canvas_width;
-    h = content_snapshot_.canvas_height;
-    ver = spec_version_;
+    current_ver = spec_version_;
   }
-  core::SequenceSpec spec;
-  spec.timeline = &tl_copy;
-  spec.canvas_width = w;
-  spec.canvas_height = h;
-  spec.version = ver;
-  evaluator_->prewarm_dry_run(spec, playhead, direction, keyframe_scrub_mode);
+  if (!include_now_clips) {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_has_last_ && last_enqueued_spec_version_ == current_ver &&
+        last_enqueued_direction_ == dir && last_enqueued_keyframe_mode_ == keyframe_scrub_mode &&
+        std::llabs((playhead - last_enqueued_playhead_).count()) < kPrewarmEnqueueStep.count()) {
+      return;
+    }
+  }
+
+  PrewarmJob job;
+  {
+    std::lock_guard<std::mutex> lock(plan_mutex_);
+    job.timeline = video_timeline_;
+    job.canvas_width = content_snapshot_.canvas_width;
+    job.canvas_height = content_snapshot_.canvas_height;
+    job.spec_version = spec_version_;
+  }
+  job.playhead = playhead;
+  job.direction = dir;
+  job.keyframe_scrub_mode = keyframe_scrub_mode;
+  job.include_now_clips = include_now_clips;
+
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_stopping_) {
+      return;
+    }
+    start_prewarm_worker_locked();
+    last_enqueued_playhead_ = playhead;
+    last_enqueued_direction_ = dir;
+    last_enqueued_keyframe_mode_ = keyframe_scrub_mode;
+    last_enqueued_spec_version_ = job.spec_version;
+    prewarm_has_last_ = true;
+    pending_prewarm_ = std::move(job);
+  }
+  prewarm_cv_.notify_one();
 }
 
 pipeline::ClipSessionStats VideoFlow::session_stats() const noexcept {
