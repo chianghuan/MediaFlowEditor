@@ -82,6 +82,9 @@ class BufferHandle {
 struct BufferTraits {
   std::function<void*()> create;
   std::function<void(void*)> destroy;
+  // 可选：槽位引用归零归还池时触发，用于释放载荷持有的上游引用（如 FrameRef owner），
+  // 避免空闲槽位滞留上游池并引发析构序循环。
+  std::function<void(void*)> reset;
   // 载荷字节长度；对尺寸不适用（如纹理）的资源可设 0。
   std::size_t payload_size = 0;
 };

@@ -31,6 +31,11 @@ core::BufferTraits texture_traits(const TextureDescriptor& descriptor) {
     return storage;
   };
   traits.destroy = [](void* payload) { delete static_cast<MockTexture*>(payload); };
+  traits.reset = [](void* payload) {
+    auto* storage = static_cast<MockTexture*>(payload);
+    storage->texture.native_texture = nullptr;
+    storage->owner.reset();
+  };
   traits.payload_size = 0;
   return traits;
 }

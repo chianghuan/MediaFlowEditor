@@ -195,6 +195,10 @@ TEST(DesktopGpuContext, CpuImportKeepsSourceFrameAlive) {
     const auto* texture = imported.value().frame.as<GpuTexture>();
     ASSERT_TRUE(texture != nullptr);
     EXPECT_TRUE(texture->native_texture == external.native_handle);
+
+    // 释放导入句柄后，池内保留槽位必须立即释放上游 owner，不再反向钉住 source_pool。
+    imported.value().frame.reset();
+    EXPECT_EQ(source_pool.live_count(), std::size_t{0});
   }
   EXPECT_EQ(source_pool.live_count(), std::size_t{0});
 }

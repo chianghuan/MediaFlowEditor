@@ -139,13 +139,10 @@ struct PlayerSession {
     in_flight_cv.wait(lock, [this] { return total_in_flight_locked() == 0; });
   }
 
-  // 只能在 total_in_flight == 0 之后调用：先回调输出面释放纹理池，再按模式拆图或仅卸下预览汇点。
+  // 只能在 total_in_flight == 0 之后调用：先按模式拆图（释放图内阶段缓存的纹理句柄）或仅卸下预览汇点，
+  // 再回调输出面释放渲染器纹理池。
   void teardown_after_drain(bool call_surface_destroy,
                             bool preserve_shared_graph = false) noexcept {
-    if (call_surface_destroy && surface != nullptr) {
-      surface->on_flow_destroy();
-    }
-    surface = nullptr;
     if (graph != nullptr) {
       if (preserve_shared_graph && !owns_graph) {
         graph->video().detach_sink();
@@ -157,6 +154,10 @@ struct PlayerSession {
       }
       graph.reset();
     }
+    if (call_surface_destroy && surface != nullptr) {
+      surface->on_flow_destroy();
+    }
+    surface = nullptr;
   }
 };
 

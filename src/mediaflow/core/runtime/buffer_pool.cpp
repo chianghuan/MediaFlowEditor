@@ -150,6 +150,11 @@ void FrameBufferPool::release(detail::BufferSlot& slot) noexcept {
   recycled_.fetch_add(1, std::memory_order_relaxed);
   live_.fetch_sub(1, std::memory_order_relaxed);
 
+  // 归还前在锁外清理载荷持有的上游引用，防止空闲槽位滞留内存或反向钉住上游帧池。
+  if (slot.payload != nullptr && traits_.reset) {
+    traits_.reset(slot.payload);
+  }
+
   bool retained = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);

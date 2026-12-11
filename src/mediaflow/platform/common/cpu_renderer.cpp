@@ -45,6 +45,11 @@ core::BufferTraits imported_texture_traits() {
   core::BufferTraits traits;
   traits.create = []() -> void* { return new DesktopTexture{}; };
   traits.destroy = [](void* payload) { delete static_cast<DesktopTexture*>(payload); };
+  traits.reset = [](void* payload) {
+    auto* storage = static_cast<DesktopTexture*>(payload);
+    storage->texture.native_texture = nullptr;
+    storage->owner.reset();
+  };
   traits.payload_size = 0;
   return traits;
 }

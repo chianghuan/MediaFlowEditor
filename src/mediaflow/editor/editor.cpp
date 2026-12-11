@@ -244,10 +244,10 @@ Status MediaFlowEditor::ensure_shared_graph(VideoSurface* surface, bool need_aud
   const bool want_audio = need_audio || has_audio_clips;
 
   if (shared_graph_ && want_audio && !shared_graph_has_audio_) {
-    // 之前以无音频方式建图，但新形态需要音频图：重建共享图以挂入 AudioFlow。
-    renderer_proxy_->release_internal_resources();
+    // 之前以无音频方式建图，但新形态需要音频图：先拆旧图释放各阶段缓存纹理，再清理内置渲染器池。
     shared_graph_->shutdown();
     shared_graph_.reset();
+    renderer_proxy_->release_internal_resources();
     shared_graph_has_audio_ = false;
   }
 
@@ -424,12 +424,14 @@ Status MediaFlowEditor::release_resources() {
     renderer_proxy_ = std::make_shared<RendererProxy>();
     return status;
   }
-  renderer_proxy_->bind_internal();
-  renderer_proxy_->release_internal_resources();
+  // 先拆共享图，使图内阶段（如 ImageSourceStage 缓存）先把纹理句柄归还给存活的渲染器池，
+  // 随后再清理内置渲染器纹理池。
   if (shared_graph_) {
     shared_graph_->shutdown();
     shared_graph_.reset();
   }
+  renderer_proxy_->bind_internal();
+  renderer_proxy_->release_internal_resources();
   shared_graph_has_audio_ = false;
   return status;
 }

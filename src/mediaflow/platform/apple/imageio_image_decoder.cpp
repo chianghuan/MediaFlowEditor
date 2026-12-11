@@ -65,7 +65,7 @@ core::Expected<hal::DecodedImage> ImageIOImageDecoder::decode_file(
   const std::uint32_t max_edge = std::max(options.max_width, options.max_height);
   if (max_edge > 0) {
     // 使用 ImageIO 原生缩图通道：自动应用 EXIF 旋转且解码期直接降采样，不放大原图。
-    const CFStringRef keys[3] = {
+    const void* keys[3] = {
         kCGImageSourceCreateThumbnailFromImageAlways,
         kCGImageSourceCreateThumbnailWithTransform,
         kCGImageSourceThumbnailMaxPixelSize,
@@ -75,18 +75,18 @@ core::Expected<hal::DecodedImage> ImageIOImageDecoder::decode_file(
         CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &max_edge_int));
     const void* values[3] = {kCFBooleanTrue, kCFBooleanTrue, max_num.ref};
     CfGuard<CFDictionaryRef> thumb_opts(CFDictionaryCreate(
-        kCFAllocatorDefault, reinterpret_cast<const void**>(keys), values, 3,
+        kCFAllocatorDefault, keys, values, 3,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
     cg_image.ref = CGImageSourceCreateThumbnailAtIndex(source.ref, 0, thumb_opts.ref);
   } else {
     // 仍走 CreateThumbnailWithTransform=true 但不设上限，确保自动应用 EXIF 旋转。
-    const CFStringRef keys[2] = {
+    const void* keys[2] = {
         kCGImageSourceCreateThumbnailFromImageAlways,
         kCGImageSourceCreateThumbnailWithTransform,
     };
     const void* values[2] = {kCFBooleanTrue, kCFBooleanTrue};
     CfGuard<CFDictionaryRef> thumb_opts(CFDictionaryCreate(
-        kCFAllocatorDefault, reinterpret_cast<const void**>(keys), values, 2,
+        kCFAllocatorDefault, keys, values, 2,
         &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks));
     cg_image.ref = CGImageSourceCreateThumbnailAtIndex(source.ref, 0, thumb_opts.ref);
   }
