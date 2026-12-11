@@ -7,18 +7,24 @@
 // 尺寸、轨道装配、播放推进全部交给编辑器。
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -53,6 +59,147 @@ using mediaflow::platform::macos::DesktopAudioOutput;
 using mediaflow::platform::macos::DesktopKey;
 using mediaflow::platform::macos::DesktopSurfaceConfig;
 using mediaflow::platform::macos::DesktopVideoSurface;
+using mediaflow::platform::macos::ProgressOverlay;
+using mediaflow::platform::macos::ScrubPhase;
+
+// 拖拽进度条专用异步合并控制器：
+// AppKit 主线程高频触发 mouseDragged 时绝不阻塞事件循环，而是把中间位置合并为最新目标，
+// 由独立线程串行调用 player.seek()，并记录每次 seek 耗时供进度条实时展示。
+class ScrubController {
+ public:
+  ScrubController(MediaFlowPlayer& player, std::chrono::nanoseconds duration)
+      : player_(player), duration_(duration) {
+    worker_ = std::thread([this] { run(); });
+  }
+
+  ~ScrubController() { stop(); }
+
+  ScrubController(const ScrubController&) = delete;
+  ScrubController& operator=(const ScrubController&) = delete;
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) {
+        return;
+      }
+      stopping_ = true;
+    }
+    cv_.notify_all();
+    if (worker_.joinable()) {
+      worker_.join();
+    }
+  }
+
+  void on_scrub(ScrubPhase phase, double fraction) {
+    const double clamped = std::clamp(fraction, 0.0, 1.0);
+    const auto target_ns = static_cast<std::int64_t>(
+        std::llround(static_cast<double>(duration_.count()) * clamped));
+    const std::chrono::nanoseconds target =
+        std::clamp(std::chrono::nanoseconds{target_ns}, std::chrono::nanoseconds::zero(), duration_);
+
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stopping_) {
+        return;
+      }
+      if (phase == ScrubPhase::begin) {
+        if (!scrubbing_) {
+          scrubbing_ = true;
+          was_playing_ =
+              (player_.snapshot().state == mediaflow::core::TransportState::playing);
+          pause_needed_ = was_playing_;
+        }
+        pending_target_ = target;
+        has_pending_ = true;
+        finish_pending_ = false;
+        preview_target_ns_.store(target.count(), std::memory_order_relaxed);
+        dragging_flag_.store(true, std::memory_order_relaxed);
+      } else if (phase == ScrubPhase::move) {
+        pending_target_ = target;
+        has_pending_ = true;
+        preview_target_ns_.store(target.count(), std::memory_order_relaxed);
+      } else {
+        pending_target_ = target;
+        has_pending_ = true;
+        finish_pending_ = true;
+        preview_target_ns_.store(target.count(), std::memory_order_relaxed);
+        dragging_flag_.store(false, std::memory_order_relaxed);
+      }
+    }
+    cv_.notify_one();
+  }
+
+  bool is_dragging() const noexcept { return dragging_flag_.load(std::memory_order_relaxed); }
+
+  std::chrono::nanoseconds preview_target() const noexcept {
+    return std::chrono::nanoseconds{preview_target_ns_.load(std::memory_order_relaxed)};
+  }
+
+  std::int64_t last_seek_us() const noexcept {
+    return last_seek_us_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void run() {
+    std::unique_lock<std::mutex> lock(mu_);
+    for (;;) {
+      cv_.wait(lock, [this] {
+        return stopping_ || pause_needed_ || has_pending_ || finish_pending_;
+      });
+      if (stopping_) {
+        break;
+      }
+      if (pause_needed_) {
+        pause_needed_ = false;
+        lock.unlock();
+        static_cast<void>(player_.pause());
+        lock.lock();
+        continue;
+      }
+      if (has_pending_) {
+        const std::chrono::nanoseconds target = pending_target_;
+        has_pending_ = false;
+        lock.unlock();
+        const auto started = std::chrono::steady_clock::now();
+        static_cast<void>(player_.seek(target));
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - started)
+                                    .count();
+        last_seek_us_.store(elapsed_us, std::memory_order_relaxed);
+        lock.lock();
+        continue;
+      }
+      if (finish_pending_) {
+        const bool resume = was_playing_;
+        finish_pending_ = false;
+        scrubbing_ = false;
+        was_playing_ = false;
+        lock.unlock();
+        if (resume) {
+          static_cast<void>(player_.play());
+        }
+        lock.lock();
+      }
+    }
+  }
+
+  MediaFlowPlayer& player_;
+  std::chrono::nanoseconds duration_{0};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::thread worker_;
+  bool stopping_ = false;
+  bool scrubbing_ = false;
+  bool was_playing_ = false;
+  bool pause_needed_ = false;
+  bool has_pending_ = false;
+  bool finish_pending_ = false;
+  std::chrono::nanoseconds pending_target_{0};
+  std::atomic<bool> dragging_flag_{false};
+  std::atomic<std::int64_t> preview_target_ns_{0};
+  std::atomic<std::int64_t> last_seek_us_{-1};
+};
 
 // ---- 分 stage 耗时采集（每秒窗口聚合） ----
 
@@ -398,11 +545,45 @@ int run_editor(const Options& options) {
     return 5;
   }
   MediaFlowPlayer& player = editor.player();
+  const std::chrono::nanoseconds total_duration = editor.duration();
+  ScrubController scrub_controller(player, total_duration);
 
-  surface.set_overlay_provider([&player] { return format_timecode(player.snapshot().playhead); });
+  // 左上角毫秒读秒器：拖拽时实时显示目标位置，播放/暂停时显示当前播放头。
+  surface.set_overlay_provider([&player, &scrub_controller] {
+    const std::chrono::nanoseconds pos =
+        scrub_controller.is_dragging() ? scrub_controller.preview_target()
+                                       : player.snapshot().playhead;
+    return format_timecode(pos);
+  });
+
+  // 底部进度条：显示实时进度、当前/总时长与最近一次 scrub seek 耗时，支持鼠标点击/拖动。
+  surface.set_progress_provider([&player, &scrub_controller, total_duration] {
+    ProgressOverlay overlay;
+    const std::chrono::nanoseconds pos =
+        scrub_controller.is_dragging() ? scrub_controller.preview_target()
+                                       : player.snapshot().playhead;
+    if (total_duration.count() > 0) {
+      overlay.fraction = std::clamp(
+          static_cast<double>(pos.count()) / static_cast<double>(total_duration.count()), 0.0, 1.0);
+    }
+    overlay.label = format_timecode(pos) + " / " + format_timecode(total_duration);
+    const std::int64_t seek_us = scrub_controller.last_seek_us();
+    if (seek_us >= 0) {
+      std::ostringstream oss;
+      oss << "  |  seek " << std::fixed << std::setprecision(1)
+          << (static_cast<double>(seek_us) / 1000.0) << "ms";
+      overlay.label += oss.str();
+    }
+    return overlay;
+  });
+
+  surface.set_scrub_callback([&scrub_controller](ScrubPhase phase, double fraction) {
+    scrub_controller.on_scrub(phase, fraction);
+  });
 
   if (!player.play().ok()) {
     std::cerr << "无法开始播放。\n";
+    scrub_controller.stop();
     editor.detach_surface();
     surface.close();
     return 5;
@@ -442,9 +623,10 @@ int run_editor(const Options& options) {
     }
   });
   std::cout
-      << "键盘播控：Space 播放/暂停，S 停止并回到开头，R 回到开头，M 静音开关，←/→ 后退/前进 1s。\n";
+      << "操作说明：底部进度条可鼠标点击/拖动 Scrub；Space 播放/暂停，S 停止并回到开头，R 回到开头，M 静音开关，←/→ 后退/前进 1s。\n";
 
   const int window_result = surface.run_message_loop();
+  scrub_controller.stop();
   const mediaflow::core::TransportSnapshot snapshot = player.snapshot();
   const std::uint64_t presented = surface.presented();
   const Status released = editor.detach_surface();

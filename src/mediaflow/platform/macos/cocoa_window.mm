@@ -25,9 +25,41 @@
 namespace mediaflow::platform::macos {
 namespace {
 
-constexpr NSTimeInterval kOverlayIntervalSeconds = 0.05;
+constexpr NSTimeInterval kOverlayIntervalSeconds = 1.0 / 60.0;
 constexpr CGFloat kOverlayRegionWidth = 320.0;
 constexpr CGFloat kOverlayRegionHeight = 48.0;
+// 底部进度条几何参数（AppKit 默认左下角原点坐标系：y ∈ [0, kScrubBarHeight]）。
+constexpr CGFloat kScrubBarHeight = 44.0;
+constexpr CGFloat kScrubPadX = 16.0;
+constexpr CGFloat kScrubTrackCenterY = 14.0;
+constexpr CGFloat kScrubTrackHeight = 6.0;
+constexpr CGFloat kScrubThumbRadius = 7.0;
+constexpr CGFloat kScrubThumbActiveRadius = 9.0;
+
+NSRect scrub_bar_rect(NSRect bounds) noexcept {
+  const CGFloat bar_h = std::min<CGFloat>(kScrubBarHeight, std::max<CGFloat>(0.0, bounds.size.height));
+  return NSMakeRect(0.0, 0.0, std::max<CGFloat>(0.0, bounds.size.width), bar_h);
+}
+
+bool point_in_scrub_bar(NSPoint pt, NSRect bounds) noexcept {
+  const NSRect bar = scrub_bar_rect(bounds);
+  return pt.x >= bar.origin.x && pt.x <= bar.origin.x + bar.size.width && pt.y >= bar.origin.y &&
+         pt.y <= bar.origin.y + bar.size.height;
+}
+
+double x_to_fraction(CGFloat x, CGFloat view_width) noexcept {
+  const CGFloat left = kScrubPadX;
+  const CGFloat right = std::max<CGFloat>(left + 1.0, view_width - kScrubPadX);
+  const double raw = static_cast<double>(x - left) / static_cast<double>(right - left);
+  return std::clamp(raw, 0.0, 1.0);
+}
+
+NSColor* rgb_color(int r, int g, int b) {
+  return [NSColor colorWithSRGBRed:static_cast<CGFloat>(r) / 255.0
+                             green:static_cast<CGFloat>(g) / 255.0
+                              blue:static_cast<CGFloat>(b) / 255.0
+                             alpha:1.0];
+}
 
 // macOS 虚拟键码（与 Carbon/HIToolbox Events.h 一致，避免引入 Carbon 头文件）。
 constexpr unsigned short kMacKeyCodeSpace = 49;
@@ -119,11 +151,21 @@ struct DesktopWindowImpl {
 
   void request_redraw_main_thread();
   void request_overlay_redraw_main_thread();
+  void invalidate_cursor_rects_main_thread();
   void handle_window_resized_main_thread(std::uint32_t width, std::uint32_t height);
   void handle_window_will_close_main_thread();
+  void handle_window_resign_key_main_thread();
   void close_window_main_thread();
   void draw_frame_and_overlay(NSRect bounds, NSRect dirty_rect);
+  void draw_overlay(NSRect bounds);
+  void draw_scrubber(NSRect bounds);
   void dispatch_key(DesktopKey key);
+  bool has_scrub_callback() const noexcept;
+  bool handle_mouse_down_main_thread(NSPoint pt, NSRect bounds);
+  void handle_mouse_dragged_main_thread(NSPoint pt, NSRect bounds);
+  void handle_mouse_up_main_thread(NSPoint pt, NSRect bounds);
+  void handle_mouse_moved_main_thread(NSPoint pt, NSRect bounds);
+  void handle_mouse_exited_main_thread(NSRect bounds);
 
   DesktopWindowConfig config;
   mutable std::mutex mutex;
@@ -143,6 +185,11 @@ struct DesktopWindowImpl {
   std::atomic<bool> present_pending{false};
   DesktopWindow::KeyCallback on_key;
   DesktopWindow::OverlayProvider overlay;
+  DesktopWindow::ProgressProvider progress_provider;
+  DesktopWindow::ScrubCallback on_scrub;
+  bool dragging = false;
+  bool hovering_bar = false;
+  double drag_fraction = 0.0;
   std::vector<std::uint8_t> front;
   std::vector<std::uint8_t> back;
   std::uint32_t front_width = 0;
@@ -157,6 +204,7 @@ struct DesktopWindowImpl {
 @interface MediaFlowPreviewView : NSView {
  @private
   std::weak_ptr<mediaflow::platform::macos::DesktopWindowImpl> impl_;
+  NSTrackingArea* tracking_area_;
 }
 - (instancetype)initWithFrame:(NSRect)frameRect
                          impl:(std::weak_ptr<mediaflow::platform::macos::DesktopWindowImpl>)impl;
@@ -170,6 +218,7 @@ struct DesktopWindowImpl {
   self = [super initWithFrame:frameRect];
   if (self != nil) {
     impl_ = std::move(impl);
+    tracking_area_ = nil;
   }
   return self;
 }
@@ -180,6 +229,32 @@ struct DesktopWindowImpl {
 
 - (BOOL)acceptsFirstResponder {
   return YES;
+}
+
+- (void)updateTrackingAreas {
+  if (tracking_area_ != nil) {
+    [self removeTrackingArea:tracking_area_];
+    tracking_area_ = nil;
+  }
+  const NSTrackingAreaOptions opts = NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited |
+                                     NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect;
+  tracking_area_ = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                                options:opts
+                                                  owner:self
+                                               userInfo:nil];
+  [self addTrackingArea:tracking_area_];
+  [super updateTrackingAreas];
+}
+
+- (void)resetCursorRects {
+  [super resetCursorRects];
+  auto locked = impl_.lock();
+  if (locked && locked->has_scrub_callback()) {
+    const NSRect bar = mediaflow::platform::macos::scrub_bar_rect([self bounds]);
+    if (bar.size.width > 0.0 && bar.size.height > 0.0) {
+      [self addCursorRect:bar cursor:[NSCursor pointingHandCursor]];
+    }
+  }
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -202,6 +277,50 @@ struct DesktopWindowImpl {
     return;
   }
   [super keyDown:event];
+}
+
+- (void)mouseDown:(NSEvent*)event {
+  [[self window] makeFirstResponder:self];
+  auto locked = impl_.lock();
+  if (locked) {
+    const NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
+    if (locked->handle_mouse_down_main_thread(pt, [self bounds])) {
+      return;
+    }
+  }
+  [super mouseDown:event];
+}
+
+- (void)mouseDragged:(NSEvent*)event {
+  auto locked = impl_.lock();
+  if (locked) {
+    const NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
+    locked->handle_mouse_dragged_main_thread(pt, [self bounds]);
+  }
+}
+
+- (void)mouseUp:(NSEvent*)event {
+  auto locked = impl_.lock();
+  if (locked) {
+    const NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
+    locked->handle_mouse_up_main_thread(pt, [self bounds]);
+  }
+}
+
+- (void)mouseMoved:(NSEvent*)event {
+  auto locked = impl_.lock();
+  if (locked) {
+    const NSPoint pt = [self convertPoint:[event locationInWindow] fromView:nil];
+    locked->handle_mouse_moved_main_thread(pt, [self bounds]);
+  }
+}
+
+- (void)mouseExited:(NSEvent*)event {
+  (void)event;
+  auto locked = impl_.lock();
+  if (locked) {
+    locked->handle_mouse_exited_main_thread([self bounds]);
+  }
 }
 
 - (void)onOverlayTimer:(NSTimer*)timer {
@@ -250,6 +369,14 @@ struct DesktopWindowImpl {
   auto locked = impl_.lock();
   if (locked) {
     locked->handle_window_will_close_main_thread();
+  }
+}
+
+- (void)windowDidResignKey:(NSNotification*)notification {
+  (void)notification;
+  auto locked = impl_.lock();
+  if (locked) {
+    locked->handle_window_resign_key_main_thread();
   }
 }
 
@@ -302,28 +429,61 @@ void DesktopWindowImpl::request_redraw_main_thread() {
 
 void DesktopWindowImpl::request_overlay_redraw_main_thread() {
   MediaFlowPreviewView* target_view = nil;
+  bool has_overlay = false;
+  bool has_bar = false;
   {
     std::lock_guard<std::mutex> lock(mutex);
-    if (!open || !overlay) {
+    if (!open) {
+      return;
+    }
+    has_overlay = static_cast<bool>(overlay);
+    has_bar = static_cast<bool>(progress_provider);
+    if (!has_overlay && !has_bar) {
       return;
     }
     target_view = view;
   }
   if (target_view != nil) {
     const NSRect bounds = [target_view bounds];
-    const CGFloat y = std::max<CGFloat>(0.0, bounds.size.height - kOverlayRegionHeight);
-    [target_view setNeedsDisplayInRect:NSMakeRect(0.0, y, kOverlayRegionWidth, kOverlayRegionHeight)];
+    if (has_overlay) {
+      const CGFloat y = std::max<CGFloat>(0.0, bounds.size.height - kOverlayRegionHeight);
+      [target_view setNeedsDisplayInRect:NSMakeRect(0.0, y, kOverlayRegionWidth, kOverlayRegionHeight)];
+    }
+    if (has_bar) {
+      [target_view setNeedsDisplayInRect:scrub_bar_rect(bounds)];
+    }
+  }
+}
+
+void DesktopWindowImpl::invalidate_cursor_rects_main_thread() {
+  NSWindow* target_window = nil;
+  MediaFlowPreviewView* target_view = nil;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!open) {
+      return;
+    }
+    target_window = window;
+    target_view = view;
+  }
+  if (target_window != nil && target_view != nil) {
+    [target_window invalidateCursorRectsForView:target_view];
   }
 }
 
 void DesktopWindowImpl::handle_window_resized_main_thread(std::uint32_t width,
                                                             std::uint32_t height) {
+  NSWindow* target_window = nil;
   MediaFlowPreviewView* target_view = nil;
   {
     std::lock_guard<std::mutex> lock(mutex);
     client_width = width;
     client_height = height;
+    target_window = window;
     target_view = view;
+  }
+  if (target_window != nil && target_view != nil) {
+    [target_window invalidateCursorRectsForView:target_view];
   }
   if (target_view != nil) {
     [target_view setNeedsDisplay:YES];
@@ -333,6 +493,8 @@ void DesktopWindowImpl::handle_window_resized_main_thread(std::uint32_t width,
 void DesktopWindowImpl::handle_window_will_close_main_thread() {
   NSTimer* timer_to_stop = nil;
   bool should_stop_loop = false;
+  DesktopWindow::ScrubCallback scrub_end;
+  double end_frac = 0.0;
   {
     std::lock_guard<std::mutex> lock(mutex);
     open = false;
@@ -340,6 +502,15 @@ void DesktopWindowImpl::handle_window_will_close_main_thread() {
     timer_to_stop = overlay_timer;
     overlay_timer = nil;
     should_stop_loop = running_loop;
+    if (dragging) {
+      dragging = false;
+      hovering_bar = false;
+      end_frac = drag_fraction;
+      scrub_end = on_scrub;
+    }
+  }
+  if (scrub_end) {
+    scrub_end(ScrubPhase::end, end_frac);
   }
   if (timer_to_stop != nil) {
     [timer_to_stop invalidate];
@@ -347,6 +518,29 @@ void DesktopWindowImpl::handle_window_will_close_main_thread() {
   if (should_stop_loop) {
     [NSApp stop:nil];
     wake_app_runloop();
+  }
+}
+
+void DesktopWindowImpl::handle_window_resign_key_main_thread() {
+  MediaFlowPreviewView* target_view = nil;
+  DesktopWindow::ScrubCallback scrub_end;
+  double end_frac = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!dragging) {
+      return;
+    }
+    dragging = false;
+    hovering_bar = false;
+    end_frac = drag_fraction;
+    scrub_end = on_scrub;
+    target_view = view;
+  }
+  if (target_view != nil) {
+    [target_view setNeedsDisplayInRect:scrub_bar_rect([target_view bounds])];
+  }
+  if (scrub_end) {
+    scrub_end(ScrubPhase::end, end_frac);
   }
 }
 
@@ -418,6 +612,11 @@ void DesktopWindowImpl::draw_frame_and_overlay(NSRect bounds, NSRect dirty_rect)
     }
   }
 
+  draw_overlay(bounds);
+  draw_scrubber(bounds);
+}
+
+void DesktopWindowImpl::draw_overlay(NSRect bounds) {
   // 叠层文本在锁外取值：宿主回调可能跨线程读取播放器状态。
   DesktopWindow::OverlayProvider provider;
   {
@@ -451,6 +650,105 @@ void DesktopWindowImpl::draw_frame_and_overlay(NSRect bounds, NSRect dirty_rect)
   [ns_text drawAtPoint:NSMakePoint(10.0, y) withAttributes:fg_attrs];
 }
 
+void DesktopWindowImpl::draw_scrubber(NSRect bounds) {
+  DesktopWindow::ProgressProvider provider;
+  bool is_dragging = false;
+  bool is_hovering = false;
+  double current_drag_frac = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    provider = progress_provider;
+    is_dragging = dragging;
+    is_hovering = hovering_bar;
+    current_drag_frac = drag_fraction;
+  }
+  if (!provider) {
+    return;
+  }
+
+  const CGFloat bar_w = bounds.size.width;
+  const CGFloat bar_h = std::min<CGFloat>(kScrubBarHeight, bounds.size.height);
+  if (bar_w <= kScrubPadX * 2.0 + 20.0 || bar_h < 28.0) {
+    return;
+  }
+
+  const ProgressOverlay info = provider();
+  const double frac = std::clamp(is_dragging ? current_drag_frac : info.fraction, 0.0, 1.0);
+
+  [NSGraphicsContext saveGraphicsState];
+
+  // 1) 深色底栏背景 + 顶部 1pt 分隔线
+  [rgb_color(20, 22, 27) setFill];
+  NSRectFill(NSMakeRect(0.0, 0.0, bar_w, bar_h));
+
+  [rgb_color(56, 62, 74) setFill];
+  NSRectFill(NSMakeRect(0.0, bar_h - 1.0, bar_w, 1.0));
+
+  // 2) 顶行文字：左侧提示（拖拽时高亮 SCRUB），右侧时间与 seek 耗时
+  NSFont* bar_font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
+  NSString* left_hint = is_dragging ? @"SCRUB" : @"TIMELINE";
+  NSDictionary<NSAttributedStringKey, id>* hint_attrs = @{
+    NSFontAttributeName : bar_font,
+    NSForegroundColorAttributeName :
+        is_dragging ? rgb_color(255, 190, 60) : rgb_color(145, 155, 170),
+  };
+  const NSSize hint_size = [left_hint sizeWithAttributes:hint_attrs];
+  const CGFloat text_y = std::max<CGFloat>(bar_h - hint_size.height - 4.0, 22.0);
+  [left_hint drawAtPoint:NSMakePoint(kScrubPadX, text_y) withAttributes:hint_attrs];
+
+  if (!info.label.empty()) {
+    NSString* ns_label = [NSString stringWithUTF8String:info.label.c_str()];
+    if (ns_label != nil) {
+      NSDictionary<NSAttributedStringKey, id>* label_attrs = @{
+        NSFontAttributeName : bar_font,
+        NSForegroundColorAttributeName : rgb_color(224, 228, 236),
+      };
+      const NSSize label_size = [ns_label sizeWithAttributes:label_attrs];
+      const CGFloat label_x =
+          std::max<CGFloat>(kScrubPadX + 80.0, bar_w - kScrubPadX - label_size.width);
+      [ns_label drawAtPoint:NSMakePoint(label_x, text_y) withAttributes:label_attrs];
+    }
+  }
+
+  // 3) 轨道底槽 + 已播放进度条 + 圆形拖拽滑块
+  const CGFloat track_left = kScrubPadX;
+  const CGFloat track_right = bar_w - kScrubPadX;
+  const CGFloat track_width = std::max<CGFloat>(1.0, track_right - track_left);
+  const CGFloat thumb_cy = std::min<CGFloat>(kScrubTrackCenterY, bar_h * 0.35);
+  const CGFloat track_bottom = thumb_cy - kScrubTrackHeight * 0.5;
+  const CGFloat thumb_x = track_left + static_cast<CGFloat>(static_cast<double>(track_width) * frac);
+
+  const NSRect groove_rect = NSMakeRect(track_left, track_bottom, track_width, kScrubTrackHeight);
+  NSBezierPath* groove_path = [NSBezierPath bezierPathWithRoundedRect:groove_rect
+                                                              xRadius:3.0
+                                                              yRadius:3.0];
+  [rgb_color(70, 76, 90) setFill];
+  [groove_path fill];
+
+  NSColor* accent = is_dragging ? rgb_color(255, 176, 36) : rgb_color(0, 174, 255);
+  if (thumb_x > track_left) {
+    const NSRect filled_rect =
+        NSMakeRect(track_left, track_bottom, thumb_x - track_left, kScrubTrackHeight);
+    NSBezierPath* filled_path = [NSBezierPath bezierPathWithRoundedRect:filled_rect
+                                                                xRadius:3.0
+                                                                yRadius:3.0];
+    [accent setFill];
+    [filled_path fill];
+  }
+
+  const CGFloat radius = (is_dragging || is_hovering) ? kScrubThumbActiveRadius : kScrubThumbRadius;
+  const NSRect thumb_rect =
+      NSMakeRect(thumb_x - radius, thumb_cy - radius, radius * 2.0, radius * 2.0);
+  NSBezierPath* thumb_path = [NSBezierPath bezierPathWithOvalInRect:thumb_rect];
+  [[NSColor whiteColor] setFill];
+  [thumb_path fill];
+  [accent setStroke];
+  [thumb_path setLineWidth:2.0];
+  [thumb_path stroke];
+
+  [NSGraphicsContext restoreGraphicsState];
+}
+
 void DesktopWindowImpl::dispatch_key(DesktopKey key) {
   DesktopWindow::KeyCallback callback;
   {
@@ -460,6 +758,122 @@ void DesktopWindowImpl::dispatch_key(DesktopKey key) {
   // 回调在锁外执行：宿主可能同步等待播放器命令。
   if (callback) {
     callback(key);
+  }
+}
+
+bool DesktopWindowImpl::has_scrub_callback() const noexcept {
+  std::lock_guard<std::mutex> lock(mutex);
+  return static_cast<bool>(on_scrub);
+}
+
+bool DesktopWindowImpl::handle_mouse_down_main_thread(NSPoint pt, NSRect bounds) {
+  if (!point_in_scrub_bar(pt, bounds)) {
+    return false;
+  }
+  DesktopWindow::ScrubCallback callback;
+  MediaFlowPreviewView* target_view = nil;
+  const double frac = x_to_fraction(pt.x, bounds.size.width);
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!on_scrub) {
+      return false;
+    }
+    dragging = true;
+    hovering_bar = true;
+    drag_fraction = frac;
+    callback = on_scrub;
+    target_view = view;
+  }
+  if (target_view != nil) {
+    [target_view setNeedsDisplayInRect:scrub_bar_rect(bounds)];
+  }
+  if (callback) {
+    callback(ScrubPhase::begin, frac);
+  }
+  return true;
+}
+
+void DesktopWindowImpl::handle_mouse_dragged_main_thread(NSPoint pt, NSRect bounds) {
+  DesktopWindow::ScrubCallback callback;
+  MediaFlowPreviewView* target_view = nil;
+  double frac = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!dragging) {
+      return;
+    }
+    frac = x_to_fraction(pt.x, bounds.size.width);
+    drag_fraction = frac;
+    hovering_bar = true;
+    callback = on_scrub;
+    target_view = view;
+  }
+  if (target_view != nil) {
+    [target_view setNeedsDisplayInRect:scrub_bar_rect(bounds)];
+  }
+  if (callback) {
+    callback(ScrubPhase::move, frac);
+  }
+}
+
+void DesktopWindowImpl::handle_mouse_up_main_thread(NSPoint pt, NSRect bounds) {
+  DesktopWindow::ScrubCallback callback;
+  MediaFlowPreviewView* target_view = nil;
+  double frac = 0.0;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!dragging) {
+      return;
+    }
+    frac = x_to_fraction(pt.x, bounds.size.width);
+    dragging = false;
+    hovering_bar = point_in_scrub_bar(pt, bounds);
+    drag_fraction = frac;
+    callback = on_scrub;
+    target_view = view;
+  }
+  if (target_view != nil) {
+    [target_view setNeedsDisplayInRect:scrub_bar_rect(bounds)];
+  }
+  if (callback) {
+    callback(ScrubPhase::end, frac);
+  }
+}
+
+void DesktopWindowImpl::handle_mouse_moved_main_thread(NSPoint pt, NSRect bounds) {
+  const bool in_bar = point_in_scrub_bar(pt, bounds);
+  MediaFlowPreviewView* target_view = nil;
+  bool need_redraw = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (dragging) {
+      return;
+    }
+    if (hovering_bar != in_bar) {
+      hovering_bar = in_bar;
+      need_redraw = static_cast<bool>(progress_provider);
+      target_view = view;
+    }
+  }
+  if (need_redraw && target_view != nil) {
+    [target_view setNeedsDisplayInRect:scrub_bar_rect(bounds)];
+  }
+}
+
+void DesktopWindowImpl::handle_mouse_exited_main_thread(NSRect bounds) {
+  MediaFlowPreviewView* target_view = nil;
+  bool need_redraw = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (dragging || !hovering_bar) {
+      return;
+    }
+    hovering_bar = false;
+    need_redraw = static_cast<bool>(progress_provider);
+    target_view = view;
+  }
+  if (need_redraw && target_view != nil) {
+    [target_view setNeedsDisplayInRect:scrub_bar_rect(bounds)];
   }
 }
 
@@ -557,6 +971,7 @@ core::Status DesktopWindow::create() {
     }
     [window setTitle:title];
     [window setBackgroundColor:[NSColor blackColor]];
+    [window setAcceptsMouseMovedEvents:YES];
     [window center];
 
     MediaFlowPreviewView* view = [[MediaFlowPreviewView alloc] initWithFrame:content_rect
@@ -615,6 +1030,40 @@ void DesktopWindow::set_key_callback(KeyCallback callback) {
 void DesktopWindow::set_overlay_provider(OverlayProvider provider) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->overlay = std::move(provider);
+}
+
+void DesktopWindow::set_progress_provider(ProgressProvider provider) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->progress_provider = std::move(provider);
+  }
+  if ([NSThread isMainThread]) {
+    impl_->request_overlay_redraw_main_thread();
+  } else {
+    std::weak_ptr<DesktopWindowImpl> weak = impl_;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (auto locked = weak.lock()) {
+        locked->request_overlay_redraw_main_thread();
+      }
+    });
+  }
+}
+
+void DesktopWindow::set_scrub_callback(ScrubCallback callback) {
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->on_scrub = std::move(callback);
+  }
+  if ([NSThread isMainThread]) {
+    impl_->invalidate_cursor_rects_main_thread();
+  } else {
+    std::weak_ptr<DesktopWindowImpl> weak = impl_;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (auto locked = weak.lock()) {
+        locked->invalidate_cursor_rects_main_thread();
+      }
+    });
+  }
 }
 
 int DesktopWindow::run_message_loop() {

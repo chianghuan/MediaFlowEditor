@@ -11,6 +11,7 @@
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/renderer.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
+#include "mediaflow/platform/macos/cocoa_surface.hpp"
 #include "mediaflow/platform/macos/cocoa_window.hpp"
 #include "mediaflow/platform/macos/coreaudio_output.hpp"
 #include "support/test_framework.hpp"
@@ -29,8 +30,12 @@ using mediaflow::hal::TextureKind;
 using mediaflow::platform::common::DesktopGpuContext;
 using mediaflow::platform::macos::DesktopAudioOutput;
 using mediaflow::platform::macos::DesktopPresenter;
+using mediaflow::platform::macos::DesktopSurfaceConfig;
+using mediaflow::platform::macos::DesktopVideoSurface;
 using mediaflow::platform::macos::DesktopWindow;
 using mediaflow::platform::macos::DesktopWindowConfig;
+using mediaflow::platform::macos::ProgressOverlay;
+using mediaflow::platform::macos::ScrubPhase;
 
 FrameRef make_frame(DesktopGpuContext& context, TextureKind kind,
                     const std::array<std::uint8_t, 4>& bgra) {
@@ -115,4 +120,21 @@ TEST(MacosDesktopAudioOutput, RejectsInvalidConfigAndNotReadyStart) {
 
   audio.stop();
   audio.close();
+}
+
+TEST(MacosDesktopWindow, ProgressProviderAndScrubCallbackRegisterSafely) {
+  DesktopVideoSurface surface(
+      DesktopSurfaceConfig{320, 180, "MediaFlow Scrub Bar Test"});
+  surface.set_progress_provider([] { return ProgressOverlay{0.25, "00:01.000 / 00:04.000"}; });
+  surface.set_scrub_callback([](ScrubPhase, double) {});
+
+  ASSERT_TRUE(surface.create().ok());
+  EXPECT_TRUE(surface.is_open());
+
+  surface.set_progress_provider([] { return ProgressOverlay{0.75, "00:03.000 / 00:04.000"}; });
+  surface.set_scrub_callback([](ScrubPhase, double) {});
+
+  surface.close();
+  EXPECT_EQ(surface.run_message_loop(), 0);
+  EXPECT_FALSE(surface.is_open());
 }

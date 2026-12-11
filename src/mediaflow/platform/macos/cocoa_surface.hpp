@@ -41,6 +41,9 @@ class DesktopVideoSurface final : public editor::VideoSurface {
   void set_key_callback(DesktopWindow::KeyCallback callback);
   // 左上角文本叠层，透传给窗口。
   void set_overlay_provider(DesktopWindow::OverlayProvider provider);
+  // 底部进度条状态与拖拽回调，透传给窗口。
+  void set_progress_provider(DesktopWindow::ProgressProvider provider);
+  void set_scrub_callback(DesktopWindow::ScrubCallback callback);
 
   core::Status present(const core::VideoToken& token, const core::FrameRef& frame) override;
   editor::SurfaceInfo info() const override;

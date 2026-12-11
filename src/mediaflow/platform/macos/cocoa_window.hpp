@@ -31,6 +31,19 @@ enum class DesktopKey : std::uint32_t {
   right,
 };
 
+// 鼠标操作底部进度条的阶段。
+enum class ScrubPhase : std::uint8_t {
+  begin,  // 鼠标左键在进度条区域按下
+  move,   // 按住拖动中（可能高频触发，宿主应做异步合并）
+  end,    // 松开鼠标或窗口失活/关闭导致拖拽结束
+};
+
+// 底部进度条渲染快照（由宿主提供，fraction 范围 [0, 1]）。
+struct ProgressOverlay {
+  double fraction = 0.0;
+  std::string label;
+};
+
 class DesktopPresenter;
 struct DesktopWindowImpl;
 
@@ -56,6 +69,14 @@ class DesktopWindow {
   // 返回的文本为空时不绘制。
   using OverlayProvider = std::function<std::string()>;
   void set_overlay_provider(OverlayProvider provider);
+
+  // 底部可拖拽进度条状态提供者：未设置时不绘制进度条。
+  using ProgressProvider = std::function<ProgressOverlay()>;
+  void set_progress_provider(ProgressProvider provider);
+
+  // 底部进度条鼠标点击/拖拽回调（fraction 范围 [0, 1]），在主线程事件循环触发。
+  using ScrubCallback = std::function<void(ScrubPhase phase, double fraction)>;
+  void set_scrub_callback(ScrubCallback callback);
 
  private:
   std::shared_ptr<DesktopWindowImpl> impl_;

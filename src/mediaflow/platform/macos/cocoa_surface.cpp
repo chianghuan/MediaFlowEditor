@@ -38,6 +38,14 @@ void DesktopVideoSurface::set_overlay_provider(DesktopWindow::OverlayProvider pr
   window_.set_overlay_provider(std::move(provider));
 }
 
+void DesktopVideoSurface::set_progress_provider(DesktopWindow::ProgressProvider provider) {
+  window_.set_progress_provider(std::move(provider));
+}
+
+void DesktopVideoSurface::set_scrub_callback(DesktopWindow::ScrubCallback callback) {
+  window_.set_scrub_callback(std::move(callback));
+}
+
 bool DesktopVideoSurface::is_open() const noexcept { return window_.is_open(); }
 
 editor::SurfaceInfo DesktopVideoSurface::info() const {
