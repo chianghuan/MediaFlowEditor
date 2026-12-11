@@ -3,18 +3,22 @@
 
 #pragma once
 
-// 桌面输出面：窗口 + CPU 渲染器 + 呈现（design D3）。
+// Windows 桌面输出面：Win32 窗口 + Vulkan GPU（优先，零回读上屏 + 显示器色域修正）/ CPU 兜底。
 //
 // 合成按草稿画布出图，本实现按视口等比缩放并留黑边后提交窗口。
 // 头文件仅平台层引用，编辑器层只看到 editor::VideoSurface。
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "mediaflow/editor/present_geometry.hpp"
 #include "mediaflow/editor/surface.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
+#if defined(MEDIAFLOW_HAS_VULKAN)
+#include "mediaflow/platform/vulkan/vulkan_renderer.hpp"
+#endif
 #include "mediaflow/platform/windows/win32_window.hpp"
 
 namespace mediaflow::platform::windows {
@@ -23,6 +27,7 @@ struct DesktopSurfaceConfig {
   std::uint32_t width = 640;
   std::uint32_t height = 360;
   std::wstring title;
+  bool prefer_vulkan = true;
 };
 
 class DesktopVideoSurface final : public editor::VideoSurface {
@@ -37,6 +42,7 @@ class DesktopVideoSurface final : public editor::VideoSurface {
   int run_message_loop();
   void close() noexcept;
   bool is_open() const noexcept;
+  bool using_vulkan() const noexcept { return use_vulkan_; }
   // 键盘按下回调（虚拟键码，见 VK_*），透传给窗口。
   void set_key_callback(DesktopWindow::KeyCallback callback);
   // 左上角文本叠层，透传给窗口。
@@ -57,9 +63,15 @@ class DesktopVideoSurface final : public editor::VideoSurface {
   const std::vector<std::uint8_t>& last_buffer() const noexcept { return scaled_; }
 
  private:
+  // 注意成员声明顺序：vulkan_renderer_ 必须在 window_ 之前，保证析构时 window_ 先销毁
+  // VulkanSwapchain 与 VkSurfaceKHR，再销毁 VkDevice / VkInstance。
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  std::unique_ptr<vulkan::VulkanRenderer> vulkan_renderer_;
+#endif
+  common::DesktopCpuRenderer cpu_renderer_;
   DesktopWindow window_;
   DesktopPresenter presenter_;
-  common::DesktopCpuRenderer renderer_;
+  bool use_vulkan_ = false;
   std::vector<std::uint8_t> scaled_;
   editor::PresentRect last_rect_;
   std::uint64_t presented_ = 0;

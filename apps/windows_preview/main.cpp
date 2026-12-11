@@ -261,6 +261,7 @@ struct Options {
   std::uint32_t fps = 30;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
+  bool prefer_vulkan = true;
   std::wstring input;
 };
 
@@ -304,6 +305,10 @@ std::optional<Options> parse_options(int argc, wchar_t** argv) {
       }
       options.width = size->first;
       options.height = size->second;
+      continue;
+    }
+    if (argument == L"--cpu") {
+      options.prefer_vulkan = false;
       continue;
     }
     if (!argument.empty() && argument.front() != L'-' && options.input.empty()) {
@@ -462,12 +467,16 @@ int run_editor(const Options& options) {
     return 4;
   }
 
-  DesktopVideoSurface surface(
-      DesktopSurfaceConfig{editor.canvas_width(), editor.canvas_height(), title});
+  DesktopVideoSurface surface(DesktopSurfaceConfig{
+      editor.canvas_width(), editor.canvas_height(), title, options.prefer_vulkan});
   if (!surface.create().ok()) {
     std::cerr << "无法创建预览窗口。\n";
     return 1;
   }
+  std::cout << "[渲染] 后端: "
+            << (surface.using_vulkan() ? "Vulkan GPU (零回读 SwapChain + 显示器色彩管理)"
+                                       : "CPU (GDI 兜底)")
+            << "\n";
 
   DesktopAudioOutput audio_output;
   const mediaflow::editor::PlayerConfig player_config{mediaflow::core::RationalFps{options.fps, 1}};

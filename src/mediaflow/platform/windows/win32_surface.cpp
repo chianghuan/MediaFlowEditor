@@ -16,15 +16,54 @@ inline std::uint32_t swap_rb_u32(std::uint32_t px) noexcept {
   return (px & 0xFF00FF00U) | ((px & 0x000000FFU) << 16) | ((px & 0x00FF0000U) >> 16);
 }
 
+#if defined(MEDIAFLOW_HAS_VULKAN)
+vulkan::VulkanContextOptions make_win32_vulkan_options() {
+  vulkan::VulkanContextOptions opts;
+  opts.required_instance_extensions = {"VK_KHR_surface", "VK_KHR_win32_surface"};
+  opts.optional_instance_extensions = {"VK_EXT_swapchain_colorspace"};
+  opts.enable_swapchain = true;
+  return opts;
+}
+#endif
+
 }  // namespace
 
 DesktopVideoSurface::DesktopVideoSurface(DesktopSurfaceConfig config)
-    : window_(DesktopWindowConfig{config.width, config.height, std::move(config.title)}),
-      presenter_(window_) {}
+    :
+#if defined(MEDIAFLOW_HAS_VULKAN)
+      vulkan_renderer_(config.prefer_vulkan
+                           ? std::make_unique<vulkan::VulkanRenderer>(make_win32_vulkan_options())
+                           : nullptr),
+#endif
+      window_(DesktopWindowConfig{config.width, config.height, std::move(config.title)}),
+      presenter_(window_) {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  use_vulkan_ = vulkan_renderer_ != nullptr && vulkan_renderer_->valid() &&
+                vulkan_renderer_->vulkan_context().swapchain_supported();
+#endif
+}
 
-DesktopVideoSurface::~DesktopVideoSurface() = default;
+DesktopVideoSurface::~DesktopVideoSurface() {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  window_.detach_vulkan();
+#endif
+}
 
-core::Status DesktopVideoSurface::create() { return window_.create(); }
+core::Status DesktopVideoSurface::create() {
+  const core::Status created = window_.create();
+  if (!created.ok()) {
+    return created;
+  }
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  if (use_vulkan_ && vulkan_renderer_ != nullptr) {
+    if (!window_.attach_vulkan(vulkan_renderer_->vulkan_context()).ok()) {
+      // SwapChain 挂载失败时平滑降级回 CPU + GDI 渲染。
+      use_vulkan_ = false;
+    }
+  }
+#endif
+  return {};
+}
 
 int DesktopVideoSurface::run_message_loop() { return window_.run_message_loop(); }
 
@@ -53,9 +92,24 @@ editor::SurfaceInfo DesktopVideoSurface::info() const {
   return editor::SurfaceInfo{width, height};
 }
 
-hal::IRenderer& DesktopVideoSurface::renderer() noexcept { return renderer_; }
+hal::IRenderer& DesktopVideoSurface::renderer() noexcept {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  if (use_vulkan_ && vulkan_renderer_ != nullptr) {
+    return *vulkan_renderer_;
+  }
+#endif
+  return cpu_renderer_;
+}
 
-void DesktopVideoSurface::on_flow_destroy() noexcept { renderer_.release_resources(); }
+void DesktopVideoSurface::on_flow_destroy() noexcept {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  window_.release_vulkan_cached_frame();
+  if (vulkan_renderer_ != nullptr) {
+    vulkan_renderer_->reset_pools();
+  }
+#endif
+  cpu_renderer_.release_resources();
+}
 
 core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
                                           const core::FrameRef& frame) {
@@ -64,22 +118,35 @@ core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
       texture->height == 0) {
     return core::ErrorCode::invalid_argument;
   }
-  if (texture->kind != hal::TextureKind::cpu_buffer ||
-      (texture->format != hal::PixelFormat::bgra8 &&
-       texture->format != hal::PixelFormat::rgba8)) {
-    return core::ErrorCode::unsupported_format;
-  }
   if (!window_.is_open()) {
     return core::ErrorCode::shutting_down;
   }
 
   const auto [viewport_width, viewport_height] = window_.client_size();
-  const editor::PresentRect rect = editor::fit_into(
-      texture->width, texture->height, viewport_width, viewport_height);
+  const editor::PresentRect rect =
+      editor::fit_into(texture->width, texture->height, viewport_width, viewport_height);
   if (rect.width == 0 || rect.height == 0) {
     return core::ErrorCode::invalid_argument;
   }
   last_rect_ = rect;
+
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  // Vulkan 零回读上屏快路径：直接将合成输出 VkImage 经 SwapChain + 显示器色域矩阵上屏。
+  if (texture->kind == hal::TextureKind::native_texture && use_vulkan_) {
+    const core::Status submitted =
+        window_.present_vulkan_frame(frame, rect.x, rect.y, rect.width, rect.height);
+    if (submitted.ok()) {
+      ++presented_;
+    }
+    return submitted;
+  }
+#endif
+
+  if (texture->kind != hal::TextureKind::cpu_buffer ||
+      (texture->format != hal::PixelFormat::bgra8 &&
+       texture->format != hal::PixelFormat::rgba8)) {
+    return core::ErrorCode::unsupported_format;
+  }
 
   const auto* source = static_cast<const std::uint8_t*>(texture->native_texture);
   const bool swap_red_blue = texture->format == hal::PixelFormat::rgba8;

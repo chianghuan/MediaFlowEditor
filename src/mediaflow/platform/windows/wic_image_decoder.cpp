@@ -205,15 +205,51 @@ core::Expected<hal::DecodedImage> WicImageDecoder::decode_file(
     }
   }
 
-  // 3. 统一转换为 32-bit BGRA（直通 Alpha，与 DesktopCpuRenderer 一致）。
-  ComPtr<IWICFormatConverter> converter;
-  if (FAILED(factory->CreateFormatConverter(converter.put())) || !converter) {
-    return ErrorCode::decode_failed;
+  // 3. 若图片内嵌非 sRGB ICC Profile（如 Display P3 / AdobeRGB），经 WIC 色彩变换转入标准 sRGB，
+  //    再输出统一 32-bit BGRA 工作空间，避免广色域图片在 Windows 上偏灰/偏色。
+  ComPtr<IWICColorTransform> color_transform;
+  IWICBitmapSource* pixel_source = nullptr;
+
+  UINT ctx_count = 0;
+  if (SUCCEEDED(frame->GetColorContexts(0, nullptr, &ctx_count)) && ctx_count > 0) {
+    ComPtr<IWICColorContext> src_ctx;
+    if (SUCCEEDED(factory->CreateColorContext(src_ctx.put())) && src_ctx) {
+      IWICColorContext* raw_ctx = src_ctx.ptr;
+      UINT actual = 0;
+      if (SUCCEEDED(frame->GetColorContexts(1, &raw_ctx, &actual)) && actual == 1) {
+        WICColorContextType ctx_type = WICColorContextUninitialized;
+        UINT exif_space = 0;
+        const bool is_icc_profile =
+            SUCCEEDED(src_ctx->GetType(&ctx_type)) && ctx_type == WICColorContextProfile;
+        const bool is_non_srgb_exif =
+            ctx_type == WICColorContextExifColorSpace &&
+            SUCCEEDED(src_ctx->GetExifColorSpace(&exif_space)) && exif_space != 1U;
+        if (is_icc_profile || is_non_srgb_exif) {
+          ComPtr<IWICColorContext> dst_srgb;
+          if (SUCCEEDED(factory->CreateColorContext(dst_srgb.put())) && dst_srgb &&
+              SUCCEEDED(dst_srgb->InitializeFromExifColorSpace(1U)) &&
+              SUCCEEDED(factory->CreateColorTransformer(color_transform.put())) && color_transform &&
+              SUCCEEDED(color_transform->Initialize(current_source, src_ctx.ptr, dst_srgb.ptr,
+                                                    GUID_WICPixelFormat32bppBGRA))) {
+            pixel_source = color_transform.ptr;
+          }
+        }
+      }
+    }
   }
-  if (FAILED(converter->Initialize(current_source, GUID_WICPixelFormat32bppBGRA,
-                                   WICBitmapDitherTypeNone, nullptr, 0.0,
-                                   WICBitmapPaletteTypeCustom))) {
-    return ErrorCode::unsupported_format;
+
+  // 4. 兜底或无 ICC 路径：直接转换为 32-bit BGRA（直通 Alpha，与 DesktopCpuRenderer 一致）。
+  ComPtr<IWICFormatConverter> converter;
+  if (pixel_source == nullptr) {
+    if (FAILED(factory->CreateFormatConverter(converter.put())) || !converter) {
+      return ErrorCode::decode_failed;
+    }
+    if (FAILED(converter->Initialize(current_source, GUID_WICPixelFormat32bppBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+      return ErrorCode::unsupported_format;
+    }
+    pixel_source = converter.ptr;
   }
 
   const std::uint32_t stride = static_cast<std::uint32_t>(width) * 4U;
@@ -224,8 +260,8 @@ core::Expected<hal::DecodedImage> WicImageDecoder::decode_file(
     return ErrorCode::decode_failed;
   }
 
-  if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(total_bytes),
-                                   static_cast<BYTE*>(handle.data())))) {
+  if (FAILED(pixel_source->CopyPixels(nullptr, stride, static_cast<UINT>(total_bytes),
+                                      static_cast<BYTE*>(handle.data())))) {
     return ErrorCode::decode_failed;
   }
 

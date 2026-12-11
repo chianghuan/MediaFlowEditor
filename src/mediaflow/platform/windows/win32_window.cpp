@@ -4,15 +4,29 @@
 #include "mediaflow/platform/windows/win32_window.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <windowsx.h>
+
+#if defined(MEDIAFLOW_HAS_VULKAN)
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <vulkan/vulkan.h>
+
+#include "mediaflow/platform/vulkan/vulkan_gpu_context.hpp"
+#include "mediaflow/platform/vulkan/vulkan_swapchain.hpp"
+#include "mediaflow/platform/windows/win32_display_color.hpp"
+#endif
 
 #include "mediaflow/hal/renderer.hpp"
 
@@ -24,7 +38,7 @@ constexpr UINT kPresentMessage = WM_APP + 1;
 constexpr UINT_PTR kOverlayTimer = 1;
 constexpr UINT kOverlayIntervalMs = 16;
 // 左上角叠层区域：读秒器刷新只重绘这一块，避免整帧重传。
-constexpr RECT kOverlayRegion{8, 6, 320, 44};
+constexpr RECT kOverlayRegion{8, 6, 360, 44};
 // 底部进度条几何参数（仅在宿主注册 progress_provider 后绘制）。
 constexpr LONG kScrubBarHeight = 44;
 constexpr LONG kScrubPadX = 16;
@@ -45,12 +59,36 @@ double x_to_fraction(int x, LONG client_width) noexcept {
   return std::clamp(raw, 0.0, 1.0);
 }
 
+#if defined(MEDIAFLOW_HAS_VULKAN)
+template <typename HandleT>
+std::uint64_t vk_handle_to_u64(HandleT handle) noexcept {
+  if constexpr (std::is_pointer_v<HandleT>) {
+    return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle));
+  } else {
+    return static_cast<std::uint64_t>(handle);
+  }
+}
+
+vulkan::DisplayColorTransform to_vulkan_display_color(const DisplayColorMatrix3x3& m) noexcept {
+  vulkan::DisplayColorTransform out;
+  out.enabled = m.enabled;
+  out.row0 = m.row0;
+  out.row1 = m.row1;
+  out.row2 = m.row2;
+  return out;
+}
+#endif
+
 }  // namespace
 
 struct DesktopWindow::Impl {
   explicit Impl(DesktopWindowConfig window_config) : config(std::move(window_config)) {}
 
   ~Impl() {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+    detach_vulkan();
+    destroy_overlay_dib();
+#endif
     if (font != nullptr) {
       DeleteObject(font);
     }
@@ -58,6 +96,278 @@ struct DesktopWindow::Impl {
       DeleteObject(bar_font);
     }
   }
+
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  void destroy_overlay_dib() noexcept {
+    if (overlay_dc != nullptr) {
+      if (overlay_old_bmp != nullptr) {
+        SelectObject(overlay_dc, overlay_old_bmp);
+        overlay_old_bmp = nullptr;
+      }
+      DeleteDC(overlay_dc);
+      overlay_dc = nullptr;
+    }
+    if (overlay_bmp != nullptr) {
+      DeleteObject(overlay_bmp);
+      overlay_bmp = nullptr;
+    }
+    overlay_dib_bits = nullptr;
+    overlay_dib_w = 0;
+    overlay_dib_h = 0;
+  }
+
+  bool ensure_overlay_dib(std::uint32_t w, std::uint32_t h) noexcept {
+    if (w == 0 || h == 0) {
+      return false;
+    }
+    if (overlay_dc != nullptr && overlay_bmp != nullptr && overlay_dib_bits != nullptr &&
+        overlay_dib_w == w && overlay_dib_h == h) {
+      return true;
+    }
+    destroy_overlay_dib();
+    HDC screen_dc = GetDC(nullptr);
+    overlay_dc = CreateCompatibleDC(screen_dc);
+    if (screen_dc != nullptr) {
+      ReleaseDC(nullptr, screen_dc);
+    }
+    if (overlay_dc == nullptr) {
+      return false;
+    }
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = static_cast<LONG>(w);
+    bmi.bmiHeader.biHeight = -static_cast<LONG>(h);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    overlay_bmp = CreateDIBSection(overlay_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (overlay_bmp == nullptr || bits == nullptr) {
+      destroy_overlay_dib();
+      return false;
+    }
+    overlay_old_bmp = SelectObject(overlay_dc, overlay_bmp);
+    overlay_dib_bits = static_cast<std::uint8_t*>(bits);
+    overlay_dib_w = w;
+    overlay_dib_h = h;
+    return true;
+  }
+
+  // 仅在 Win32 UI 线程调用：将左上角文本（灰度抗锯齿转透明 Alpha + 投影）与底部不透明进度条
+  // 渲染至 overlay_pixels 缓冲，供 Vulkan Present Pass 零闪烁混合。
+  bool refresh_vulkan_overlay_ui_thread(HWND target_hwnd) {
+    RECT client{};
+    if (!GetClientRect(target_hwnd, &client) || client.right <= 0 || client.bottom <= 0) {
+      return false;
+    }
+    const auto w = static_cast<std::uint32_t>(client.right);
+    const auto h = static_cast<std::uint32_t>(client.bottom);
+
+    OverlayProvider ov_provider;
+    ProgressProvider prog_provider;
+    bool is_dragging = false;
+    bool is_hovering = false;
+    double current_drag_frac = 0.0;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      ov_provider = overlay;
+      prog_provider = progress_provider;
+      is_dragging = dragging;
+      is_hovering = hovering_bar;
+      current_drag_frac = drag_fraction;
+    }
+
+    if (!ov_provider && !prog_provider) {
+      std::lock_guard<std::mutex> olock(overlay_mutex);
+      const bool had = !overlay_pixels.empty();
+      overlay_pixels.clear();
+      overlay_w = 0;
+      overlay_h = 0;
+      if (had) {
+        ++overlay_generation;
+      }
+      return had;
+    }
+
+    const std::wstring text = ov_provider ? ov_provider() : std::wstring{};
+    ProgressOverlay prog{};
+    double frac = 0.0;
+    if (prog_provider) {
+      prog = prog_provider();
+      frac = std::clamp(is_dragging ? current_drag_frac : prog.fraction, 0.0, 1.0);
+    }
+
+    // 跳过内容完全未变化时的重复光栅化与上传。
+    if (w == last_ov_w && h == last_ov_h && text == last_ov_text && prog.label == last_ov_label &&
+        std::abs(frac - last_ov_frac) < 1e-4 && is_dragging == last_ov_dragging &&
+        is_hovering == last_ov_hovering && static_cast<bool>(prog_provider) == last_ov_has_prog) {
+      return false;
+    }
+
+    if (!ensure_overlay_dib(w, h)) {
+      return false;
+    }
+
+    const std::size_t total_bytes = static_cast<std::size_t>(w) * h * 4U;
+    std::memset(overlay_dib_bits, 0, total_bytes);
+
+    // 1) 左上角读秒文字：用灰度抗锯齿画白字于黑底，再将亮度转成直通 Alpha 并生成 1px 黑色投影。
+    if (!text.empty()) {
+      const std::uint32_t box_w = std::min<std::uint32_t>(w, 420U);
+      const std::uint32_t box_h = std::min<std::uint32_t>(h, 48U);
+      if (font == nullptr) {
+        font = CreateFontW(-20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                           FIXED_PITCH | FF_MODERN, L"Consolas");
+      }
+      const HGDIOBJ prev_font = SelectObject(
+          overlay_dc,
+          font != nullptr ? static_cast<HGDIOBJ>(font) : GetStockObject(DEFAULT_GUI_FONT));
+      SetBkMode(overlay_dc, TRANSPARENT);
+      SetTextColor(overlay_dc, RGB(255, 255, 255));
+      TextOutW(overlay_dc, 10, 10, text.c_str(), static_cast<int>(text.size()));
+      SelectObject(overlay_dc, prev_font);
+      GdiFlush();
+
+      std::vector<std::uint8_t> mask(static_cast<std::size_t>(box_w) * box_h, 0);
+      for (std::uint32_t y = 0; y < box_h; ++y) {
+        const std::uint8_t* row = overlay_dib_bits + static_cast<std::size_t>(y) * w * 4U;
+        for (std::uint32_t x = 0; x < box_w; ++x) {
+          const std::uint8_t lum =
+              std::max({row[x * 4U + 0], row[x * 4U + 1], row[x * 4U + 2]});
+          mask[static_cast<std::size_t>(y) * box_w + x] = lum;
+        }
+      }
+      // 回填带 1px 黑色投影的直通 Alpha BGRA。
+      for (std::uint32_t y = 0; y < box_h; ++y) {
+        std::uint8_t* row = overlay_dib_bits + static_cast<std::size_t>(y) * w * 4U;
+        for (std::uint32_t x = 0; x < box_w; ++x) {
+          const std::uint8_t fg = mask[static_cast<std::size_t>(y) * box_w + x];
+          const std::uint8_t sh =
+              (x > 0 && y > 0) ? mask[static_cast<std::size_t>(y - 1) * box_w + (x - 1)] : 0;
+          if (fg == 0 && sh == 0) {
+            row[x * 4U + 0] = 0;
+            row[x * 4U + 1] = 0;
+            row[x * 4U + 2] = 0;
+            row[x * 4U + 3] = 0;
+          } else {
+            // 合成白色前景 over 黑色阴影（直通 Alpha）。
+            const float a_fg = static_cast<float>(fg) / 255.0F;
+            const float a_sh = static_cast<float>(sh) / 255.0F;
+            const float a_out = a_fg + a_sh * (1.0F - a_fg);
+            const float c = a_out > 1e-4F ? (a_fg / a_out) : 0.0F;
+            const auto v = static_cast<std::uint8_t>(std::clamp(c * 255.0F + 0.5F, 0.0F, 255.0F));
+            row[x * 4U + 0] = v;
+            row[x * 4U + 1] = v;
+            row[x * 4U + 2] = v;
+            row[x * 4U + 3] =
+                static_cast<std::uint8_t>(std::clamp(a_out * 255.0F + 0.5F, 0.0F, 255.0F));
+          }
+        }
+      }
+    }
+
+    // 2) 底部进度条：复用现有 GDI 绘制，再把底栏区域 Alpha 统一置为 0xFF（100% 不透明）。
+    if (prog_provider) {
+      draw_scrubber(overlay_dc, client);
+      GdiFlush();
+      const LONG bar_h = std::min<LONG>(kScrubBarHeight, client.bottom);
+      const auto start_y = static_cast<std::uint32_t>(std::max<LONG>(0, client.bottom - bar_h));
+      for (std::uint32_t y = start_y; y < h; ++y) {
+        auto* row_u32 =
+            reinterpret_cast<std::uint32_t*>(overlay_dib_bits + static_cast<std::size_t>(y) * w * 4U);
+        for (std::uint32_t x = 0; x < w; ++x) {
+          row_u32[x] |= 0xFF000000U;
+        }
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> olock(overlay_mutex);
+      overlay_pixels.resize(total_bytes);
+      std::memcpy(overlay_pixels.data(), overlay_dib_bits, total_bytes);
+      overlay_w = w;
+      overlay_h = h;
+      ++overlay_generation;
+    }
+
+    last_ov_w = w;
+    last_ov_h = h;
+    last_ov_text = text;
+    last_ov_label = prog.label;
+    last_ov_frac = frac;
+    last_ov_dragging = is_dragging;
+    last_ov_hovering = is_hovering;
+    last_ov_has_prog = static_cast<bool>(prog_provider);
+    return true;
+  }
+
+  void refresh_display_color_locked(HWND target_hwnd) noexcept {
+    if (target_hwnd == nullptr) {
+      return;
+    }
+    HMONITOR mon = MonitorFromWindow(target_hwnd, MONITOR_DEFAULTTONEAREST);
+    if (mon != nullptr && mon == last_monitor && display_color_initialized) {
+      return;
+    }
+    last_monitor = mon;
+    display_color_initialized = true;
+    cached_display_color = to_vulkan_display_color(query_window_display_color(target_hwnd));
+  }
+
+  void force_refresh_display_color(HWND target_hwnd) noexcept {
+    std::lock_guard<std::mutex> vlock(vulkan_mutex);
+    last_monitor = nullptr;
+    display_color_initialized = false;
+    refresh_display_color_locked(target_hwnd);
+  }
+
+  void represent_vulkan_overlay(HWND target_hwnd) {
+    RECT client{};
+    if (!GetClientRect(target_hwnd, &client) || client.right <= 0 || client.bottom <= 0) {
+      return;
+    }
+    const auto w = static_cast<std::uint32_t>(client.right);
+    const auto h = static_cast<std::uint32_t>(client.bottom);
+
+    std::lock_guard<std::mutex> vlock(vulkan_mutex);
+    if (!vulkan_swapchain) {
+      return;
+    }
+    refresh_display_color_locked(target_hwnd);
+
+    std::lock_guard<std::mutex> olock(overlay_mutex);
+    vulkan::OverlayBitmap ov{};
+    const vulkan::OverlayBitmap* ov_ptr = nullptr;
+    if (!overlay_pixels.empty() && overlay_w > 0 && overlay_h > 0) {
+      ov.bgra = overlay_pixels.data();
+      ov.width = overlay_w;
+      ov.height = overlay_h;
+      ov.generation = overlay_generation;
+      ov_ptr = &ov;
+    }
+    static_cast<void>(
+        vulkan_swapchain->represent_overlay(w, h, cached_display_color, ov_ptr));
+  }
+
+  void detach_vulkan() noexcept {
+    std::lock_guard<std::mutex> vlock(vulkan_mutex);
+    if (vulkan_swapchain) {
+      vulkan_swapchain->destroy();
+      vulkan_swapchain.reset();
+    }
+    if (vk_surface != VK_NULL_HANDLE && vk_instance != VK_NULL_HANDLE) {
+      auto destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
+          vkGetInstanceProcAddr(vk_instance, "vkDestroySurfaceKHR"));
+      if (destroy_surface != nullptr) {
+        destroy_surface(vk_instance, vk_surface, nullptr);
+      }
+      vk_surface = VK_NULL_HANDLE;
+    }
+    vk_instance = VK_NULL_HANDLE;
+    vulkan_attached = false;
+  }
+#endif
 
   // 叠层文本在锁外取值：宿主回调可能跨线程读取播放器状态。
   void draw_overlay(HDC device) {
@@ -237,6 +547,10 @@ struct DesktopWindow::Impl {
         return 0;
       }
       case WM_DESTROY: {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+        self->detach_vulkan();
+        self->destroy_overlay_dib();
+#endif
         {
           std::lock_guard<std::mutex> lock(self->mutex);
           self->open = false;
@@ -246,7 +560,32 @@ struct DesktopWindow::Impl {
         PostQuitMessage(0);
         return 0;
       }
+      case WM_DISPLAYCHANGE: {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+        if (self->vulkan_attached) {
+          self->force_refresh_display_color(hwnd);
+          self->represent_vulkan_overlay(hwnd);
+        }
+#endif
+        return 0;
+      }
+      case WM_WINDOWPOSCHANGED: {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+        if (self->vulkan_attached) {
+          std::lock_guard<std::mutex> vlock(self->vulkan_mutex);
+          self->refresh_display_color_locked(hwnd);
+        }
+#endif
+        break;
+      }
       case WM_SIZE: {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+        if (self->vulkan_attached) {
+          self->refresh_vulkan_overlay_ui_thread(hwnd);
+          self->represent_vulkan_overlay(hwnd);
+          return 0;
+        }
+#endif
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
       }
@@ -255,8 +594,15 @@ struct DesktopWindow::Impl {
         return 0;
       }
       case WM_TIMER: {
-        // 叠层与进度条按名义帧间隔局部刷新，避免整帧重传。
         if (wparam == kOverlayTimer) {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+          if (self->vulkan_attached) {
+            if (self->refresh_vulkan_overlay_ui_thread(hwnd)) {
+              self->represent_vulkan_overlay(hwnd);
+            }
+            return 0;
+          }
+#endif
           RECT region = kOverlayRegion;
           InvalidateRect(hwnd, &region, FALSE);
           bool has_bar = false;
@@ -307,8 +653,16 @@ struct DesktopWindow::Impl {
           }
           if (callback) {
             SetCapture(hwnd);
-            RECT bar = scrub_bar_rect(client);
-            InvalidateRect(hwnd, &bar, FALSE);
+#if defined(MEDIAFLOW_HAS_VULKAN)
+            if (self->vulkan_attached) {
+              self->refresh_vulkan_overlay_ui_thread(hwnd);
+              self->represent_vulkan_overlay(hwnd);
+            } else
+#endif
+            {
+              RECT bar = scrub_bar_rect(client);
+              InvalidateRect(hwnd, &bar, FALSE);
+            }
             callback(ScrubPhase::begin, frac);
             return 0;
           }
@@ -338,8 +692,16 @@ struct DesktopWindow::Impl {
           }
         }
         if (need_redraw) {
-          RECT bar = scrub_bar_rect(client);
-          InvalidateRect(hwnd, &bar, FALSE);
+#if defined(MEDIAFLOW_HAS_VULKAN)
+          if (self->vulkan_attached) {
+            self->refresh_vulkan_overlay_ui_thread(hwnd);
+            self->represent_vulkan_overlay(hwnd);
+          } else
+#endif
+          {
+            RECT bar = scrub_bar_rect(client);
+            InvalidateRect(hwnd, &bar, FALSE);
+          }
         }
         if (callback) {
           callback(ScrubPhase::move, frac);
@@ -363,8 +725,16 @@ struct DesktopWindow::Impl {
         }
         if (callback) {
           ReleaseCapture();
-          RECT bar = scrub_bar_rect(client);
-          InvalidateRect(hwnd, &bar, FALSE);
+#if defined(MEDIAFLOW_HAS_VULKAN)
+          if (self->vulkan_attached) {
+            self->refresh_vulkan_overlay_ui_thread(hwnd);
+            self->represent_vulkan_overlay(hwnd);
+          } else
+#endif
+          {
+            RECT bar = scrub_bar_rect(client);
+            InvalidateRect(hwnd, &bar, FALSE);
+          }
           callback(ScrubPhase::end, frac);
           return 0;
         }
@@ -382,10 +752,18 @@ struct DesktopWindow::Impl {
           }
         }
         if (callback) {
-          RECT client{};
-          GetClientRect(hwnd, &client);
-          RECT bar = scrub_bar_rect(client);
-          InvalidateRect(hwnd, &bar, FALSE);
+#if defined(MEDIAFLOW_HAS_VULKAN)
+          if (self->vulkan_attached) {
+            self->refresh_vulkan_overlay_ui_thread(hwnd);
+            self->represent_vulkan_overlay(hwnd);
+          } else
+#endif
+          {
+            RECT client{};
+            GetClientRect(hwnd, &client);
+            RECT bar = scrub_bar_rect(client);
+            InvalidateRect(hwnd, &bar, FALSE);
+          }
           callback(ScrubPhase::end, frac);
         }
         return 0;
@@ -405,6 +783,13 @@ struct DesktopWindow::Impl {
       case WM_PAINT: {
         PAINTSTRUCT paint{};
         HDC device = BeginPaint(hwnd, &paint);
+#if defined(MEDIAFLOW_HAS_VULKAN)
+        if (self->vulkan_attached) {
+          // Vulkan SwapChain 接管绘制，避免 GDI 覆盖画面造成闪烁。
+          EndPaint(hwnd, &paint);
+          return 0;
+        }
+#endif
         RECT client{};
         GetClientRect(hwnd, &client);
         {
@@ -461,12 +846,49 @@ struct DesktopWindow::Impl {
   std::uint32_t back_width = 0;
   std::uint32_t back_height = 0;
   std::uint64_t sequence = 0;
+
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  std::mutex vulkan_mutex;
+  bool vulkan_attached = false;
+  VkInstance vk_instance = VK_NULL_HANDLE;
+  VkSurfaceKHR vk_surface = VK_NULL_HANDLE;
+  std::unique_ptr<vulkan::VulkanSwapchain> vulkan_swapchain;
+  HMONITOR last_monitor = nullptr;
+  bool display_color_initialized = false;
+  vulkan::DisplayColorTransform cached_display_color{};
+
+  // UI 线程专属 DIB 缓存
+  HDC overlay_dc = nullptr;
+  HBITMAP overlay_bmp = nullptr;
+  HGDIOBJ overlay_old_bmp = nullptr;
+  std::uint8_t* overlay_dib_bits = nullptr;
+  std::uint32_t overlay_dib_w = 0;
+  std::uint32_t overlay_dib_h = 0;
+  std::uint32_t last_ov_w = 0;
+  std::uint32_t last_ov_h = 0;
+  std::wstring last_ov_text;
+  std::wstring last_ov_label;
+  double last_ov_frac = -1.0;
+  bool last_ov_dragging = false;
+  bool last_ov_hovering = false;
+  bool last_ov_has_prog = false;
+
+  // 跨线程共享叠层快照（UI 线程写，present 线程读）
+  std::mutex overlay_mutex;
+  std::vector<std::uint8_t> overlay_pixels;
+  std::uint32_t overlay_w = 0;
+  std::uint32_t overlay_h = 0;
+  std::uint64_t overlay_generation = 0;
+#endif
 };
 
 DesktopWindow::DesktopWindow(DesktopWindowConfig config)
     : impl_(std::make_unique<Impl>(std::move(config))) {}
 
 DesktopWindow::~DesktopWindow() {
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  impl_->detach_vulkan();
+#endif
   HWND hwnd = nullptr;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -537,6 +959,106 @@ void DesktopWindow::set_scrub_callback(ScrubCallback callback) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->on_scrub = std::move(callback);
 }
+
+#if defined(MEDIAFLOW_HAS_VULKAN)
+core::Status DesktopWindow::attach_vulkan(vulkan::VulkanGpuContext& context) {
+  if (!context.valid() || !context.swapchain_supported()) {
+    return core::ErrorCode::not_ready;
+  }
+  HWND hwnd = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->open || impl_->hwnd == nullptr) {
+      return core::ErrorCode::not_ready;
+    }
+    hwnd = impl_->hwnd;
+  }
+
+  std::lock_guard<std::mutex> vlock(impl_->vulkan_mutex);
+  if (impl_->vulkan_attached) {
+    return {};
+  }
+
+  auto instance = static_cast<VkInstance>(context.native_instance());
+  auto create_win32_surface = reinterpret_cast<PFN_vkCreateWin32SurfaceKHR>(
+      vkGetInstanceProcAddr(instance, "vkCreateWin32SurfaceKHR"));
+  if (instance == VK_NULL_HANDLE || create_win32_surface == nullptr) {
+    return core::ErrorCode::backend_creation_failed;
+  }
+
+  VkWin32SurfaceCreateInfoKHR surf_info{};
+  surf_info.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+  surf_info.hinstance = GetModuleHandleW(nullptr);
+  surf_info.hwnd = hwnd;
+  VkSurfaceKHR surface = VK_NULL_HANDLE;
+  if (create_win32_surface(instance, &surf_info, nullptr, &surface) != VK_SUCCESS ||
+      surface == VK_NULL_HANDLE) {
+    return core::ErrorCode::backend_creation_failed;
+  }
+
+  auto swapchain = std::make_unique<vulkan::VulkanSwapchain>(context, vk_handle_to_u64(surface));
+  if (!swapchain->valid()) {
+    auto destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
+        vkGetInstanceProcAddr(instance, "vkDestroySurfaceKHR"));
+    if (destroy_surface != nullptr) {
+      destroy_surface(instance, surface, nullptr);
+    }
+    return core::ErrorCode::backend_creation_failed;
+  }
+
+  impl_->vk_instance = instance;
+  impl_->vk_surface = surface;
+  impl_->vulkan_swapchain = std::move(swapchain);
+  impl_->vulkan_attached = true;
+  impl_->refresh_display_color_locked(hwnd);
+  return {};
+}
+
+void DesktopWindow::release_vulkan_cached_frame() noexcept {
+  std::lock_guard<std::mutex> vlock(impl_->vulkan_mutex);
+  if (impl_->vulkan_swapchain) {
+    impl_->vulkan_swapchain->release_cached_frame();
+  }
+}
+
+void DesktopWindow::detach_vulkan() noexcept { impl_->detach_vulkan(); }
+
+core::Status DesktopWindow::present_vulkan_frame(const core::FrameRef& frame, std::uint32_t rect_x,
+                                                 std::uint32_t rect_y, std::uint32_t rect_w,
+                                                 std::uint32_t rect_h) {
+  HWND hwnd = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->open || impl_->hwnd == nullptr) {
+      return core::ErrorCode::shutting_down;
+    }
+    hwnd = impl_->hwnd;
+  }
+  const auto [vp_w, vp_h] = client_size();
+  if (vp_w == 0 || vp_h == 0) {
+    return {};
+  }
+
+  std::lock_guard<std::mutex> vlock(impl_->vulkan_mutex);
+  if (!impl_->vulkan_attached || !impl_->vulkan_swapchain) {
+    return core::ErrorCode::not_ready;
+  }
+  impl_->refresh_display_color_locked(hwnd);
+
+  std::lock_guard<std::mutex> olock(impl_->overlay_mutex);
+  vulkan::OverlayBitmap ov{};
+  const vulkan::OverlayBitmap* ov_ptr = nullptr;
+  if (!impl_->overlay_pixels.empty() && impl_->overlay_w > 0 && impl_->overlay_h > 0) {
+    ov.bgra = impl_->overlay_pixels.data();
+    ov.width = impl_->overlay_w;
+    ov.height = impl_->overlay_h;
+    ov.generation = impl_->overlay_generation;
+    ov_ptr = &ov;
+  }
+  return impl_->vulkan_swapchain->present(frame, vp_w, vp_h, rect_x, rect_y, rect_w, rect_h,
+                                          impl_->cached_display_color, ov_ptr);
+}
+#endif
 
 int DesktopWindow::run_message_loop() {
   MSG message{};

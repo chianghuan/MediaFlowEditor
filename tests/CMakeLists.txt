@@ -73,6 +73,7 @@ if(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND WIN32)
   target_sources(mediaflow_unit_tests PRIVATE
     unit/desktop_window_test.cpp
     unit/wic_image_decoder_test.cpp
+    unit/win32_display_color_test.cpp
   )
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_windows)
 elseif(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND APPLE AND NOT IOS)
@@ -80,6 +81,13 @@ elseif(MEDIAFLOW_BUILD_DESKTOP_PREVIEW AND APPLE AND NOT IOS)
     unit/macos_window_test.cpp
   )
   target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_macos)
+endif()
+
+if(TARGET mediaflow::platform_vulkan)
+  target_sources(mediaflow_unit_tests PRIVATE
+    unit/vulkan_renderer_test.cpp
+  )
+  target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow::platform_vulkan)
 endif()
 
 # 容器与软解码用例只在检测到 FFmpeg 时注册；无 FFmpeg 环境下核心模块测试照常运行。

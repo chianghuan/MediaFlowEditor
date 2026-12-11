@@ -13,6 +13,12 @@
 
 #include "mediaflow/core/runtime/frame_output.hpp"
 
+#if defined(MEDIAFLOW_HAS_VULKAN)
+namespace mediaflow::platform::vulkan {
+class VulkanGpuContext;
+}  // namespace mediaflow::platform::vulkan
+#endif
+
 namespace mediaflow::platform::windows {
 
 struct DesktopWindowConfig {
@@ -48,8 +54,7 @@ class DesktopWindow {
   using KeyCallback = std::function<void(std::uint32_t virtual_key)>;
   void set_key_callback(KeyCallback callback);
 
-  // 左上角文本叠层（如毫秒读秒器）。在消息线程的 WM_PAINT 中同步调用，
-  // 返回的文本为空时不绘制。
+  // 左上角文本叠层（如毫秒读秒器）。在消息线程中同步调用，返回的文本为空时不绘制。
   using OverlayProvider = std::function<std::wstring()>;
   void set_overlay_provider(OverlayProvider provider);
 
@@ -60,6 +65,16 @@ class DesktopWindow {
   // 底部进度条点击/拖拽回调（在消息循环线程触发，宿主应避免同步长阻塞）。
   using ScrubCallback = std::function<void(ScrubPhase phase, double fraction)>;
   void set_scrub_callback(ScrubCallback callback);
+
+#if defined(MEDIAFLOW_HAS_VULKAN)
+  // 挂载 Vulkan SwapChain 呈现通道（窗口 create() 后调用）；窗口销毁或 detach 时自动释放。
+  core::Status attach_vulkan(vulkan::VulkanGpuContext& context);
+  void release_vulkan_cached_frame() noexcept;
+  void detach_vulkan() noexcept;
+  core::Status present_vulkan_frame(const core::FrameRef& frame, std::uint32_t rect_x,
+                                    std::uint32_t rect_y, std::uint32_t rect_w,
+                                    std::uint32_t rect_h);
+#endif
 
  private:
   struct Impl;
