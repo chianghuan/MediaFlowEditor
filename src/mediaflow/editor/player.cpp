@@ -50,7 +50,17 @@ constexpr std::size_t kAudioPrerollBlocks = 8;
 constexpr std::chrono::milliseconds kAudioPollInterval{10};
 
 struct PlayerCommand {
-  enum class Kind : std::uint8_t { play, pause, seek, stop, set_loop, rebuild, shutdown };
+  enum class Kind : std::uint8_t {
+    play,
+    pause,
+    seek,
+    begin_scrub,
+    end_scrub,
+    stop,
+    set_loop,
+    rebuild,
+    shutdown,
+  };
 
   Kind kind = Kind::play;
   std::chrono::nanoseconds position{0};
@@ -71,6 +81,9 @@ struct ControlChannel {
   std::deque<std::shared_ptr<PlayerCommand>> commands;
   bool quit = false;
   bool refill_requested = false;
+  bool scrub_pending = false;
+  std::chrono::nanoseconds scrub_target{0};
+  ScrubOptions scrub_options{};
 
   void request_refill() noexcept {
     {
@@ -396,6 +409,34 @@ class MediaFlowPlayer::Impl {
     return submit(PlayerCommand::Kind::seek, position);
   }
 
+  Status begin_scrub() { return submit(PlayerCommand::Kind::begin_scrub); }
+
+  Status scrub_to(std::chrono::nanoseconds position, ScrubOptions options) {
+    const std::chrono::nanoseconds dur{duration_ns_.load(std::memory_order_relaxed)};
+    if (dur <= std::chrono::nanoseconds::zero()) {
+      return core::ErrorCode::not_ready;
+    }
+    const std::chrono::nanoseconds clamped =
+        std::clamp(position, std::chrono::nanoseconds::zero(), dur);
+    {
+      std::lock_guard<std::mutex> lock(control_->mutex);
+      if (control_->quit) {
+        return core::ErrorCode::shutting_down;
+      }
+      control_->scrub_pending = true;
+      control_->scrub_target = clamped;
+      control_->scrub_options = options;
+    }
+    control_->signal.notify_all();
+    return {};
+  }
+
+  Status end_scrub(std::optional<std::chrono::nanoseconds> final_position) {
+    return submit(PlayerCommand::Kind::end_scrub,
+                  final_position.value_or(std::chrono::nanoseconds::zero()),
+                  final_position.has_value());
+  }
+
   Status rebuild(PlayerContent content) {
     return submit(PlayerCommand::Kind::rebuild, {}, false, std::move(content));
   }
@@ -569,6 +610,9 @@ class MediaFlowPlayer::Impl {
     driver_id_.store(std::this_thread::get_id(), std::memory_order_release);
     for (;;) {
       std::shared_ptr<PlayerCommand> command;
+      bool run_scrub = false;
+      std::chrono::nanoseconds scrub_target{0};
+      ScrubOptions scrub_options{};
       {
         std::unique_lock<std::mutex> lock(control_->mutex);
         if (control_->commands.empty() && control_->quit) {
@@ -577,6 +621,11 @@ class MediaFlowPlayer::Impl {
         if (!control_->commands.empty()) {
           command = std::move(control_->commands.front());
           control_->commands.pop_front();
+        } else if (scrubbing_ && control_->scrub_pending) {
+          run_scrub = true;
+          scrub_target = control_->scrub_target;
+          scrub_options = control_->scrub_options;
+          control_->scrub_pending = false;
         } else if (!playing_) {
           control_->signal.wait(lock);
           continue;
@@ -593,6 +642,9 @@ class MediaFlowPlayer::Impl {
 
       if (command) {
         execute(*command);
+      } else if (run_scrub) {
+        static_cast<void>(do_scrub_step(scrub_target, scrub_options));
+        publish();
       } else {
         tick();
       }
@@ -609,6 +661,12 @@ class MediaFlowPlayer::Impl {
         break;
       case PlayerCommand::Kind::seek:
         command.status = do_seek(command.position);
+        break;
+      case PlayerCommand::Kind::begin_scrub:
+        command.status = do_begin_scrub();
+        break;
+      case PlayerCommand::Kind::end_scrub:
+        command.status = do_end_scrub(command.flag, command.position);
         break;
       case PlayerCommand::Kind::stop:
         command.status = do_stop();
@@ -804,7 +862,15 @@ class MediaFlowPlayer::Impl {
 
   // ---- 会话 ------------------------------------------------------------
 
+  void clear_scrub_state() noexcept {
+    scrubbing_ = false;
+    has_scrub_timestamp_ = false;
+    std::lock_guard<std::mutex> lock(control_->mutex);
+    control_->scrub_pending = false;
+  }
+
   Status do_play() {
+    clear_scrub_state();
     if (content_.duration <= std::chrono::nanoseconds::zero()) {
       return core::ErrorCode::not_ready;
     }
@@ -859,11 +925,14 @@ class MediaFlowPlayer::Impl {
       return {};
     }
 
-    start_session(frame_index(playing_state.playhead), playing_state, now);
+    // 从不早于当前播放头的下一帧号起泵：避免 pause seek / end_scrub 的 refresh_frame 在同代次下
+    // 已裁剪掉 playhead 之前的源帧，导致 floor 取整出的过期帧号在 VideoDecodeStage 里一路扫到 EOF。
+    start_session(next_frame_index(playing_state.playhead), playing_state, now);
     return {};
   }
 
   Status do_pause() {
+    clear_scrub_state();
     if (!playing_) {
       return {};
     }
@@ -884,6 +953,7 @@ class MediaFlowPlayer::Impl {
   }
 
   Status do_seek(std::chrono::nanoseconds position) {
+    clear_scrub_state();
     if (content_.duration <= std::chrono::nanoseconds::zero()) {
       return core::ErrorCode::not_ready;
     }
@@ -929,7 +999,153 @@ class MediaFlowPlayer::Impl {
     return {};
   }
 
+  Status do_begin_scrub() {
+    if (content_.duration <= std::chrono::nanoseconds::zero()) {
+      return core::ErrorCode::not_ready;
+    }
+    const bool was_playing = playing_;
+    if (playing_) {
+      static_cast<void>(do_pause());
+    }
+    has_suspended_session_ = false;
+    {
+      std::lock_guard<std::mutex> lock(control_->mutex);
+      control_->scrub_pending = false;
+    }
+    if (!scrubbing_) {
+      const Clock::time_point now = Clock::now();
+      core::TransportSnapshot state = core::sync_wait(transport_.snapshot(now));
+      const std::chrono::nanoseconds clamped =
+          std::clamp(state.playhead, std::chrono::nanoseconds::zero(), content_.duration);
+      // 若从播放态进入 Scrub，必须抬高硬取消下限并排空残留在 PreviewSinkStage / AudioFlow 中的旧播放任务，
+      // 避免它们在暂停时钟下阻塞后续 scrub_advance 的 drain。
+      if (was_playing) {
+        core::Expected<core::TransportSnapshot> settled =
+            core::sync_wait(transport_.seek(clamped, admission_, now));
+        if (!settled) {
+          return settled.error();
+        }
+        state = settled.value();
+        sync_clock(state, now);
+        notify_sink_clock_changed();
+        if (!abort_and_drain(/*permanent=*/false)) {
+          return core::ErrorCode::timeout;
+        }
+      }
+      last_scrub_target_ = clamped;
+      has_scrub_timestamp_ = false;
+      scrubbing_ = true;
+    }
+    return {};
+  }
+
+  Status do_scrub_step(std::chrono::nanoseconds position, ScrubOptions options) {
+    if (content_.duration <= std::chrono::nanoseconds::zero()) {
+      return core::ErrorCode::not_ready;
+    }
+    const std::chrono::nanoseconds target =
+        std::clamp(position, std::chrono::nanoseconds::zero(), content_.duration);
+    const Clock::time_point now = Clock::now();
+    const std::int64_t direction = (target >= last_scrub_target_) ? 1 : -1;
+
+    core::SeekAccuracy accuracy = core::SeekAccuracy::exact;
+    if (options.accuracy == ScrubAccuracy::keyframe) {
+      accuracy = core::SeekAccuracy::keyframe;
+    } else if (options.accuracy == ScrubAccuracy::exact) {
+      accuracy = core::SeekAccuracy::exact;
+    } else {
+      // auto_velocity：大跨度（> 500ms）或快速甩动（> 4x 实时）切关键帧粗定位，慢拖保持精确顺序续解。
+      const std::chrono::nanoseconds delta =
+          target >= last_scrub_target_ ? (target - last_scrub_target_) : (last_scrub_target_ - target);
+      bool fast_drag = delta > std::chrono::milliseconds(500);
+      if (!fast_drag && has_scrub_timestamp_) {
+        const std::int64_t elapsed_ns = std::max<std::int64_t>(
+            16'000'000, std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_scrub_at_).count());
+        const double velocity = static_cast<double>(delta.count()) / static_cast<double>(elapsed_ns);
+        fast_drag = velocity > 4.0;
+      }
+      accuracy = fast_drag ? core::SeekAccuracy::keyframe : core::SeekAccuracy::exact;
+    }
+
+    core::ScrubHint hint;
+    hint.active = true;
+    hint.accuracy = accuracy;
+    hint.direction = direction;
+
+    core::Expected<core::TransportSnapshot> advanced =
+        core::sync_wait(transport_.scrub_advance(target, now));
+    if (!advanced) {
+      return advanced.error();
+    }
+    const core::TransportSnapshot state = advanced.value();
+    sync_clock(state, now);
+    notify_sink_clock_changed();
+    if (!abort_and_drain(/*permanent=*/false)) {
+      return core::ErrorCode::timeout;
+    }
+
+    session_->graph->video().set_scrub_hint(hint);
+    if (const Status synced = sync_epoch(state.epoch, target); !synced.ok()) {
+      return synced;
+    }
+
+    const Status presented = refresh_frame(state, target, hint);
+    last_scrub_target_ = target;
+    last_scrub_at_ = Clock::now();
+    has_scrub_timestamp_ = true;
+    return presented;
+  }
+
+  Status do_end_scrub(bool has_final_position, std::chrono::nanoseconds final_position) {
+    std::chrono::nanoseconds pending_target = last_scrub_target_;
+    bool had_pending = false;
+    {
+      std::lock_guard<std::mutex> lock(control_->mutex);
+      if (control_->scrub_pending) {
+        pending_target = control_->scrub_target;
+        had_pending = true;
+        control_->scrub_pending = false;
+      }
+    }
+    const bool was_scrubbing = scrubbing_;
+    scrubbing_ = false;
+    has_scrub_timestamp_ = false;
+    has_suspended_session_ = false;
+
+    if (!was_scrubbing && !has_final_position && !had_pending) {
+      return {};
+    }
+    if (content_.duration <= std::chrono::nanoseconds::zero()) {
+      return core::ErrorCode::not_ready;
+    }
+
+    const std::chrono::nanoseconds raw_target =
+        has_final_position ? final_position : pending_target;
+    const std::chrono::nanoseconds target =
+        std::clamp(raw_target, std::chrono::nanoseconds::zero(), content_.duration);
+
+    const Clock::time_point now = Clock::now();
+    // settle + 精确落定：推进硬取消下限作废过程帧，确保最终上屏的是精确帧，并保持暂停态。
+    static_cast<void>(core::sync_wait(transport_.scrub_settle(admission_, now)));
+    core::Expected<core::TransportSnapshot> seeked =
+        core::sync_wait(transport_.seek(target, admission_, now));
+    if (!seeked) {
+      return seeked.error();
+    }
+    const core::TransportSnapshot state = seeked.value();
+    sync_clock(state, now);
+    notify_sink_clock_changed();
+    if (!abort_and_drain(/*permanent=*/false)) {
+      return core::ErrorCode::timeout;
+    }
+    if (const Status synced = sync_epoch(state.epoch, target); !synced.ok()) {
+      return synced;
+    }
+    return refresh_frame(state, target);
+  }
+
   Status do_stop() {
+    clear_scrub_state();
     stop_audio_output();
     pump_.stop();
     playing_ = false;
@@ -948,6 +1164,7 @@ class MediaFlowPlayer::Impl {
   }
 
   Status do_rebuild(PlayerContent content) {
+    clear_scrub_state();
     if (playing_) {
       return core::ErrorCode::invalid_argument;
     }
@@ -1069,7 +1286,8 @@ class MediaFlowPlayer::Impl {
         run_token(session_, std::move(guard), std::move(token), std::move(slot)));
   }
 
-  Status refresh_frame(const core::TransportSnapshot& state, std::chrono::nanoseconds target) {
+  Status refresh_frame(const core::TransportSnapshot& state, std::chrono::nanoseconds target,
+                       core::ScrubHint scrub_hint = {}) {
     VideoToken token;
     token.context.epoch = state.epoch;
     token.timeline_ts = target;
@@ -1079,6 +1297,7 @@ class MediaFlowPlayer::Impl {
     token.context.cancel = transport_.cancel_view();
     token.context.clock = &session_->clock;
     token.context.immediate_present = true;
+    token.scrub = scrub_hint;
     token.clip_plan = true;
     token.clips = core::resolve_clip_requests(content_.timeline, target);
     token.active_tracks.clear();
@@ -1134,6 +1353,17 @@ class MediaFlowPlayer::Impl {
   std::uint64_t frame_index(std::chrono::nanoseconds timeline_ts) const {
     const std::chrono::nanoseconds interval = runtime_->clock.frame_interval();
     return static_cast<std::uint64_t>(timeline_ts.count() / interval.count());
+  }
+
+  std::uint64_t next_frame_index(std::chrono::nanoseconds timeline_ts) const {
+    if (timeline_ts <= std::chrono::nanoseconds::zero()) {
+      return 0;
+    }
+    std::uint64_t idx = frame_index(timeline_ts);
+    while (runtime_->clock.timestamp(idx) < timeline_ts) {
+      ++idx;
+    }
+    return idx;
   }
 
   std::uint64_t playback_index(std::chrono::nanoseconds position) const {
@@ -1217,6 +1447,10 @@ class MediaFlowPlayer::Impl {
   std::thread driver_;
   std::atomic<std::thread::id> driver_id_{};
   bool playing_ = false;
+  bool scrubbing_ = false;
+  bool has_scrub_timestamp_ = false;
+  std::chrono::nanoseconds last_scrub_target_{0};
+  Clock::time_point last_scrub_at_{};
   bool has_suspended_session_ = false;
   Clock::time_point next_tick_{};
   std::chrono::nanoseconds normal_drop_threshold_{0};
@@ -1257,6 +1491,27 @@ core::Status MediaFlowPlayer::seek(std::chrono::nanoseconds position) {
     return core::ErrorCode::not_ready;
   }
   return impl_->seek(position);
+}
+
+core::Status MediaFlowPlayer::begin_scrub() {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->begin_scrub();
+}
+
+core::Status MediaFlowPlayer::scrub_to(std::chrono::nanoseconds position, ScrubOptions options) {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->scrub_to(position, options);
+}
+
+core::Status MediaFlowPlayer::end_scrub(std::optional<std::chrono::nanoseconds> final_position) {
+  if (!impl_) {
+    return core::ErrorCode::not_ready;
+  }
+  return impl_->end_scrub(final_position);
 }
 
 core::Status MediaFlowPlayer::stop() {

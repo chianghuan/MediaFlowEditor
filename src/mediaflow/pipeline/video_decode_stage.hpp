@@ -32,6 +32,7 @@
 #include "mediaflow/hal/video_decoder.hpp"
 #include "mediaflow/pipeline/demux_stage.hpp"
 #include "mediaflow/pipeline/frame_reorder.hpp"
+#include "mediaflow/pipeline/scrub_planner.hpp"
 
 namespace mediaflow::pipeline {
 
@@ -42,6 +43,8 @@ struct VideoDecodeConfig {
   std::size_t max_packets_per_token = 4096;
   // 重排与倒放帧缓存预算：限制内存与帧数上界，防止长 GOP 倒放 OOM。
   FrameReorderBuffer::Budget reorder_budget{};
+  // Scrub 拖动解码策略预算（最大前向续解帧数与单 token 解码上限）。
+  ScrubDecodeConfig scrub{};
 };
 
 // 解码器游标快照（线程安全只读）：供控制面判断新代次是否与当前解码流处于同一 GOP 内。

@@ -11,7 +11,6 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -24,7 +23,6 @@
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -62,32 +60,16 @@ using mediaflow::platform::macos::DesktopVideoSurface;
 using mediaflow::platform::macos::ProgressOverlay;
 using mediaflow::platform::macos::ScrubPhase;
 
-// 拖拽进度条专用异步合并控制器：
-// AppKit 主线程高频触发 mouseDragged 时绝不阻塞事件循环，而是把中间位置合并为最新目标，
-// 由独立线程串行调用 player.seek()，并记录每次 seek 耗时供进度条实时展示。
+// UI 侧 Scrub 适配器：把鼠标拖动事件映射到 MediaFlowPlayer::begin_scrub / scrub_to / end_scrub。
+// 异步合并与 ScrubPlanner 调度全部由播放器驱动线程承担，UI 侧仅保存业务策略（松手是否恢复播放）。
 class ScrubController {
  public:
   ScrubController(MediaFlowPlayer& player, std::chrono::nanoseconds duration)
-      : player_(player), duration_(duration) {
-    worker_ = std::thread([this] { run(); });
-  }
-
-  ~ScrubController() { stop(); }
-
-  ScrubController(const ScrubController&) = delete;
-  ScrubController& operator=(const ScrubController&) = delete;
+      : player_(player), duration_(duration) {}
 
   void stop() {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (stopping_) {
-        return;
-      }
-      stopping_ = true;
-    }
-    cv_.notify_all();
-    if (worker_.joinable()) {
-      worker_.join();
+    if (dragging_flag_.exchange(false, std::memory_order_relaxed)) {
+      static_cast<void>(player_.end_scrub());
     }
   }
 
@@ -97,37 +79,29 @@ class ScrubController {
         std::llround(static_cast<double>(duration_.count()) * clamped));
     const std::chrono::nanoseconds target =
         std::clamp(std::chrono::nanoseconds{target_ns}, std::chrono::nanoseconds::zero(), duration_);
+    preview_target_ns_.store(target.count(), std::memory_order_relaxed);
 
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (stopping_) {
-        return;
+    if (phase == ScrubPhase::begin) {
+      if (!dragging_flag_.exchange(true, std::memory_order_relaxed)) {
+        was_playing_ = (player_.snapshot().state == mediaflow::core::TransportState::playing);
+        static_cast<void>(player_.begin_scrub());
       }
-      if (phase == ScrubPhase::begin) {
-        if (!scrubbing_) {
-          scrubbing_ = true;
-          was_playing_ =
-              (player_.snapshot().state == mediaflow::core::TransportState::playing);
-          pause_needed_ = was_playing_;
-        }
-        pending_target_ = target;
-        has_pending_ = true;
-        finish_pending_ = false;
-        preview_target_ns_.store(target.count(), std::memory_order_relaxed);
-        dragging_flag_.store(true, std::memory_order_relaxed);
-      } else if (phase == ScrubPhase::move) {
-        pending_target_ = target;
-        has_pending_ = true;
-        preview_target_ns_.store(target.count(), std::memory_order_relaxed);
-      } else {
-        pending_target_ = target;
-        has_pending_ = true;
-        finish_pending_ = true;
-        preview_target_ns_.store(target.count(), std::memory_order_relaxed);
-        dragging_flag_.store(false, std::memory_order_relaxed);
+      static_cast<void>(player_.scrub_to(target));
+    } else if (phase == ScrubPhase::move) {
+      static_cast<void>(player_.scrub_to(target));
+    } else {
+      dragging_flag_.store(false, std::memory_order_relaxed);
+      const auto started = std::chrono::steady_clock::now();
+      static_cast<void>(player_.end_scrub(target));
+      const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - started)
+                                  .count();
+      last_seek_us_.store(elapsed_us, std::memory_order_relaxed);
+      const bool resume = std::exchange(was_playing_, false);
+      if (resume) {
+        static_cast<void>(player_.play());
       }
     }
-    cv_.notify_one();
   }
 
   bool is_dragging() const noexcept { return dragging_flag_.load(std::memory_order_relaxed); }
@@ -141,61 +115,9 @@ class ScrubController {
   }
 
  private:
-  void run() {
-    std::unique_lock<std::mutex> lock(mu_);
-    for (;;) {
-      cv_.wait(lock, [this] {
-        return stopping_ || pause_needed_ || has_pending_ || finish_pending_;
-      });
-      if (stopping_) {
-        break;
-      }
-      if (pause_needed_) {
-        pause_needed_ = false;
-        lock.unlock();
-        static_cast<void>(player_.pause());
-        lock.lock();
-        continue;
-      }
-      if (has_pending_) {
-        const std::chrono::nanoseconds target = pending_target_;
-        has_pending_ = false;
-        lock.unlock();
-        const auto started = std::chrono::steady_clock::now();
-        static_cast<void>(player_.seek(target));
-        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now() - started)
-                                    .count();
-        last_seek_us_.store(elapsed_us, std::memory_order_relaxed);
-        lock.lock();
-        continue;
-      }
-      if (finish_pending_) {
-        const bool resume = was_playing_;
-        finish_pending_ = false;
-        scrubbing_ = false;
-        was_playing_ = false;
-        lock.unlock();
-        if (resume) {
-          static_cast<void>(player_.play());
-        }
-        lock.lock();
-      }
-    }
-  }
-
   MediaFlowPlayer& player_;
   std::chrono::nanoseconds duration_{0};
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::thread worker_;
-  bool stopping_ = false;
-  bool scrubbing_ = false;
   bool was_playing_ = false;
-  bool pause_needed_ = false;
-  bool has_pending_ = false;
-  bool finish_pending_ = false;
-  std::chrono::nanoseconds pending_target_{0};
   std::atomic<bool> dragging_flag_{false};
   std::atomic<std::int64_t> preview_target_ns_{0};
   std::atomic<std::int64_t> last_seek_us_{-1};

@@ -21,6 +21,7 @@
 #include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/epoch_barrier.hpp"
 #include "mediaflow/hal/renderer.hpp"
+#include "mediaflow/pipeline/scrub_planner.hpp"
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::ffmpeg {
@@ -50,6 +51,8 @@ struct TrackRuntime {
   pipeline::VideoDecodeStage* decode = nullptr;
   // 若非 0 且等于当前屏障 epoch，表示本轨该代次走同 GOP 前向续解（免 seek/flush）。
   std::uint64_t continued_epoch = 0;
+  // 每轨独立拖动解码策略器：结合 KeyframeIndex 决策顺序续解或跳关键帧。
+  pipeline::ScrubPlanner scrub_planner;
   std::vector<std::vector<std::uint8_t>> parameter_sets;
   std::uint32_t width = 0;
   std::uint32_t height = 0;
@@ -112,7 +115,10 @@ class VideoFlow final : public FlowEpochParticipant {
   core::Status reset_local(std::uint64_t epoch, std::chrono::nanoseconds target) override;
   void resume(std::uint64_t epoch) override;
 
-  // 新代次落点经时间线解析到各活动视频轨：同 GOP 正向落点免 seek 续解，其余打断在途读并定位 Reader。
+  // 为下一次代次屏障定位注入 Scrub 策略提示（由 position_sources 消费后自动复位）。
+  void set_scrub_hint(core::ScrubHint hint) noexcept { scrub_hint_ = hint; }
+
+  // 新代次落点经时间线解析到各活动视频轨：由 ScrubPlanner 结合关键帧索引决策续解或定位 Reader。
   core::Status position_sources(std::uint64_t epoch, std::chrono::nanoseconds target,
                                 bool force_reposition = false);
 
@@ -136,6 +142,7 @@ class VideoFlow final : public FlowEpochParticipant {
   std::unique_ptr<core::VideoFlowCompiler> compiler_;
   core::PreviewSinkStage* sink_ = nullptr;
   core::ExportSinkStage* export_sink_ = nullptr;
+  core::ScrubHint scrub_hint_{};
 };
 
 }  // namespace mediaflow::editor

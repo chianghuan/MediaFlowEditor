@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "mediaflow/core/error.hpp"
 #include "mediaflow/core/runtime/clock_source.hpp"
@@ -46,6 +47,17 @@ struct PlayerProgress {
   core::TransportState state = core::TransportState::stopped;
 };
 
+// Scrub 拖动精度策略。
+enum class ScrubAccuracy : std::uint8_t {
+  auto_velocity = 0,  // 慢拖/同 GOP 顺序续解精确帧；快拖大跨度自动切 keyframe 粗定位
+  exact,              // 强制精确帧解码（受单帧解码预算保护）
+  keyframe,           // 仅解码目标前最近关键帧（最快）
+};
+
+struct ScrubOptions {
+  ScrubAccuracy accuracy = ScrubAccuracy::auto_velocity;
+};
+
 class MediaFlowPlayer {
  public:
   using ProgressCallback = std::function<void(const PlayerProgress&)>;
@@ -60,6 +72,14 @@ class MediaFlowPlayer {
   core::Status seek(std::chrono::nanoseconds position);
   core::Status stop();
   core::Status set_loop(bool enabled);
+
+  // 连续拖动（Scrub）会话：与播放态完全正交，引擎不记录也不自动恢复播放态。
+  //  - begin_scrub()：停播放泵与音频输出，进入 Scrub 会话态（重复调用幂等）。
+  //  - scrub_to()：非阻塞 O(1)，高频调用自动合并为最新目标，由驱动线程按 ScrubPlanner 调度解码。
+  //  - end_scrub()：退出 Scrub 会话，对最终落点执行一次 exact 精确定帧并停在暂停态。
+  core::Status begin_scrub();
+  core::Status scrub_to(std::chrono::nanoseconds position, ScrubOptions options = {});
+  core::Status end_scrub(std::optional<std::chrono::nanoseconds> final_position = std::nullopt);
 
   // 音量与静音控制：影响后续 AudioRequest 的混音增益，不改变播放状态或代次。
   core::Status set_volume(float volume);

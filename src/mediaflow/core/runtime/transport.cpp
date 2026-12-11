@@ -79,6 +79,26 @@ Task<Expected<TransportSnapshot>> Transport::seek(std::chrono::nanoseconds posit
   co_return snapshot_at(at);
 }
 
+Task<Expected<TransportSnapshot>> Transport::scrub_advance(std::chrono::nanoseconds position,
+                                                           TimePoint at) {
+  co_await schedule_on(executor_);
+  if (position < std::chrono::nanoseconds::zero()) {
+    co_return ErrorCode::invalid_argument;
+  }
+
+  playhead_ = position;
+  subnanoseconds_ = 0;
+  anchored_ = false;
+  epochs_.advance();
+  co_return snapshot_at(at);
+}
+
+Task<TransportSnapshot> Transport::scrub_settle(TokenAdmission& admission, TimePoint at) {
+  co_await schedule_on(executor_);
+  epochs_.settle(admission);
+  co_return snapshot_at(at);
+}
+
 Task<Expected<TransportSnapshot>> Transport::set_speed(double speed, TokenAdmission& admission,
                                                        TimePoint at) {
   co_await schedule_on(executor_);

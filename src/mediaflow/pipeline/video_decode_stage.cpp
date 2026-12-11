@@ -143,10 +143,13 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       (request.has_value() && (request->clip_id != request_->clip_id ||
                                request->source != request_->source ||
                                request->reversed != request_->reversed));
+  const bool keyframe_mode =
+      token.keyframe_only ||
+      (token.scrub.active && token.scrub.accuracy == core::SeekAccuracy::keyframe);
   if (!have_epoch_ || token.context.epoch != epoch_ || clip_changed) {
     const bool can_continue_same_gop =
         have_epoch_ && !clip_changed && !reversed && !demux_exhausted_ &&
-        !stream_continuity_broken_ && !token.keyframe_only &&
+        !stream_continuity_broken_ && !keyframe_mode &&
         demux_.continued_for(token.context.epoch);
     if (can_continue_same_gop) {
       reorder_.prune_forward(source_ts + kSelectionTolerance);
@@ -200,7 +203,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
   }
 
   // 极速关键帧模式：仅提交目标前最近 1 个关键帧包并必要时 drain 出帧即返回，跳过全部 P/B 帧。
-  if (token.keyframe_only) {
+  if (keyframe_mode) {
     stream_continuity_broken_ = true;
     for (std::size_t scanned = 0; scanned < config_.max_packets_per_token; ++scanned) {
       if (token.cancelled()) {
@@ -251,9 +254,22 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
   std::size_t packets = 0;
   std::size_t probes = 0;
   std::size_t inline_packets = 0;
+  std::size_t decoded_in_token = 0;
+  const std::size_t scrub_frame_budget = std::max<std::size_t>(1U, config_.scrub.max_decode_frames);
   for (;;) {
     if (token.cancelled()) {
       co_return VideoResult::cancelled();
+    }
+
+    // Scrub 预算熔断 / 软过期提前收尾：已解出可用帧且达到单拍预算或被新落点覆盖时，
+    // 立刻吐出当前最佳帧，防止超长 GOP 拖动占死解码器。
+    if (token.scrub.active && decoded_in_token > 0 &&
+        (decoded_in_token >= scrub_frame_budget || token.stale())) {
+      if (std::optional<hal::DecodedFrame> best =
+              reorder_.take_for(source_ts, kSelectionTolerance, direction, hold, /*force=*/true)) {
+        gop_seek_armed_ = true;
+        co_return VideoResult::success(std::move(best->frame));
+      }
     }
 
     // 长解码 token 周期性真实让出一次，回收同步恢复链累积的 C 栈帧。
@@ -326,6 +342,15 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
     // 正放继续读只会把素材整体推进到目标之后（开头缺口）；倒放则已到素材低位。
     if (below_segment_start) {
       co_return reversed ? VideoResult::end_of_stream() : VideoResult::missing();
+    }
+
+    // 正放同代次下，若重排缓冲（含保留帧）已整体越过目标且经探测确认不会再有更早 B 帧到达，
+    // 说明更早帧已被前一个更高目标裁剪；继续读包只会一路扫到 EOF 破坏后续播放。
+    const std::optional<std::chrono::nanoseconds> min_available = reorder_.min_available_pts();
+    if (!reversed && min_available.has_value() &&
+        source_ts + kSelectionTolerance < *min_available &&
+        probes >= kReorderProbeLimit) {
+      co_return VideoResult::missing();
     }
 
     if (demux_exhausted_) {
@@ -437,6 +462,7 @@ core::Task<VideoResult> VideoDecodeStage::on_execute(const core::VideoToken& tok
       if (!last_decoded_pts_.has_value() || decoded_pts > *last_decoded_pts_) {
         last_decoded_pts_ = decoded_pts;
       }
+      ++decoded_in_token;
       reorder_.push(std::move(decoded.value()));
       if (!reversed) {
         reorder_.prune_forward(source_ts + kSelectionTolerance);

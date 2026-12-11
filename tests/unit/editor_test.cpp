@@ -1050,3 +1050,63 @@ TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
   EXPECT_TRUE(flow.sink() != nullptr);
   EXPECT_TRUE(flow.export_sink() == nullptr);
 }
+
+TEST(EditorPlayer, ScrubBeforeActivateReturnsNotReady) {
+  Fixture fixture{"."};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowPlayer& player = created.value()->player();
+
+  EXPECT_EQ(player.begin_scrub().error(), ErrorCode::not_ready);
+  EXPECT_EQ(player.scrub_to(std::chrono::milliseconds(100)).error(), ErrorCode::not_ready);
+  EXPECT_EQ(player.end_scrub().error(), ErrorCode::not_ready);
+}
+
+TEST(EditorPlayer, ScrubSessionCoalescesAndEndsPausedWithoutAutoResume) {
+  const std::optional<std::filesystem::path> media = resolve_repo_media();
+  ASSERT_TRUE(media.has_value());
+  const std::u8string root_utf8 = media->parent_path().u8string();
+  const std::u8string file_utf8 = media->filename().u8string();
+
+  FakeSurface surface;
+  Fixture fixture{std::string(root_utf8.begin(), root_utf8.end())};
+  auto created = fixture.make();
+  ASSERT_TRUE(created.has_value());
+  MediaFlowEditor& editor = *created.value();
+  ASSERT_TRUE(editor.load(media_draft(std::string(file_utf8.begin(), file_utf8.end()), 800)).ok());
+  ASSERT_TRUE(editor.attach_surface(surface).ok());
+
+  MediaFlowPlayer& player = editor.player();
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, &playing_advanced));
+
+  // begin_scrub() 停播并进入 Scrub 会话，重复调用幂等。
+  ASSERT_TRUE(player.begin_scrub().ok());
+  ASSERT_TRUE(player.begin_scrub().ok());
+  EXPECT_TRUE(player.snapshot().state == TransportState::paused);
+
+  // 高频非阻塞 scrub_to()：混合 auto_velocity 与 keyframe 策略。
+  for (int i = 1; i <= 15; ++i) {
+    mediaflow::editor::ScrubOptions opts;
+    opts.accuracy = (i % 3 == 0) ? mediaflow::editor::ScrubAccuracy::keyframe
+                                 : mediaflow::editor::ScrubAccuracy::auto_velocity;
+    ASSERT_TRUE(player.scrub_to(std::chrono::milliseconds(i * 40), opts).ok());
+  }
+
+  // end_scrub(final_pos) 精确定帧并严格保持暂停态（引擎绝不自动恢复播放）。
+  const std::size_t before_end = surface.presented();
+  ASSERT_TRUE(player.end_scrub(std::chrono::milliseconds(320)).ok());
+  EXPECT_TRUE(player.snapshot().state == TransportState::paused);
+  EXPECT_EQ(player.snapshot().playhead.count(), static_cast<std::int64_t>(320'000'000));
+  EXPECT_TRUE(surface.presented() > before_end);
+  EXPECT_EQ(surface.last_presented_ts().count(), static_cast<std::int64_t>(320'000'000));
+
+  // 重复 end_scrub() 幂等，之后上层可按业务策略自行决定恢复 play()。
+  ASSERT_TRUE(player.end_scrub().ok());
+  EXPECT_TRUE(player.snapshot().state == TransportState::paused);
+  ASSERT_TRUE(player.play().ok());
+  ASSERT_TRUE(wait_until(player, [](const mediaflow::core::TransportSnapshot& s) {
+    return s.state == TransportState::playing && s.playhead > std::chrono::milliseconds(340);
+  }));
+  ASSERT_TRUE(editor.detach_surface().ok());
+}

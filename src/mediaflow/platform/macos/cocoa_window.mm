@@ -231,6 +231,11 @@ struct DesktopWindowImpl {
   return YES;
 }
 
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+  (void)event;
+  return YES;
+}
+
 - (void)updateTrackingAreas {
   if (tracking_area_ != nil) {
     [self removeTrackingArea:tracking_area_];

@@ -56,6 +56,13 @@ class Transport {
   Task<Expected<TransportSnapshot>> seek(std::chrono::nanoseconds position,
                                          TokenAdmission& admission, TimePoint at = now());
 
+  // scrub 软推进：更新播放头并调用 EpochSource::advance()（旧代次变 stale 但不硬取消）。
+  Task<Expected<TransportSnapshot>> scrub_advance(std::chrono::nanoseconds position,
+                                                  TimePoint at = now());
+
+  // scrub 落定：调用 EpochSource::settle() 作废早于 current 的过程代次，保留当前代次。
+  Task<TransportSnapshot> scrub_settle(TokenAdmission& admission, TimePoint at = now());
+
   // 速率变化是参数突变：先在 at 处结算旧速率，再以新速率重锚并刷新代次。
   Task<Expected<TransportSnapshot>> set_speed(double speed, TokenAdmission& admission,
                                               TimePoint at = now());

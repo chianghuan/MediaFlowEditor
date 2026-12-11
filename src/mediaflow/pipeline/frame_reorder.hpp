@@ -91,6 +91,16 @@ class FrameReorderBuffer {
     }
     return frames_.front().pts;
   }
+  // 缓冲中全部可用帧（含 hold 保留帧）的最早 pts。
+  std::optional<std::chrono::nanoseconds> min_available_pts() const noexcept {
+    if (frames_.empty()) {
+      return held_.has_value() ? std::optional<std::chrono::nanoseconds>(held_->pts) : std::nullopt;
+    }
+    if (!held_.has_value()) {
+      return frames_.front().pts;
+    }
+    return std::min(frames_.front().pts, held_->pts);
+  }
   // 本段因预算淘汰过的帧中最大的 pts；有值表示本段前半部已被裁剪，倒放越界时需子窗口回退。
   std::optional<std::chrono::nanoseconds> evicted_max_pts() const noexcept {
     return evicted_max_pts_;

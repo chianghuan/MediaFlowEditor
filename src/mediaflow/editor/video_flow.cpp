@@ -207,39 +207,49 @@ std::chrono::nanoseconds seek_target(const core::ClipRequest& request) noexcept 
   return request.source_ts;
 }
 
-bool can_continue_in_gop(const TrackRuntime& state, const core::ClipRequest& request) noexcept {
+bool can_continue_sequentially(TrackRuntime& state, const core::ClipRequest& request,
+                               const core::ScrubHint& scrub_hint) noexcept {
   if (request.reversed || state.decode == nullptr || state.reader == nullptr ||
       state.demux == nullptr) {
+    state.scrub_planner.reset();
     return false;
   }
   if (state.reader->io_interrupted() || !state.demux->can_continue()) {
+    state.scrub_planner.reset();
     return false;
   }
   const pipeline::DecodeCursorSnapshot cur = state.decode->cursor_snapshot();
   if (!cur.active || !cur.can_continue_forward || !cur.has_clip || cur.reversed || cur.exhausted ||
       cur.has_evicted || cur.clip_id != request.clip_id || cur.source != request.source ||
       !cur.last_decoded_pts.has_value()) {
+    state.scrub_planner.reset();
     return false;
   }
+  const bool keyframe_jump =
+      scrub_hint.active && scrub_hint.accuracy == core::SeekAccuracy::keyframe;
   const std::chrono::nanoseconds lower_bound =
       cur.earliest_cached_pts.has_value() ? *cur.earliest_cached_pts : *cur.last_decoded_pts;
   if (request.source_ts < lower_bound) {
+    state.scrub_planner.reset();
     return false;
   }
   // 目标落在当前重排缓冲覆盖区间内（[earliest_cached_pts, last_decoded_pts]）：
-  // 帧已在缓冲中，免 seek/免 flush 直接命中。
-  if (request.source_ts <= *cur.last_decoded_pts) {
+  // 帧已在缓冲中，非强制关键帧跳转时直接命中。
+  if (!keyframe_jump && request.source_ts <= *cur.last_decoded_pts) {
     return true;
   }
-  // 目标在 last_decoded_pts 之后：借助容器关键帧索引判断两者是否属于同一 GOP。
-  const core::KeyframeIndex& kf = state.reader->video_keyframes();
-  if (!kf.empty()) {
-    const auto k_cur = kf.at_or_before(*cur.last_decoded_pts);
-    const auto k_dst = kf.at_or_before(request.source_ts);
-    return k_cur.has_value() && k_dst.has_value() && k_cur->pts == k_dst->pts;
+
+  // 委托 ScrubPlanner 结合容器关键帧索引判定：同 GOP 任意前向距离或跨 GOP 短距离（≤ max_forward_frames）
+  // 均走免 seek / 免 flush 顺序续解；keyframe 精度或远距离跨 GOP 则跳转最近关键帧。
+  state.scrub_planner.mark_decoded(*cur.last_decoded_pts);
+  core::VideoToken plan_token;
+  plan_token.scrub = scrub_hint;
+  if (!plan_token.scrub.active) {
+    plan_token.scrub.direction = (request.source_ts >= *cur.last_decoded_pts) ? 1 : -1;
   }
-  // 容器无关键帧索引表时的保守短窗口兜底。
-  return (request.source_ts - *cur.last_decoded_pts) <= std::chrono::seconds(1);
+  const core::KeyframeIndex& kf = state.reader->video_keyframes();
+  const pipeline::ScrubPlan plan = state.scrub_planner.plan(plan_token, request.source_ts, kf);
+  return plan.mode == pipeline::ScrubSeekMode::sequential && !plan.flush;
 }
 
 }  // namespace
@@ -466,6 +476,7 @@ void VideoFlow::resume(std::uint64_t /*epoch*/) {
 
 core::Status VideoFlow::position_sources(std::uint64_t epoch, std::chrono::nanoseconds target,
                                          bool force_reposition) {
+  const core::ScrubHint active_hint = std::exchange(scrub_hint_, core::ScrubHint{});
   std::vector<core::TrackId> active_tracks;
   // 每条活动视频轨定位自己独占的 Reader，即使多轨引用同一文件的不同时间点也互不覆盖。
   for (const core::ClipRequest& request :
@@ -491,12 +502,13 @@ core::Status VideoFlow::position_sources(std::uint64_t epoch, std::chrono::nanos
       }
     }
 
-    if (!force_reposition && can_continue_in_gop(state, request)) {
+    if (!force_reposition && can_continue_sequentially(state, request, active_hint)) {
       state.continued_epoch = epoch;
       state.packets->adopt_epoch(epoch);
       continue;
     }
 
+    state.scrub_planner.reset();
     state.continued_epoch = 0;
     state.packets->abort_in_flight();
     if (state.demux != nullptr) {
