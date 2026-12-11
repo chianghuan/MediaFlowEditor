@@ -90,12 +90,12 @@ EvaluatedInput extract_port(const NodeOutputs& outputs, PortIndex port) {
   EvaluatedInput in;
   in.status = outputs.status;
   in.error = outputs.error;
-  if (outputs.status == StageStatus::ok) {
+  if (outputs.status == ExecStatus::ok) {
     if (port < outputs.ports.size()) {
       in.frame = outputs.ports[port];
     } else {
-      in.status = StageStatus::failed;
-      in.error = StageError::invalid_flow;
+      in.status = ExecStatus::failed;
+      in.error = ExecError::invalid_state;
     }
   }
   return in;
@@ -104,10 +104,10 @@ EvaluatedInput extract_port(const NodeOutputs& outputs, PortIndex port) {
 Task<EvaluatedInput> eval_port(std::shared_ptr<FrameEvalContext> ctx, PortRef ref,
                                Executor& caller_executor) {
   if (ctx->token.cancelled()) {
-    co_return EvaluatedInput{StageStatus::cancelled, StageError::none, {}};
+    co_return EvaluatedInput{ExecStatus::cancelled, ExecError::none, {}};
   }
   if (ref.node >= ctx->plan.nodes.size()) {
-    co_return EvaluatedInput{StageStatus::failed, StageError::invalid_flow, {}};
+    co_return EvaluatedInput{ExecStatus::failed, ExecError::invalid_state, {}};
   }
 
   NodeEvalSlot& slot = ctx->slots[ref.node];
@@ -185,7 +185,7 @@ Task<VideoResult> execute_render_plan(const RenderPlan& plan, const VideoToken& 
     co_return VideoResult::no_material();
   }
   if (!validate_render_plan(plan)) {
-    co_return VideoResult::failed(StageError::invalid_flow);
+    co_return VideoResult::failed(ExecError::invalid_state);
   }
 
   auto ctx = std::make_shared<FrameEvalContext>(plan, token, evaluator, metrics);
@@ -195,24 +195,24 @@ Task<VideoResult> execute_render_plan(const RenderPlan& plan, const VideoToken& 
     co_return VideoResult::cancelled();
   }
   switch (root_out.status) {
-    case StageStatus::ok:
+    case ExecStatus::ok:
       co_return VideoResult::success(std::move(root_out.frame));
-    case StageStatus::missing:
+    case ExecStatus::missing:
       co_return VideoResult::missing();
-    case StageStatus::no_material:
+    case ExecStatus::no_material:
       co_return VideoResult::no_material();
-    case StageStatus::skipped:
+    case ExecStatus::skipped:
       co_return VideoResult::skipped();
-    case StageStatus::cancelled:
+    case ExecStatus::cancelled:
       co_return VideoResult::cancelled();
-    case StageStatus::end_of_stream:
+    case ExecStatus::end_of_stream:
       co_return VideoResult::end_of_stream();
-    case StageStatus::end_of_file:
+    case ExecStatus::end_of_file:
       co_return VideoResult::end_of_file();
-    case StageStatus::failed:
+    case ExecStatus::failed:
       co_return VideoResult::failed(root_out.error);
   }
-  co_return VideoResult::failed(StageError::execution_failed);
+  co_return VideoResult::failed(ExecError::execution_failed);
 }
 
 }  // namespace mediaflow::core

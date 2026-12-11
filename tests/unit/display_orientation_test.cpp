@@ -368,7 +368,7 @@ TEST(DisplayOrientation, SoftImageDecoderAppliesFlipAndRotation) {
   std::filesystem::remove(mp4_path, ec);
 }
 
-TEST(DisplayOrientation, VideoFlowCorrectsRotationAndFlipAcrossProbeGrabberAndExporter) {
+TEST(DisplayOrientation, VideoPipelineCorrectsRotationAndFlipAcrossProbeGrabberAndExporter) {
   struct Case {
     const char* name;
     DisplayOrientation orientation;
@@ -406,7 +406,7 @@ TEST(DisplayOrientation, VideoFlowCorrectsRotationAndFlipAcrossProbeGrabberAndEx
     EXPECT_EQ(probed.value().width, c.expect_w);
     EXPECT_EQ(probed.value().height, c.expect_h);
 
-    // 2) Grabber 验证 VideoFlow 抽帧结果已按展示尺寸与四象限方向旋正。
+    // 2) Grabber 验证 VideoPipeline 抽帧结果已按展示尺寸与四象限方向旋正。
     TestOpener opener;
     auto created = MediaFlowEditor::create(EditorConfig{in_mp4.parent_path().string(), &opener});
     ASSERT_TRUE(created.has_value());

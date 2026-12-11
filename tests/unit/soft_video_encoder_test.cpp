@@ -39,7 +39,7 @@ using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftVideoDecoder;
 using mediaflow::ffmpeg::FFmpegSoftVideoEncoder;
 using mediaflow::ffmpeg::MediaStreamReader;
-using mediaflow::ffmpeg::MuxStage;
+using mediaflow::ffmpeg::Muxer;
 using mediaflow::ffmpeg::StreamKind;
 using mediaflow::hal::BitDepth;
 using mediaflow::hal::ColorInfo;
@@ -312,7 +312,7 @@ TEST(FFmpegSoftVideoEncoder, H264RoundTripWithBFramesAndFastStart) {
 
   // 封装到真实 MP4（开启 +faststart 与容器元数据），校验含 B 帧重排 PTS 的码流可正常封装。
   const std::filesystem::path mp4 = temp_mp4_path("h264_bframes_faststart.mp4");
-  MuxStage mux;
+  Muxer mux;
   StreamParams stream;
   stream.kind = StreamKind::video;
   stream.video = params;
@@ -425,7 +425,7 @@ TEST(FFmpegSoftVideoEncoder, HevcRoundTrip) {
   ASSERT_EQ(packets.size(), std::size_t{12});
 
   const std::filesystem::path mp4 = temp_mp4_path("hevc_roundtrip.mp4");
-  MuxStage mux;
+  Muxer mux;
   StreamParams stream;
   stream.kind = StreamKind::video;
   stream.video = params;

@@ -38,7 +38,7 @@ using mediaflow::ffmpeg::AudioEncoderOptions;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftAudioDecoder;
 using mediaflow::ffmpeg::MediaStreamReader;
-using mediaflow::ffmpeg::MuxStage;
+using mediaflow::ffmpeg::Muxer;
 using mediaflow::ffmpeg::SoftAudioDecoderConfig;
 using mediaflow::ffmpeg::StreamKind;
 using mediaflow::hal::AudioStreamParams;
@@ -210,7 +210,7 @@ TEST(AudioEncoder, StreamParamsRoundTripThroughMux) {
   stream.audio = params.value();
 
   const TempFile output("roundtrip.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path().string(), "mp4", std::span<const StreamParams>{&stream, 1}).ok());
   ASSERT_TRUE(mux.write_header().ok());
   for (EncodedPacket packet : packets) {

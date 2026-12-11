@@ -165,7 +165,7 @@ class ConsoleMetricsSink final : public MetricsSink {
  public:
   void on_phase(const PhaseSample& sample) override {
     const std::lock_guard<std::mutex> lock(mu_);
-    auto& bucket = current_[std::string(sample.stage)][phase_key(sample.phase)];
+    auto& bucket = current_[std::string(sample.node)][phase_key(sample.phase)];
     bucket.add(sample.duration.count());
     // 每秒触发一次窗口打印与重置
     if (!next_flush_.has_value()) {
@@ -449,7 +449,7 @@ int run_editor(const Options& options) {
   static_cast<void>(mediaflow::platform::windows::register_windows_backends(editor.backends()));
 
   // 可观测性采集：每秒窗口打印各 stage wall / upstream / present 耗时。
-  // 必须在 attach_surface（触发 compile）之前设置，VideoFlow 编译时自动透传到 Flow。
+  // 必须在 attach_surface（触发 compile）之前设置，VideoPipeline / AudioPipeline 编译时自动透传。
   ConsoleMetricsSink metrics_sink;
   Metrics metrics(metrics_sink);
   editor.set_metrics(&metrics);

@@ -160,7 +160,7 @@ class ConsoleMetricsSink final : public MetricsSink {
  public:
   void on_phase(const PhaseSample& sample) override {
     const std::lock_guard<std::mutex> lock(mu_);
-    auto& bucket = current_[std::string(sample.stage)][phase_key(sample.phase)];
+    auto& bucket = current_[std::string(sample.node)][phase_key(sample.phase)];
     bucket.add(sample.duration.count());
     if (!next_flush_.has_value()) {
       next_flush_ = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -427,7 +427,7 @@ int run_editor(const Options& options) {
     return 1;
   }
   MediaFlowEditor& editor = *created.value();
-  // 注册 Apple VideoToolbox 硬件视频解码器；不支持的码流由 VideoFlow 自动回落 FFmpeg 软解。
+  // 注册 Apple VideoToolbox 硬件视频解码器；不支持的码流由 VideoPipeline 自动回落 FFmpeg 软解。
   static_cast<void>(mediaflow::platform::apple::register_apple_backends(editor.backends()));
 
   ConsoleMetricsSink metrics_sink;

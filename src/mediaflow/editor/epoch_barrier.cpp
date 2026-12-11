@@ -7,7 +7,7 @@
 
 namespace mediaflow::editor {
 
-void FlowEpochBarrier::add_participant(FlowEpochParticipant* participant) {
+void EpochBarrier::add_participant(EpochParticipant* participant) {
   if (participant == nullptr) {
     return;
   }
@@ -15,13 +15,13 @@ void FlowEpochBarrier::add_participant(FlowEpochParticipant* participant) {
   participants_.push_back(participant);
 }
 
-void FlowEpochBarrier::set_source_positioner(SourcePositioner positioner) {
+void EpochBarrier::set_source_positioner(SourcePositioner positioner) {
   std::lock_guard<std::mutex> lock(mutex_);
   positioner_ = std::move(positioner);
 }
 
-core::Status FlowEpochBarrier::run(std::uint64_t epoch, std::chrono::nanoseconds target) {
-  std::vector<FlowEpochParticipant*> participants;
+core::Status EpochBarrier::run(std::uint64_t epoch, std::chrono::nanoseconds target) {
+  std::vector<EpochParticipant*> participants;
   SourcePositioner positioner;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -48,7 +48,7 @@ core::Status FlowEpochBarrier::run(std::uint64_t epoch, std::chrono::nanoseconds
   };
 
   // 阶段 1：全图停发旧代次请求。
-  for (FlowEpochParticipant* participant : participants) {
+  for (EpochParticipant* participant : participants) {
     participant->quiesce(epoch, target);
   }
 
@@ -61,25 +61,25 @@ core::Status FlowEpochBarrier::run(std::uint64_t epoch, std::chrono::nanoseconds
   }
 
   // 阶段 3：消费者本地重置，不得再次操作 reader。
-  for (FlowEpochParticipant* participant : participants) {
+  for (EpochParticipant* participant : participants) {
     if (const core::Status reset = participant->reset_local(epoch, target); !reset.ok()) {
       return finish(reset);
     }
   }
 
   // 阶段 4：新代次开始发放。
-  for (FlowEpochParticipant* participant : participants) {
+  for (EpochParticipant* participant : participants) {
     participant->resume(epoch);
   }
   return finish(core::Status{});
 }
 
-bool FlowEpochBarrier::running() const noexcept {
+bool EpochBarrier::running() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   return running_;
 }
 
-FlowEpochBarrierStats FlowEpochBarrier::stats() const noexcept {
+EpochBarrierStats EpochBarrier::stats() const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   return stats_;
 }

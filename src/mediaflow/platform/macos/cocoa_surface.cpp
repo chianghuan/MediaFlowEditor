@@ -59,7 +59,7 @@ hal::IRenderer& DesktopVideoSurface::renderer() noexcept {
                     : static_cast<hal::IRenderer&>(cpu_renderer_);
 }
 
-void DesktopVideoSurface::on_flow_destroy() noexcept {
+void DesktopVideoSurface::on_pipeline_destroy() noexcept {
   metal_renderer_.reset_pools();
   cpu_renderer_.release_resources();
 }

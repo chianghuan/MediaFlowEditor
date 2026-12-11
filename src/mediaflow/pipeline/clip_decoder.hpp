@@ -3,18 +3,18 @@
 
 #pragma once
 
-// ClipDecoder：无 Stage 壳的视频片段解码器（RenderPlan + run_on 架构下的核心解码单元）。
+// ClipDecoder：视频片段解码器（RenderPlan + run_on 架构下的核心解码单元）。
 //
 // 契约：
-// 1. 不再继承 BasicStage，通过 core::run_on() 独立获得三道硬取消门、执行器切换与
-//    PhaseTimer 耗时埋点；与上游 DemuxStage 直接组合，不再存在空输入槽等图节点假象。
+// 1. 通过 core::run_on() 独立获得三道硬取消门、执行器切换与 PhaseTimer 耗时埋点；
+//    与上游 ClipDemuxer 直接组合。
 // 2. 解码器实例由构造注入并持久持有，跨 token 复用；configure 只做一次。
-// 3. 压缩包按解码顺序从 DemuxStage 取，解码产物经 FrameReorderBuffer
+// 3. 压缩包按解码顺序从 ClipDemuxer 取，解码产物经 FrameReorderBuffer
 //    按呈现顺序（pts）释放；每个 token 至多产出一帧。
 // 4. epoch 变更（seek）、换片段/素材/方向都走 decoder.flush() + 重排缓冲清空；
-//    失败映射为 StageStatus::failed，不销毁解码器、不中断其它片段。
-// 5. 解码目标由控制面解析的源时刻（ClipRequest::source_ts）给出；片段已越过
-//    source_out 时返回 no_material，素材物理耗尽时返回 end_of_stream。
+//    失败映射为 ExecStatus::failed，不销毁解码器、不中断其它片段。
+// 5. 解码目标由显式传入的 ClipRequest::source_ts 给出（未传时退回 token.timeline_ts）；
+//    片段已越过 source_out 时返回 no_material，素材物理耗尽时返回 end_of_stream。
 // 6. 倒放复用正放的选择规则（pts <= source_ts 最近一帧），数据获取按 GOP 回退；
 //    重排缓冲始终保留当前帧：倒放、变速 < 1 与源帧率低于输出帧率都会重复请求同一帧。
 
@@ -36,13 +36,13 @@
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/trace/metrics.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
-#include "mediaflow/pipeline/demux_stage.hpp"
+#include "mediaflow/pipeline/clip_demuxer.hpp"
 #include "mediaflow/pipeline/frame_reorder.hpp"
 #include "mediaflow/pipeline/scrub_planner.hpp"
 
 namespace mediaflow::pipeline {
 
-struct VideoDecodeConfig {
+struct ClipDecoderConfig {
   // configure 参数（尺寸 / 帧率 / 参数集 / 输出色彩）。
   hal::DecoderConfig decoder;
   // 单个 token 最多向解码器提交的包数，防止坏流导致无限推进。
@@ -70,21 +70,24 @@ struct DecodeCursorSnapshot {
 class ClipDecoder final {
  public:
   ClipDecoder(std::string_view name, core::Executor& executor,
-              std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
-              VideoDecodeConfig config);
+              std::unique_ptr<hal::IVideoDecoder> decoder, ClipDemuxer& demux,
+              ClipDecoderConfig config);
   ~ClipDecoder() = default;
 
   ClipDecoder(const ClipDecoder&) = delete;
   ClipDecoder& operator=(const ClipDecoder&) = delete;
 
   // 在专属解码执行器上受 run_on 治理（三道硬取消门 + PhaseTimer）解码一帧。
-  core::Task<core::VideoResult> decode(const core::VideoToken& token);
+  // 生产路径显式传入本片段的 ClipRequest；未传时按 token.timeline_ts 直接解码。
+  core::Task<core::VideoResult> decode(
+      const core::VideoToken& token,
+      std::optional<core::ClipRequest> request = std::nullopt);
 
   std::string_view name() const noexcept { return name_; }
   core::Executor& executor() noexcept { return executor_; }
   void set_metrics(const core::Metrics* metrics) noexcept { metrics_ = metrics; }
 
-  const VideoDecodeConfig& config() const noexcept { return config_; }
+  const ClipDecoderConfig& config() const noexcept { return config_; }
   hal::IVideoDecoder& decoder() noexcept { return *decoder_; }
   std::size_t reorder_cached_frames() const noexcept { return reorder_.size(); }
   std::size_t reorder_cached_bytes() const noexcept { return reorder_.cached_bytes(); }
@@ -94,7 +97,8 @@ class ClipDecoder final {
   }
 
  private:
-  core::Task<core::VideoResult> decode_on_executor(const core::VideoToken& token);
+  core::Task<core::VideoResult> decode_on_executor(const core::VideoToken& token,
+                                                   std::optional<core::ClipRequest> request);
   void publish_cursor() noexcept;
 
   std::string name_;
@@ -102,8 +106,8 @@ class ClipDecoder final {
   const core::Metrics* metrics_ = nullptr;
 
   std::unique_ptr<hal::IVideoDecoder> decoder_;
-  DemuxStage& demux_;
-  VideoDecodeConfig config_;
+  ClipDemuxer& demux_;
+  ClipDecoderConfig config_;
   FrameReorderBuffer reorder_;
 
   bool configured_ = false;

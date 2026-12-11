@@ -17,12 +17,12 @@
 - **视频解码与合成**：
   - 支持 FFmpeg 软解与 Apple VideoToolbox 硬件解码（经 `BackendRegistry` 能力插拔与自动回落）；
   - 支持长 GOP 倒放有界内存子窗口回退、正向追帧早丢与 B 帧重排；
-  - CPU 侧多轨合成（支持 AVX2 / NEON SIMD 像素内核、per-pixel Alpha 透明叠加与 `FillMode` 画面适配）。
+  - 多轨合成经 `IRenderer` 统一合成（Vulkan / Metal GPU 全链路零回读，CPU 侧 AVX2 / NEON SIMD 像素内核兜底），支持 per-pixel Alpha 透明叠加与 `FillMode` 画面适配。
 - **静态图片与时间线抽帧截图（`MediaFlowGrabber`）**：
-  - 视频轨支持 `"type": "image"` 静态图片片段，通过 `ImageSourceStage` 单次解码并缓存纹理；已接入 Windows WIC、Apple ImageIO 原生后端与 FFmpeg 软解兜底；
+  - 视频轨支持 `"type": "image"` 静态图片片段，通过 `RenderPlan`（`ImageLoadOp`）单次解码并缓存纹理；已接入 Windows WIC、Apple ImageIO 原生后端与 FFmpeg 软解兜底；
   - `editor.grabber()` 作为第三个终身稳定控制门面（与 `player()` / `exporter()` 并列），支持单帧内存抓取（`BGRA8`）、指定尺寸导出（`0×0` 沿用画布，单边为 `0` 按画布比例 `aspect_fit` 推算，双边非 `0` 按 `FillMode` 缩放）、**PNG / JPEG / BMP / 原始 YUV420P** 编码落盘、批量抽帧与带 5×7 点阵时间码的 **Contact Sheet 网格拼图**；支持 `clone()` 并发与 `retarget_to_grabber()` / `retarget_to_player()` 原位切换并自动恢复原 `playhead`。
 - **音频处理与 AV Sync**：
-  - 独立 `AudioFlow` 混音管线，支持视频伴随音频与独立音轨同步变速/倒放、音量、静音与淡入/淡出；
+  - 独立 `AudioPipeline` 混音管线（基于 `core::run_on`），支持视频伴随音频与独立音轨同步变速/倒放、音量、静音与淡入/淡出；
   - Windows WASAPI / macOS CoreAudio 实时播放输出，音频硬件主时钟与墙钟平滑兜底。
 - **离线导出（MP4 / M4A / WAV）**：
   - 支持 H.264 / HEVC（软编已落地，预留硬编注册位）+ AAC / PCM 封装、纯音频 WAV（任意采样率/声道）与 M4A 导出、码率/画质档位、有理帧率（`RationalFps`）、自定义导出分辨率与 `FillMode` 预编码重采样；
@@ -44,7 +44,7 @@
 
 目标覆盖 **Windows（开发预览与 CLI）**、**macOS**、**iOS**、**Android**、**Linux（无头 CLI / 服务端一等公民）** 与 **鸿蒙（HarmonyOS NEXT / OHOS）**：
 
-- **核心层无平台依赖**：`core/`、`hal/`、`draft/`、`pipeline/`、`editor/` 只依赖标准 C++20，不引入 Win32 / Metal / Cocoa / JNI / OHOS / FFmpeg 头文件。
+- **核心层无平台依赖**：`core/`、`hal/`、`draft/`、`pipeline/` 只依赖标准 C++20，不引入 Win32 / Metal / Cocoa / JNI / OHOS / FFmpeg 头文件；`editor/` 独占 FFmpeg 容器读写与软编解码资源，对外仍是平台无关门面。
 - **平台代码独立目录**：
   - [`src/mediaflow/core/platform/`](src/mediaflow/core/platform/) 与 [`src/mediaflow/core/executor/platform/`](src/mediaflow/core/executor/platform/)：OS 级原子文件落盘与线程命名适配（由 CMake 按平台分文件编译，业务源码零 `#ifdef`）。
   - [`src/mediaflow/platform/common/`](src/mediaflow/platform/common/)：跨平台公共渲染与测试源（CPU 渲染器、测试图卡）。
@@ -54,7 +54,7 @@
   - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/)、[`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)、[`src/mediaflow/platform/linux/`](src/mediaflow/platform/linux/) 与 [`src/mediaflow/platform/ohos/`](src/mediaflow/platform/ohos/)：原生平台后端预留接入位。
   - [`apps/windows_preview/`](apps/windows_preview/) / [`apps/macos_preview/`](apps/macos_preview/)：Windows / macOS 开发预览程序。
 - **硬件抽象与 FFmpeg 隔离**：[`hal/`](src/mediaflow/hal/) 抽象解码器、渲染器、GPU 上下文与音频输出接口；FFmpeg 容器与软编解码全部封装在 [`src/mediaflow/ffmpeg/`](src/mediaflow/ffmpeg/) 内部。
-- **渲染与硬件加速演进**：目前图像处理与合成渲染暂运行在 CPU 侧（[`platform/common/`](src/mediaflow/platform/common/)），跨平台 GPU 渲染与音频 DSP/SIMD 加速规划详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)。
+- **渲染与硬件加速演进**：`IRenderer` + `IGpuColorProcessor` 已落地 Windows Vulkan 与 macOS Metal 后端（色彩归一化、转场、合图全程 GPU 零回读），无 GPU 时自动回落到 [`platform/common/`](src/mediaflow/platform/common/) 的 CPU 渲染器与 SIMD 像素内核；后续规划详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)。
 
 ## 架构特点
 
@@ -65,10 +65,10 @@
 ### 2. 驱动模式与背压
 - 采用**空槽背压驱动 + 消费端时钟节律**的流水线模式：
   - 生产端由固定容量的 `TokenAdmission` 槽位控制并发在途帧数，消费释放空槽后立即补发下一帧，形成多帧流水线重叠；无空槽时按场景执行播放丢帧或导出阻塞背压。
-  - 播放呈现端（`PreviewSinkStage`）按 `TokenId` 保序，由 `TimerExecutor` 对齐主时钟节律上屏；离线导出端直接按序送入编码复用，复用同一套前段流水线。
+  - 播放呈现端（`PreviewSink`）按 `TokenId` 保序，由 `TimerExecutor` 对齐主时钟节律上屏；离线导出端（`ExportSink`）按序送入编码封装，复用同一套前段流水线。
 
 ### 3. 音视频架构与 AV Sync
-- 音视频按各自独立的 `VideoFlow` / `AudioFlow` 组织，每条轨道持有独立的容器读取器，互不争抢游标。
+- 音视频按各自独立的 `VideoPipeline`（`RenderPlan` + `FrameGraphExecutor` + `ClipSessionManager`）与 `AudioPipeline`（`AudioTrackDecoder` + `AudioMixer` + `AudioSink`）组织，均经 `core::run_on` 协程治理，每条轨道/片段持有独立的容器读取器，互不争抢游标。
 - 播放期通过统一 `IMediaClock` 抽象驱动同步：有真实音频设备输出时，以声卡硬件消费采样数（扣除设备输出延迟）作为主时钟；无音频设备、无音轨或音频回调中断时自动回落到单调墙钟，保证音画同步且不冻屏。
 
 ### 4. 全流程可 Cancel
@@ -88,12 +88,13 @@ MediaFlowEditor/
 │   ├── windows_preview/        # Windows 开发预览壳
 │   └── macos_preview/          # macOS 开发预览壳
 ├── src/mediaflow/
-│   ├── core/                   # 协程、执行器（含 platform/）、Flow 引擎、时钟、传输、时间线
+│   ├── core/                   # 协程、执行器（含 platform/）、RenderPlan/FrameGraph、run_on、时钟、传输、时间线
 │   ├── hal/                    # 硬件抽象接口与 Mock 后端
-│   ├── ffmpeg/                 # FFmpeg 容器读写、软编解码与重采样封装
+│   ├── ffmpeg/                 # FFmpeg 容器读写、Muxer、软编解码与重采样封装
 │   ├── draft/                  # JSON 草稿解析与时间线加载
-│   ├── pipeline/               # Demux、预取、解码、重排、色转、上传、合成、编码复用 Stage
-│   ├── editor/                 # MediaFlowEditor、Player、Exporter、Grabber、Probe/Extract、Video/AudioFlow
+│   ├── pipeline/               # ClipDemuxer、预取、ClipDecoder、ClipSessionManager、重排与 SIMD 像素内核
+│   ├── editor/                 # MediaFlowEditor、Player、Exporter、Grabber、Probe/Extract、Video/AudioPipeline
+│   │   └── ops/                # RenderPlan 算子实现：解码 / 图片 / 归一化 / 转场 / 合成 / 特效
 │   └── platform/               # 平台实现：common / windows / apple / macos / ios / android / linux / ohos
 ├── tests/                      # 单元测试与测试草稿/素材
 └── docs/                       # 设计文档与问题追踪（docs/known_issues.md）
@@ -165,5 +166,5 @@ Copyright © 2026 **Jiang Huan**. All rights reserved.
 
 ## 相关文档
 
-- 设计文档：[`docs/flow.md`](docs/flow.md)、[`docs/audio_video_flow.md`](docs/audio_video_flow.md)、[`docs/export.md`](docs/export.md)、[`docs/coroutine_executor.md`](docs/coroutine_executor.md)、[`docs/stage.md`](docs/stage.md)、[`docs/timeline.md`](docs/timeline.md)
+- 设计文档：[`docs/render_plan_architecture.md`](docs/render_plan_architecture.md)、[`docs/audio_video_pipeline.md`](docs/audio_video_pipeline.md)、[`docs/export.md`](docs/export.md)、[`docs/coroutine_executor.md`](docs/coroutine_executor.md)、[`docs/timeline.md`](docs/timeline.md)、[`docs/scrub.md`](docs/scrub.md)
 - 问题盘点与演进记录：[`docs/known_issues.md`](docs/known_issues.md)

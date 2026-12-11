@@ -2,7 +2,6 @@
 
 add_library(mediaflow_platform_common STATIC
   cpu_renderer.cpp
-  test_pattern_source.cpp
 )
 
 add_library(mediaflow::platform_common ALIAS mediaflow_platform_common)

@@ -19,7 +19,7 @@ namespace mediaflow::pipeline {
 namespace {
 
 using core::ErrorCode;
-using core::StageError;
+using core::ExecError;
 using core::VideoResult;
 
 // 单次 token 内允许连续同步恢复的包数上限。命中预读缓存时 demux/decoder 的
@@ -59,8 +59,8 @@ bool trace_scrub_enabled() noexcept {
 }  // namespace
 
 ClipDecoder::ClipDecoder(std::string_view name, core::Executor& executor,
-                         std::unique_ptr<hal::IVideoDecoder> decoder, DemuxStage& demux,
-                         VideoDecodeConfig config)
+                         std::unique_ptr<hal::IVideoDecoder> decoder, ClipDemuxer& demux,
+                         ClipDecoderConfig config)
     : name_(name),
       executor_(executor),
       decoder_(std::move(decoder)),
@@ -91,13 +91,17 @@ void ClipDecoder::publish_cursor() noexcept {
   cursor_snapshot_ = snap;
 }
 
-core::Task<VideoResult> ClipDecoder::decode(const core::VideoToken& token) {
+core::Task<VideoResult> ClipDecoder::decode(const core::VideoToken& token,
+                                            std::optional<core::ClipRequest> request) {
   return core::run_on<VideoResult>(
       executor_, token, name_, metrics_,
-      [this, &token]() -> core::Task<VideoResult> { return decode_on_executor(token); });
+      [this, &token, req = std::move(request)]() mutable -> core::Task<VideoResult> {
+        return decode_on_executor(token, std::move(req));
+      });
 }
 
-core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& token) {
+core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& token,
+                                                        std::optional<core::ClipRequest> request) {
   if (token.cancelled()) {
     co_return VideoResult::cancelled();
   }
@@ -112,15 +116,6 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
   } cursor_publisher{this};
   if (token.cancelled()) {
     co_return VideoResult::cancelled();
-  }
-
-  // 本拍的素材请求由上层 RenderPlan / 控制面解析。
-  std::optional<core::ClipRequest> request;
-  if (!token.clips.empty()) {
-    request = token.clips.front();
-  } else if (token.clip_plan) {
-    // 控制面已解析过且本片段此刻无素材。
-    co_return VideoResult::no_material();
   }
 
   const bool reversed = request.has_value() && request->reversed;
@@ -178,7 +173,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         const core::Status flushed = decoder_->flush();
         if (!flushed.ok()) {
           stream_continuity_broken_ = true;
-          co_return VideoResult::failed(StageError::execution_failed);
+          co_return VideoResult::failed(ExecError::execution_failed);
         }
         flush_count_.fetch_add(1, std::memory_order_relaxed);
       }
@@ -203,7 +198,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
           if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
             co_return VideoResult::cancelled();
           }
-          co_return VideoResult::failed(StageError::execution_failed);
+          co_return VideoResult::failed(ExecError::execution_failed);
         }
       }
       epoch_ = token.context.epoch;
@@ -215,7 +210,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
   if (!configured_) {
     const core::Status configured = decoder_->configure(config_.decoder);
     if (!configured.ok()) {
-      co_return VideoResult::failed(StageError::execution_failed);
+      co_return VideoResult::failed(ExecError::execution_failed);
     }
     configured_ = true;
   }
@@ -236,17 +231,17 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         if (packet.error() == ErrorCode::container_eof) {
           co_return VideoResult::end_of_stream();
         }
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       if (!packet.value().packet.is_key_frame) {
         continue;
       }
       if (!decoder_->flush().ok()) {
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       flush_count_.fetch_add(1, std::memory_order_relaxed);
       if (!decoder_->submit_packet(packet.value().packet).ok()) {
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       core::Expected<hal::DecodedFrame> decoded = co_await decoder_->retrieve(token);
       if (!decoded && decoded.error() == ErrorCode::not_ready) {
@@ -262,7 +257,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         if (decoded.error() == ErrorCode::cancelled || token.cancelled()) {
           co_return VideoResult::cancelled();
         }
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       if (trace_scrub_enabled() && token.scrub.active) {
         std::fprintf(stderr,
@@ -363,7 +358,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
       const core::Status flushed = decoder_->flush();
       if (!flushed.ok()) {
         stream_continuity_broken_ = true;
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       flush_count_.fetch_add(1, std::memory_order_relaxed);
       reorder_.clear();
@@ -378,7 +373,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         if (sought.error() == ErrorCode::cancelled || token.cancelled()) {
           co_return VideoResult::cancelled();
         }
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       continue;
     }
@@ -422,7 +417,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         // 把内部 DPB 缓冲的尾帧全部刷出送进 reorder_，再标记流结束。
         stream_continuity_broken_ = true;
         if (const core::Status signalled = decoder_->signal_end_of_stream(); !signalled.ok()) {
-          co_return VideoResult::failed(StageError::execution_failed);
+          co_return VideoResult::failed(ExecError::execution_failed);
         }
         for (;;) {
           core::Expected<hal::DecodedFrame> decoded = co_await decoder_->retrieve(token);
@@ -435,7 +430,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
             if (error == ErrorCode::cancelled) {
               co_return VideoResult::cancelled();
             }
-            co_return VideoResult::failed(StageError::execution_failed);
+            co_return VideoResult::failed(ExecError::execution_failed);
           }
           const std::chrono::nanoseconds decoded_pts = decoded.value().pts;
           if (!segment_start_pts_.has_value() || decoded_pts < *segment_start_pts_) {
@@ -456,7 +451,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         reorder_.mark_end();
         continue;
       }
-      co_return VideoResult::failed(StageError::execution_failed);
+      co_return VideoResult::failed(ExecError::execution_failed);
     }
 
     if (token.cancelled()) {
@@ -470,7 +465,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
       const core::Status flushed = decoder_->flush();
       if (!flushed.ok()) {
         stream_continuity_broken_ = true;
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       flush_count_.fetch_add(1, std::memory_order_relaxed);
       reorder_.clear();
@@ -481,7 +476,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
 
     if (!decoder_->submit_packet(packet.value().packet).ok()) {
       stream_continuity_broken_ = true;
-      co_return VideoResult::failed(StageError::execution_failed);
+      co_return VideoResult::failed(ExecError::execution_failed);
     }
 
     // 把解码器当前可产出的帧全部取出；not_ready 表示需要更多包。
@@ -497,7 +492,7 @@ core::Task<VideoResult> ClipDecoder::decode_on_executor(const core::VideoToken& 
         if (error == ErrorCode::cancelled) {
           co_return VideoResult::cancelled();
         }
-        co_return VideoResult::failed(StageError::execution_failed);
+        co_return VideoResult::failed(ExecError::execution_failed);
       }
       const std::chrono::nanoseconds decoded_pts = decoded.value().pts;
       // 以解码器实际产出帧的最小 pts 作为本段起点：兼容 Closed-GOP、Open-GOP（RADL/RASL）与 Edit List。

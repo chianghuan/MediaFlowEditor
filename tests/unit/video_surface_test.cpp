@@ -32,7 +32,7 @@ class FakeSurface final : public VideoSurface {
 
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
 
-  void on_flow_destroy() noexcept override { ++destroyed_; }
+  void on_pipeline_destroy() noexcept override { ++destroyed_; }
 
   std::size_t presented() const noexcept { return presented_; }
   std::size_t destroyed() const noexcept { return destroyed_; }
@@ -71,6 +71,6 @@ TEST(VideoSurface, FakeImplementationSatisfiesContract) {
   EXPECT_EQ(surface.presented(), std::size_t{1});
   EXPECT_FALSE(surface.last_valid());
 
-  surface.on_flow_destroy();
+  surface.on_pipeline_destroy();
   EXPECT_EQ(surface.destroyed(), std::size_t{1});
 }

@@ -6,7 +6,7 @@
 // 无锁单生产者单消费者（SPSC）交错 float32 音频环形缓冲。
 //
 // 线程契约：
-// - 生产者（AudioFlow 预渲染线程）：仅调用 write()；
+// - 生产者（AudioPipeline 预渲染线程）：仅调用 write()；
 // - 消费者（IAudioOutput 硬件设备回调线程）：仅调用 read_or_silence()，
 //   严格无锁、无堆分配、无阻塞等待；
 // - 控制面（stop / seek barrier 期间，确保生产者已停顿且设备未读或 epoch 隔离）：

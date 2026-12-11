@@ -33,8 +33,6 @@ struct EditorRuntime {
   // 控制面：仅驱动线程访问 Transport，内联基底保证同步调用不跨线程。
   core::InlineExecutor control_base;
   core::SerialExecutor control{control_base};
-  core::SerialExecutor io{pool};
-  core::SerialExecutor color{pool};
   core::SerialExecutor render{pool};
   core::SerialExecutor present{pool};
   core::SerialExecutor token{pool};
@@ -58,7 +56,7 @@ struct EditorRuntime {
   core::EffectParamsVersion params;
   // 平台能力工厂：宿主在 attach_surface 前注册硬解/渲染等平台后端，未注册时回落 FFmpeg 软解。
   core::BackendRegistry backends;
-  // 宿主注入可观测性采集器；VideoFlow::compile 时透传到 Flow。
+  // 宿主注入可观测性采集器；VideoPipeline / AudioPipeline 编译时自动透传。
   core::Metrics* metrics = nullptr;
   // 解码器软上限（透传给 ClipSessionManager::soft_max_decoders，默认 12 路）。
   std::size_t decode_session_soft_limit = 12;

@@ -55,7 +55,7 @@ class DesktopVideoSurface final : public editor::VideoSurface {
   core::Status present(const core::VideoToken& token, const core::FrameRef& frame) override;
   editor::SurfaceInfo info() const override;
   hal::IRenderer& renderer() noexcept override;
-  void on_flow_destroy() noexcept override;
+  void on_pipeline_destroy() noexcept override;
 
   // 诊断：最近一次呈现的缩放落点与视口缓冲尺寸。
   editor::PresentRect last_rect() const noexcept { return last_rect_; }

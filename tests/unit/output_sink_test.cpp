@@ -19,9 +19,9 @@
 #include "mediaflow/core/executor/serial_executor.hpp"
 #include "mediaflow/core/executor/thread_pool_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/export_sink_stage.hpp"
-#include "mediaflow/core/runtime/preview_sink_stage.hpp"
-#include "mediaflow/core/runtime/video_flow.hpp"
+#include "mediaflow/core/runtime/export_sink.hpp"
+#include "mediaflow/core/runtime/preview_sink.hpp"
+#include "mediaflow/core/runtime/run_on.hpp"
 #include "support/coroutine_test_support.hpp"
 #include "support/test_framework.hpp"
 
@@ -29,27 +29,23 @@ namespace {
 
 using mediaflow::core::BufferHandle;
 using mediaflow::core::byte_buffer_traits;
-using mediaflow::core::ExportSinkStage;
-using mediaflow::core::FlowError;
+using mediaflow::core::ExportSink;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::IFrameCommitter;
 using mediaflow::core::IFramePresenter;
 using mediaflow::core::InlineExecutor;
 using mediaflow::core::OutputKind;
-using mediaflow::core::PreviewSinkStage;
+using mediaflow::core::PreviewSink;
 using mediaflow::core::SerialExecutor;
-using mediaflow::core::StageError;
-using mediaflow::core::StageStatus;
+using mediaflow::core::ExecError;
+using mediaflow::core::ExecStatus;
 using mediaflow::core::Status;
 using mediaflow::core::Task;
 using mediaflow::core::ThreadPoolExecutor;
 using mediaflow::core::TokenId;
-using mediaflow::core::VideoFlow;
-using mediaflow::core::VideoFlowBuilder;
-using mediaflow::core::VideoToken;
 using mediaflow::core::VideoResult;
-using mediaflow::core::VideoStage;
+using mediaflow::core::VideoToken;
 using mediaflow::test::wait_on;
 
 using TimePoint = std::chrono::steady_clock::time_point;
@@ -66,32 +62,6 @@ FrameRef make_frame(int value) {
 }
 
 int frame_value(const FrameRef& frame) { return *frame.as<int>(); }
-
-class CountingSourceStage final : public VideoStage {
- public:
-  CountingSourceStage(std::string_view name, mediaflow::core::Executor& executor, int value,
-                      TimePoint* now, bool advance_during_render)
-      : VideoStage(name, executor),
-        value_(value),
-        now_(now),
-        advance_during_render_(advance_during_render) {}
-
-  std::size_t calls = 0;
-
- protected:
-  Task<VideoResult> on_execute(const VideoToken& token) override {
-    ++calls;
-    if (advance_during_render_ && now_ != nullptr) {
-      *now_ = token.context.deadline + std::chrono::milliseconds(1);
-    }
-    co_return VideoResult::success(make_frame(value_));
-  }
-
- private:
-  int value_;
-  TimePoint* now_;
-  bool advance_during_render_;
-};
 
 class RecordingPresenter final : public IFramePresenter {
  public:
@@ -156,7 +126,7 @@ class TokenGate {
 };
 
 // 强制每次 schedule_on 都投递到线程池，避免 is_current() 快速路径把阻塞的
-// 门闩阶段内联到 drain 线程上，从而让多个 token 真正并行等待。
+// 门闩任务内联到 drain 线程上，从而让多个 token 真正并行等待。
 class PostOnlyExecutor final : public mediaflow::core::Executor {
  public:
   explicit PostOnlyExecutor(mediaflow::core::Executor& base) : base_(base) {}
@@ -190,24 +160,19 @@ struct GateReleaseOnExit {
   }
 };
 
-class GatedSourceStage final : public VideoStage {
- public:
-  GatedSourceStage(std::string_view name, mediaflow::core::Executor& executor, TokenGate& gate)
-      : VideoStage(name, executor), gate_(gate) {}
-
- protected:
-  Task<VideoResult> on_execute(const VideoToken& token) override {
-    gate_.enter(token.context.id);
-    if (!gate_.wait_released(token.context.id)) {
-      co_return VideoResult::failed(StageError::execution_failed);
-    }
-    gate_.finish(token.context.id);
-    co_return VideoResult::success(make_frame(static_cast<int>(token.context.id)));
-  }
-
- private:
-  TokenGate& gate_;
-};
+Task<VideoResult> gated_produce_and_consume(mediaflow::core::Executor& source_exec, TokenGate& gate,
+                                            ExportSink& sink, VideoToken token) {
+  VideoResult produced = co_await mediaflow::core::run_on<VideoResult>(
+      source_exec, token, "source", nullptr, [&gate, &token]() -> Task<VideoResult> {
+        gate.enter(token.context.id);
+        if (!gate.wait_released(token.context.id)) {
+          co_return VideoResult::failed(ExecError::execution_failed);
+        }
+        gate.finish(token.context.id);
+        co_return VideoResult::success(make_frame(static_cast<int>(token.context.id)));
+      });
+  co_return co_await sink.consume(token, std::move(produced));
+}
 
 class RecordingCommitter final : public IFrameCommitter {
  public:
@@ -246,32 +211,14 @@ class RecordingCommitter final : public IFrameCommitter {
   std::vector<int> values_;
 };
 
-struct PreviewGraph {
-  VideoFlow flow;
-  CountingSourceStage* source = nullptr;
-  bool built = false;
+// 每次读取推进 5ms：让「入口 → 呈现返回」的差值可精确断言。
+struct StepClock {
+  TimePoint base{};
+  std::chrono::milliseconds step{5};
+  int calls = 0;
+
+  TimePoint operator()() { return base + step * calls++; }
 };
-
-PreviewGraph build_preview_graph(InlineExecutor& executor, RecordingPresenter& presenter,
-                                 TimePoint& now, bool advance_during_render) {
-  VideoFlowBuilder builder;
-  auto& source =
-      builder.add_stage<CountingSourceStage>("source", executor, 42, &now, advance_during_render);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", executor, presenter,
-                                                   [&now] { return now; });
-  const bool wired = builder.connect(source, sink) == FlowError::none &&
-                     builder.set_output(sink) == FlowError::none;
-
-  auto built = builder.build();
-
-  PreviewGraph graph;
-  graph.built = wired && built.ok();
-  if (graph.built) {
-    graph.flow = std::move(built.flow);
-    graph.source = &source;
-  }
-  return graph;
-}
 
 }  // namespace
 
@@ -279,8 +226,7 @@ TEST(PreviewSink, PresentsEveryFrameWithinDeadline) {
   InlineExecutor executor;
   RecordingPresenter presenter;
   TimePoint now{};
-  PreviewGraph graph = build_preview_graph(executor, presenter, now, false);
-  ASSERT_TRUE(graph.built);
+  PreviewSink sink("preview", executor, presenter, [&now] { return now; });
 
   constexpr auto kInterval = std::chrono::milliseconds(33);
   for (int i = 0; i < 6; ++i) {
@@ -291,11 +237,10 @@ TEST(PreviewSink, PresentsEveryFrameWithinDeadline) {
     token.context.deadline = now + kInterval;
     now += std::chrono::milliseconds(10);
 
-    const VideoResult result = wait_on(executor, graph.flow.execute(token));
-    EXPECT_EQ(result.status, StageStatus::ok);
+    const VideoResult result = wait_on(executor, sink.consume(token, VideoResult::success(make_frame(42))));
+    EXPECT_EQ(result.status, ExecStatus::ok);
   }
 
-  EXPECT_EQ(graph.source->calls, static_cast<std::size_t>(6));
   ASSERT_EQ(presenter.ids.size(), static_cast<std::size_t>(6));
   for (int i = 0; i < 6; ++i) {
     EXPECT_EQ(presenter.ids[static_cast<std::size_t>(i)], static_cast<TokenId>(i));
@@ -303,31 +248,29 @@ TEST(PreviewSink, PresentsEveryFrameWithinDeadline) {
   }
 }
 
-TEST(PreviewSink, LateTokenSkipsPresentationWithoutPullingUpstream) {
+TEST(PreviewSink, LateTokenSkipsPresentation) {
   InlineExecutor executor;
   RecordingPresenter presenter;
   TimePoint now{};
-  PreviewGraph graph = build_preview_graph(executor, presenter, now, false);
-  ASSERT_TRUE(graph.built);
+  PreviewSink sink("preview", executor, presenter, [&now] { return now; });
 
   now = TimePoint(std::chrono::seconds(1));
   VideoToken token;
   token.context.id = 7;
   token.context.deadline = now - std::chrono::milliseconds(1);
 
-  const VideoResult result = wait_on(executor, graph.flow.execute(token));
+  const VideoResult result = wait_on(executor, sink.consume(token, VideoResult::success(make_frame(42))));
 
-  EXPECT_EQ(result.status, StageStatus::skipped);
-  EXPECT_EQ(graph.source->calls, static_cast<std::size_t>(0));
+  EXPECT_EQ(result.status, ExecStatus::skipped);
+  EXPECT_EQ(sink.skipped(), static_cast<std::size_t>(1));
   EXPECT_TRUE(presenter.ids.empty());
 }
 
-TEST(PreviewSink, TokenThatExpiresDuringUpstreamWaitIsSkipped) {
+TEST(PreviewSink, TokenThatExpiresBeforeConsumeIsSkipped) {
   InlineExecutor executor;
   RecordingPresenter presenter;
   TimePoint now{};
-  PreviewGraph graph = build_preview_graph(executor, presenter, now, true);
-  ASSERT_TRUE(graph.built);
+  PreviewSink sink("preview", executor, presenter, [&now] { return now; });
 
   now = TimePoint(std::chrono::seconds(1));
   VideoToken token;
@@ -335,10 +278,12 @@ TEST(PreviewSink, TokenThatExpiresDuringUpstreamWaitIsSkipped) {
   token.timeline_ts = std::chrono::milliseconds(500);
   token.context.deadline = now + std::chrono::milliseconds(33);
 
-  const VideoResult result = wait_on(executor, graph.flow.execute(token));
+  // 模拟上游耗时超过截止时间后把帧送入汇点。
+  now = token.context.deadline + std::chrono::milliseconds(1);
+  const VideoResult result = wait_on(executor, sink.consume(token, VideoResult::success(make_frame(42))));
 
-  EXPECT_EQ(result.status, StageStatus::skipped);
-  EXPECT_EQ(graph.source->calls, static_cast<std::size_t>(1));
+  EXPECT_EQ(result.status, ExecStatus::skipped);
+  EXPECT_EQ(sink.skipped(), static_cast<std::size_t>(1));
   EXPECT_TRUE(presenter.ids.empty());
 }
 
@@ -347,17 +292,15 @@ TEST(PreviewSink, PresentFailureSurfacesAsStageFailure) {
   RecordingPresenter presenter;
   presenter.fail = true;
   TimePoint now{};
-  PreviewGraph graph = build_preview_graph(executor, presenter, now, false);
-  ASSERT_TRUE(graph.built);
+  PreviewSink sink("preview", executor, presenter, [&now] { return now; });
 
   VideoToken token;
   token.context.id = 9;
 
-  const VideoResult result = wait_on(executor, graph.flow.execute(token));
+  const VideoResult result = wait_on(executor, sink.consume(token, VideoResult::success(make_frame(42))));
 
-  EXPECT_EQ(result.status, StageStatus::failed);
-  EXPECT_EQ(result.error, StageError::execution_failed);
-  EXPECT_EQ(graph.source->calls, static_cast<std::size_t>(1));
+  EXPECT_EQ(result.status, ExecStatus::failed);
+  EXPECT_EQ(result.error, ExecError::execution_failed);
 }
 
 TEST(ExportSink, CommitsOutOfOrderCompletionsInTimestampOrder) {
@@ -366,19 +309,10 @@ TEST(ExportSink, CommitsOutOfOrderCompletionsInTimestampOrder) {
   PostOnlyExecutor source_exec(pool);
   TokenGate gate;
   RecordingCommitter committer;
-
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<GatedSourceStage>("source", source_exec, gate);
-  auto& sink = builder.add_stage<ExportSinkStage>("export", sink_strand, committer);
-  ASSERT_EQ(builder.connect(source, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
-  VideoFlow flow = std::move(built.flow);
+  ExportSink sink("export", sink_strand, committer);
 
   constexpr auto kInterval = std::chrono::milliseconds(33);
-  std::array<StageStatus, 3> statuses{};
+  std::array<ExecStatus, 3> statuses{};
   std::vector<std::thread> workers;
 
   for (int i = 0; i < 3; ++i) {
@@ -388,7 +322,8 @@ TEST(ExportSink, CommitsOutOfOrderCompletionsInTimestampOrder) {
     token.timeline_ts = kInterval * i;
     token.context.output_kind = OutputKind::export_;
     workers.emplace_back([&, token, i] {
-      statuses[static_cast<std::size_t>(i)] = wait_on(sink_strand, flow.execute(token)).status;
+      statuses[static_cast<std::size_t>(i)] =
+          wait_on(sink_strand, gated_produce_and_consume(source_exec, gate, sink, token)).status;
     });
   }
 
@@ -411,8 +346,8 @@ TEST(ExportSink, CommitsOutOfOrderCompletionsInTimestampOrder) {
     worker.join();
   }
 
-  for (StageStatus status : statuses) {
-    EXPECT_EQ(status, StageStatus::ok);
+  for (ExecStatus status : statuses) {
+    EXPECT_EQ(status, ExecStatus::ok);
   }
 
   const std::vector<TokenId> ids = committer.ids();
@@ -433,82 +368,41 @@ TEST(ExportSink, CommitsOutOfOrderCompletionsInTimestampOrder) {
   EXPECT_EQ(values[2], 2);
 }
 
-namespace {
-
-// 每次读取推进 5ms：让「入口 → 呈现返回」的差值可精确断言。
-struct StepClock {
-  TimePoint base{};
-  std::chrono::milliseconds step{5};
-  int calls = 0;
-
-  TimePoint operator()() { return base + step * calls++; }
-};
-
-struct PreviewLatencyGraph {
-  VideoFlow flow;
-  PreviewSinkStage* sink = nullptr;
-  bool built = false;
-};
-
-PreviewLatencyGraph build_latency_graph(InlineExecutor& executor, RecordingPresenter& presenter,
-                                        StepClock& clock) {
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<CountingSourceStage>("source", executor, 7, nullptr, false);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", executor, presenter,
-                                                   [&clock] { return clock(); });
-  const bool wired = builder.connect(source, sink) == FlowError::none &&
-                     builder.set_output(sink) == FlowError::none;
-  auto built = builder.build();
-
-  PreviewLatencyGraph graph;
-  graph.built = wired && built.ok();
-  if (graph.built) {
-    graph.flow = std::move(built.flow);
-    graph.sink = &sink;
-  }
-  return graph;
-}
-
-}  // namespace
-
 TEST(PreviewSink, ReportsPresentLatencyForSyncQuery) {
   InlineExecutor executor;
   RecordingPresenter presenter;
   StepClock clock;
-  PreviewLatencyGraph graph = build_latency_graph(executor, presenter, clock);
-  ASSERT_TRUE(graph.built);
-  ASSERT_TRUE(graph.sink != nullptr);
+  PreviewSink sink("preview", executor, presenter, [&clock] { return clock(); });
 
   VideoToken token;
   token.context.id = 1;
   token.timeline_ts = std::chrono::milliseconds(10);
 
-  const VideoResult result = wait_on(executor, graph.flow.execute(token));
-  EXPECT_EQ(result.status, StageStatus::ok);
-  EXPECT_EQ(graph.sink->presented(), static_cast<std::size_t>(1));
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::milliseconds(5));
+  const VideoResult result = wait_on(executor, sink.consume(token, VideoResult::success(make_frame(7))));
+  EXPECT_EQ(result.status, ExecStatus::ok);
+  EXPECT_EQ(sink.presented(), static_cast<std::size_t>(1));
+  EXPECT_EQ(sink.present_latency(), std::chrono::milliseconds(5));
 
   // 可重复查询，且不推进或改写已上报值。
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::milliseconds(5));
-  EXPECT_EQ(graph.sink->presented(), static_cast<std::size_t>(1));
+  EXPECT_EQ(sink.present_latency(), std::chrono::milliseconds(5));
+  EXPECT_EQ(sink.presented(), static_cast<std::size_t>(1));
 }
 
 TEST(PreviewSink, DoesNotReportLatencyForSkippedCancelledOrFailedTokens) {
   InlineExecutor executor;
   RecordingPresenter presenter;
   StepClock clock;
-  PreviewLatencyGraph graph = build_latency_graph(executor, presenter, clock);
-  ASSERT_TRUE(graph.built);
-  ASSERT_TRUE(graph.sink != nullptr);
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::nanoseconds::zero());
+  PreviewSink sink("preview", executor, presenter, [&clock] { return clock(); });
+  EXPECT_EQ(sink.present_latency(), std::chrono::nanoseconds::zero());
 
   // 迟到：入口即跳过，不呈现。
   VideoToken late_token;
   late_token.context.id = 2;
   late_token.context.deadline = clock.base - std::chrono::milliseconds(1);
-  EXPECT_EQ(wait_on(executor, graph.flow.execute(late_token)).status, StageStatus::skipped);
-  EXPECT_EQ(graph.sink->presented(), static_cast<std::size_t>(0));
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::nanoseconds::zero());
+  EXPECT_EQ(wait_on(executor, sink.consume(late_token, VideoResult::success(make_frame(7)))).status,
+            ExecStatus::skipped);
+  EXPECT_EQ(sink.presented(), static_cast<std::size_t>(0));
+  EXPECT_EQ(sink.present_latency(), std::chrono::nanoseconds::zero());
 
   // 取消：代次低于硬取消下限。
   std::atomic<std::uint64_t> current{2};
@@ -517,24 +411,28 @@ TEST(PreviewSink, DoesNotReportLatencyForSkippedCancelledOrFailedTokens) {
   cancelled_token.context.id = 3;
   cancelled_token.context.epoch = 1;
   cancelled_token.context.cancel = mediaflow::core::CancelView(&current, &floor);
-  EXPECT_EQ(wait_on(executor, graph.flow.execute(cancelled_token)).status,
-            StageStatus::cancelled);
-  EXPECT_EQ(graph.sink->presented(), static_cast<std::size_t>(0));
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::nanoseconds::zero());
+  EXPECT_EQ(
+      wait_on(executor, sink.consume(cancelled_token, VideoResult::success(make_frame(7)))).status,
+      ExecStatus::cancelled);
+  EXPECT_EQ(sink.presented(), static_cast<std::size_t>(0));
+  EXPECT_EQ(sink.present_latency(), std::chrono::nanoseconds::zero());
 
   // 呈现失败：不更新延迟。
   presenter.fail = true;
   VideoToken failing_token;
   failing_token.context.id = 4;
-  EXPECT_EQ(wait_on(executor, graph.flow.execute(failing_token)).status, StageStatus::failed);
-  EXPECT_EQ(graph.sink->presented(), static_cast<std::size_t>(0));
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::nanoseconds::zero());
+  EXPECT_EQ(
+      wait_on(executor, sink.consume(failing_token, VideoResult::success(make_frame(7)))).status,
+      ExecStatus::failed);
+  EXPECT_EQ(sink.presented(), static_cast<std::size_t>(0));
+  EXPECT_EQ(sink.present_latency(), std::chrono::nanoseconds::zero());
 
   // 随后的成功呈现正常上报。
   presenter.fail = false;
   VideoToken ok_token;
   ok_token.context.id = 5;
-  EXPECT_EQ(wait_on(executor, graph.flow.execute(ok_token)).status, StageStatus::ok);
-  EXPECT_EQ(graph.sink->presented(), static_cast<std::size_t>(1));
-  EXPECT_EQ(graph.sink->present_latency(), std::chrono::milliseconds(5));
+  EXPECT_EQ(wait_on(executor, sink.consume(ok_token, VideoResult::success(make_frame(7)))).status,
+            ExecStatus::ok);
+  EXPECT_EQ(sink.presented(), static_cast<std::size_t>(1));
+  EXPECT_EQ(sink.present_latency(), std::chrono::milliseconds(5));
 }

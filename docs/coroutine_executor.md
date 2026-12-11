@@ -1,6 +1,6 @@
 # MediaFlow Coroutine 与 Executor 使用指南
 
-本文基于当前 `src/mediaflow/core/coroutine`、`src/mediaflow/core/executor` 和 `runtime/Stage` 的实现，说明公开接口、调度语义、典型用法及注意事项。
+本文基于当前 `src/mediaflow/core/coroutine`、`src/mediaflow/core/executor` 与 `src/mediaflow/core/runtime` 的实现，说明公开接口、调度语义、典型用法及注意事项。
 
 项目使用 C++20，相关类型均位于 `mediaflow::core` 命名空间。下文示例默认有以下声明，并省略不相关的 include：
 
@@ -401,7 +401,7 @@ auto task = answer();  // 只创建，不运行
 
 **错误四：以为 `await_on(pool, child)` 会把 child 送到 pool。**
 
-它只决定父任务等待后的恢复位置。child 仍要自己 `schedule_on`，或者由 `Stage::execute()` 等入口负责切换。
+它只决定父任务等待后的恢复位置。child 仍要自己 `schedule_on`，或者由 `core::run_on` 等入口负责切换。
 
 **错误五：主线程提前退出，任务还在使用局部变量。**
 
@@ -421,7 +421,7 @@ auto task = answer();  // 只创建，不运行
 | 想分清 `schedule_on` 和 `await_on` | 第 2.3、3 章 |
 | 想启动没有返回值的后台任务 | 第 4 章 |
 | 想同时等待多个任务 | 第 6 章 |
-| 想给 Stage 状态选择执行器 | 第 7.3、7.4 节 |
+| 想给执行单元状态选择执行器 | 第 7.3、7.4 节 |
 | 想让异步任务回主线程/UI 线程 | 第 7.6 节完整示例 |
 | 想等待平台异步回调 | 第 8 章 |
 | 想处理 seek 或取消 | 第 9 章 |
@@ -687,7 +687,7 @@ class Executor {
 | --- | --- | --- |
 | `InlineExecutor` | 单线程测试、确定无需跳转的快速路径 | `post()` 立即 `resume()`；`is_current()` 永远为 `true` |
 | `ThreadPoolExecutor` | demux、解析、计算、上传准备等可并行工作 | 多工作线程共享队列，不保证任务串行或完成顺序 |
-| `SerialExecutor` | Stage 或服务可变状态的 strand | 同一 strand FIFO 且不并发；不同 strand 可共享底层池并行 |
+| `SerialExecutor` | 执行单元或服务可变状态的 strand | 同一 strand FIFO 且不并发；不同 strand 可共享底层池并行 |
 | `PlatformQueueExecutor` | 平台解码/渲染串行队列适配 | 把恢复投递到 `CallbackQueue`，核心不依赖平台 SDK |
 | `TimerExecutor` | 延迟、截止时间、重试 | 到期后只投递到底层执行器，不在定时器线程恢复业务协程 |
 | `LocalSerialQueue` | host 测试和本地串行回调队列 | 单线程 FIFO、不重入，析构前排空已接受回调 |
@@ -713,7 +713,7 @@ static std::size_t default_thread_count() noexcept;
 - 停止后再次 `post()` 会在调用线程内联恢复，避免句柄无人接管。
 - 队列取出有先后，不代表多个工作线程上的业务执行和完成有同样顺序。
 
-专用 Stage 可以使用单线程池加 strand，形成清晰的归属和调试名称：
+专用执行单元可以使用单线程池加 strand，形成清晰的归属和调试名称：
 
 ```cpp
 ThreadPoolExecutor demux_pool(1, "demuxerThread");
@@ -939,7 +939,7 @@ Handle post_after(std::chrono::nanoseconds delay, std::coroutine_handle<> handle
 Handle schedule_after(std::chrono::nanoseconds delay, std::function<void()> callback);
 ```
 
-常用方式是让定时器的底层执行器就是 Stage 的 strand：
+常用方式是让定时器的底层执行器就是执行单元的 strand：
 
 ```cpp
 ThreadPoolExecutor pool(2);
@@ -964,7 +964,7 @@ Task<bool> delayed_work() {
 - `Handle` 析构会取消定时项，但不会销毁原始协程帧。
 - 定时器析构不会像线程池一样排空所有未来定时项；销毁前必须确保没有仍依赖它的挂起协程。
 
-`post_after()` 是原始协程句柄接口，取消一个尚未触发的原始句柄后，调用方仍需按自己的所有权协议销毁该帧；当需要无协程帧泄漏风险的延迟回调调度时（如 `PreviewSinkStage` 的短切片时钟节律驱动），可使用 `schedule_after(delay, callback)`；普通协程等待优先使用 `co_await sleep_for/sleep_until`。
+`post_after()` 是原始协程句柄接口，取消一个尚未触发的原始句柄后，调用方仍需按自己的所有权协议销毁该帧；当需要无协程帧泄漏风险的延迟回调调度时（如 `PreviewSink` 的短切片时钟节律驱动），可使用 `schedule_after(delay, callback)`；普通协程等待优先使用 `co_await sleep_for/sleep_until`。
 
 `TimerExecutor` 也不是现成的“给任意 Task 加超时”的组合器。仅把解码任务和定时任务放进 `when_all` 仍会等待两者全部完成；真正的操作超时需要额外的竞争、取消和结果回收协议。
 
@@ -1040,7 +1040,7 @@ Task<bool> wait_cancel_on_strand(CancellationToken token, SerialExecutor& strand
 - 在 `co_await` 前后及长循环的适当位置检查取消/epoch。
 - 过期 token 尽快返回明确结果，不继续产生副作用。
 - token 槽位、帧池引用等资源用 RAII 或统一收尾路径归还；取消不能绕过槽位释放。
-- 外部回调恢复后如需访问 Stage 状态，显式 `schedule_on(stage_executor)` 切回。
+- 外部回调恢复后如需访问执行单元状态，显式 `schedule_on(stage_executor)` 切回。
 
 ## 10. 协程帧池
 
@@ -1070,87 +1070,74 @@ CoroutineFramePool pool;
 - “稳态零堆分配”以完成预热、帧大小落入支持范围且池中有可复用块为前提，不是每次分配都绝对不走堆。
 - `heap_allocation_count()`、`pooled_allocation_count()`、`retained_block_count()` 和 `detail::live_coroutine_frames()` 主要用于测试与诊断。
 
-## 11. 与 Stage/Flow 的配合及未来需求示例
+## 11. 与 `run_on` / 管线组件的配合及示例
 
-### 11.1 单输入 Stage：不要重复手写入口调度
+### 11.1 统一执行治理：不要重复手写入口调度
 
-当前 [stage.hpp](../src/mediaflow/core/runtime/stage.hpp) 中的 `BasicStage<TokenT, Result>` 已经把执行器切换、硬取消短路检查与 `Metrics` 分阶段耗时打点收敛在唯一非虚入口：
+当前 [run_on.hpp](../src/mediaflow/core/runtime/run_on.hpp) 中的 `core::run_on<Result>()` 把执行器切换、三道硬取消短路检查与 `Metrics` 分阶段耗时打点收敛在唯一模板组合子中：
 
 ```cpp
-Task<Result> BasicStage::execute(const TokenT& token) {
-  if (token.context.cancelled()) {
+template <class Result, class Request, class Fn>
+Task<Result> run_on(Executor& executor, const Request& request,
+                    std::string_view node_name, const Metrics* metrics, Fn&& fn) {
+  if (request.cancelled()) {
     co_return Result::cancelled();
   }
-  co_await schedule_on(executor_);
-  if (token.context.cancelled()) {
+  co_await schedule_on(executor);
+  if (request.cancelled()) {
     co_return Result::cancelled();
   }
-  PhaseTimer wall(metrics_);
-  Result result = co_await await_on(executor_, on_execute(token));
-  wall.record(WaitPhase::wall, name_, token.context);
-  if (token.context.cancelled()) {
+  PhaseTimer wall(metrics);
+  Result result = co_await await_on(executor, fn());
+  wall.record(WaitPhase::wall, node_name, request.context);
+  if (request.cancelled()) {
     co_return Result::cancelled();
   }
   co_return result;
 }
 ```
 
-因此派生 Stage（如 `VideoStage` / `AudioStage`）的 `on_execute()` 从所属执行器开始；单上游拉取使用 `execute_input()`，它会在上游完成后回到本 Stage 并自动记录 `upstream` 耗时与检查取消：
+音视频各异步执行单元（`FrameGraphExecutor`、`ClipDecoder`、`PreviewSink`、`ExportSink`、`AudioTrackDecoder`、`AudioMixer`、`RealtimeAudioSink` / `OfflineAudioSink`）都统一经 `run_on` 包装内部逻辑，无需在业务函数开头重复切 executor 或担心 `co_await` 漂移后忘记恢复所属 strand。
+
+### 11.2 多路并行拉取、有序合成
+
+`FrameGraphExecutor` 与 `AudioMixer` 通过 `when_all_on` 并行拉取多个上游节点/轨道，再按确定性顺序消费结果：
 
 ```cpp
-class PassthroughStage final : public VideoStage {
- public:
-  using VideoStage::VideoStage;
-
- protected:
-  Task<VideoResult> on_execute(const VideoToken& token) override {
-    co_return co_await execute_input(0, token);
-  }
-};
-```
-
-派生类不需要在 `on_execute()` 开头再切一次 executor，也不应绕过 `execute_input()` 后忘记恢复所属 strand。
-
-### 11.2 多轨并行产出、有序合成
-
-未来 Compositor 可以并行拉取多个上游，再按图层顺序消费结果：
-
-```cpp
-Task<std::vector<StageResult>> load_two_layers(
-    Stage& base,
-    Stage& overlay,
-    Executor& compositor_executor,
-    const Token& token) {
+Task<std::vector<VideoResult>> load_two_layers(
+    Task<VideoResult> base_task,
+    Task<VideoResult> overlay_task,
+    Executor& compositor_executor) {
   co_await schedule_on(compositor_executor);
 
-  std::vector<Task<StageResult>> tasks;
-  tasks.push_back(base.execute(token));     // 结果下标 0：底图
-  tasks.push_back(overlay.execute(token));  // 结果下标 1：叠层
+  std::vector<Task<VideoResult>> tasks;
+  tasks.push_back(std::move(base_task));     // 结果下标 0：底图
+  tasks.push_back(std::move(overlay_task));  // 结果下标 1：叠层
 
   co_return co_await when_all_on(compositor_executor, std::move(tasks));
 }
 ```
 
-每个上游 `Stage::execute()` 自行切换到所属执行器；汇合后回到合成器执行器。结果数组保持输入顺序，但 GPU pass 仍应由合成 Stage 按图层顺序串行提交。单轨 `missing/failed` 的处理策略应由 Stage 显式决定，而不是由 `when_all` 丢弃整组结果。
+每个上游单元内部由 `run_on` 自行切换到所属执行器；汇合后回到合成/混音执行器。结果数组保持输入顺序，GPU pass 仍按图层顺序串行提交。单路 `missing/failed`（`ExecStatus`）的处理策略由调用方显式决定，而不是由 `when_all` 丢弃整组结果。
 
 ### 11.3 平台解码回调
 
-未来 DecodeSession 可以把平台输出回调桥接为 `CallbackAwaiter{&decode_strand}`，平台回调线程只保存结果并调用 `complete()`，协程回到 decode strand 后再修改会话状态。
+平台解码器可把平台输出回调桥接为 `CallbackAwaiter{&decode_strand}`，平台回调线程只保存结果并调用 `complete()`，协程回到 decode strand 后再修改会话状态。
 
-若平台要求回调进入指定 Handler/queue，则用 `PlatformQueueExecutor` 统一调度入口；不要从核心 Stage 直接包含 VideoToolbox、MediaCodec 等平台 SDK 头文件。
+若平台要求回调进入指定 Handler/queue，则用 `PlatformQueueExecutor` 统一调度入口；不要从核心 `core/` / `pipeline/` 直接包含 VideoToolbox、MediaCodec 等平台 SDK 头文件。
 
 ### 11.4 延迟重试和播放 deadline
 
-- 延迟重试：使用 `co_await timer.sleep_for(delay)`，底层 executor 选择 Stage strand。
+- 延迟重试：使用 `co_await timer.sleep_for(delay)`，底层 executor 选择目标 strand。
 - 绝对调度：把 `Token::deadline` 转换为 `steady_clock` 语义后使用 `sleep_until`。
 - 播放超时：不能只靠 sleep 自动取消解码；需要另行设计取消竞争、平台请求注销、结果丢弃和 token 槽位回收。
-- 导出严格按 pts 输出的职责属于 sink/固定窗口机制，不应用定时器代替排序与背压。
+- 导出严格按 pts 输出的职责属于 `ExportSink` 固定窗口机制，不应用定时器代替排序与背压。
 
-### 11.5 控制服务与热路径 Stage
+### 11.5 控制服务与热路径执行单元
 
-- `Transport/FlowController`、每轨 `DecodeSession` 等低频服务，可在公开协程方法入口 `schedule_on(strand_)`，采用 actor-lite 状态归属。
-- 热路径 Stage 保持持久对象和纯组合调用，不要为每个 token 再套通用 actor 邮箱。
-- 音频实时回调继续只调用同步 `render()`；不得在该回调中创建/恢复协程、等待 executor、加锁或分配内存。
+- `Transport`、每片段 `ClipSession` 等低频控制服务，可在公开协程方法入口 `schedule_on(strand_)`，采用 actor-lite 状态归属。
+- 热路径执行单元保持持久对象和纯 `run_on` 组合调用，不要为每个 token 再套通用 actor 邮箱。
+- 音频实时回调继续只读无锁 `SpscAudioRingBuffer`；不得在该回调中创建/恢复协程、等待 executor、加锁或分配内存。
 
 ## 12. 常见坑与检查清单
 
@@ -1189,7 +1176,7 @@ dispatch_on(executor, std::move(task));
 co_await await_on(pool, child());
 ```
 
-这行只保证**父协程**回 pool；`child()` 从当前上下文开始执行。如果子任务需要去 pool，应在子任务内部 `schedule_on(pool)`，或由它自己的 Stage/包装器负责切换。
+这行只保证**父协程**回 pool；`child()` 从当前上下文开始执行。如果子任务需要去 pool，应在子任务内部 `schedule_on(pool)`，或由 `run_on` 包装器负责切换。
 
 ### 12.4 把 strand 当成跨挂起点互斥锁
 
@@ -1205,7 +1192,7 @@ co_await await_on(pool, child());
 
 ### 12.7 依赖异常穿过 `co_await`
 
-当前 `Task`、自毁任务和 strand 内部驱动都采用异常即终止策略。业务失败应返回 `StageResult`、错误码或项目后续提供的结果类型；不要依赖 `try/catch` 在父协程捕获子协程异常。
+当前 `Task`、自毁任务和 strand 内部驱动都采用异常即终止策略。业务失败应返回 `ExecStatus`、错误码或项目约定的结果类型；不要依赖 `try/catch` 在父协程捕获子协程异常。
 
 ### 12.8 误读 `InlineExecutor::is_current()`
 
@@ -1227,12 +1214,12 @@ co_await await_on(pool, child());
 | 有返回值的异步步骤 | 返回 `Task<T>`，由父协程 `co_await` |
 | 当前代码切到计算池/平台队列 | `co_await schedule_on(executor)` |
 | 异步任务回到主线程/UI 线程 | 主线程 `CallbackQueue` + `PlatformQueueExecutor`，并由主线程事件循环驱动 |
-| 子任务结束后回 Stage strand | `co_await await_on(strand, child())` |
+| 子任务结束后回执行单元 strand | `co_await await_on(strand, child())` |
 | 多上游并行产出并有序汇合 | `co_await when_all_on(strand, std::move(tasks))` |
 | 一次性平台回调转协程 | `CallbackAwaiter{&strand}` |
 | 后台无主 `Task<void>` | 优先 `dispatch_on`；确实需要立即内联启动时用 `spawn` |
 | 延迟或绝对时间恢复 | `TimerExecutor::sleep_for/sleep_until` |
-| Stage/DecodeSession 可变状态隔离 | `SerialExecutor`，同时处理挂起点可重入 |
+| 执行单元/DecodeSession 可变状态隔离 | `SerialExecutor`，同时处理挂起点可重入 |
 | seek/参数突变作废在途工作 | epoch + `CancellationToken` + 主动检查 + RAII 资源回收 |
 | 纯同步任务单元测试 | `sync_wait` |
 | 执行器异步任务单元测试 | 测试专用 `mediaflow::test::wait_on` |

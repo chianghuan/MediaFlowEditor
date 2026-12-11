@@ -9,11 +9,11 @@ namespace mediaflow::editor {
 
 PlayerGraph::PlayerGraph(EditorRuntime& runtime, hal::IRenderer& renderer,
                          core::IFramePresenter* preview_presenter, bool enable_audio,
-                         AudioFlowConfig audio_config,
+                         AudioPipelineConfig audio_config,
                          std::shared_ptr<hal::IRenderer> renderer_owner)
     : renderer_owner_(std::move(renderer_owner)),
       video_(runtime, renderer, preview_presenter),
-      audio_(enable_audio ? std::make_unique<AudioFlow>(runtime, audio_config) : nullptr) {
+      audio_(enable_audio ? std::make_unique<AudioPipeline>(runtime, audio_config) : nullptr) {
   barrier_.add_participant(&video_);
   if (audio_ != nullptr) {
     barrier_.add_participant(audio_.get());
@@ -33,7 +33,7 @@ PlayerGraph::PlayerGraph(EditorRuntime& runtime, hal::IRenderer& renderer,
 }
 
 PlayerGraph::PlayerGraph(EditorRuntime& runtime, VideoSurface& surface, bool enable_audio,
-                         AudioFlowConfig audio_config)
+                         AudioPipelineConfig audio_config)
     : PlayerGraph(runtime, surface.renderer(), &surface, enable_audio, audio_config) {}
 
 PlayerGraph::~PlayerGraph() { shutdown(); }
@@ -52,15 +52,15 @@ void PlayerGraph::shutdown() noexcept {
   video_.shutdown();
 }
 
-core::VideoFlowUpdateResult PlayerGraph::compile(const PlayerContent& content) {
-  core::VideoFlowUpdateResult video_result = video_.compile(content);
+VideoCompileResult PlayerGraph::compile(const PlayerContent& content) {
+  VideoCompileResult video_result = video_.compile(content);
   if (!video_result.ok()) {
     return video_result;
   }
   if (audio_ != nullptr) {
-    const core::AudioFlowUpdateResult audio_result = audio_->compile(content);
+    const AudioCompileResult audio_result = audio_->compile(content);
     if (!audio_result.ok()) {
-      video_result.error = audio_result.error;
+      video_result.status = core::ErrorCode::invalid_argument;
     }
   }
   return video_result;

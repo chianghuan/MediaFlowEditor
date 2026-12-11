@@ -307,7 +307,7 @@ class MediaFlowGrabber::Impl {
       return ErrorCode::invalid_argument;
     }
 
-    // 统一走 VideoFlow 代次屏障：由 VideoFlow 结合容器关键帧索引与解码器游标自动判定
+    // 统一走 VideoPipeline 代次屏障：由 VideoPipeline 结合容器关键帧索引与解码器游标自动判定
     // 同 GOP 前向续解（免 seek/免 flush）或跨 GOP/回退硬定位；首次抓取与关键帧模式强制定位。
     current_epoch_ = epochs_.advance();
     const bool force_reposition = !has_grabbed_ || options.keyframe_only;
@@ -337,21 +337,13 @@ class MediaFlowGrabber::Impl {
     token.context.clock = nullptr;
     token.context.late_drop_threshold = std::chrono::nanoseconds::zero();
     token.timeline_ts = pts;
-    token.clip_plan = true;
     token.keyframe_only = options.keyframe_only;
-    token.clips = core::resolve_clip_requests(content_.timeline, pts);
-    for (const core::ClipRequest& req : token.clips) {
-      if (std::find(token.active_tracks.begin(), token.active_tracks.end(), req.track) ==
-          token.active_tracks.end()) {
-        token.active_tracks.push_back(req.track);
-      }
-    }
 
     const core::VideoResult result = core::sync_wait(graph_->video().execute(token));
-    if (result.status == core::StageStatus::cancelled) {
+    if (result.status == core::ExecStatus::cancelled) {
       return ErrorCode::cancelled;
     }
-    if (result.status == core::StageStatus::failed) {
+    if (result.status == core::ExecStatus::failed) {
       return ErrorCode::decode_failed;
     }
     if (!committer_.captured.valid()) {

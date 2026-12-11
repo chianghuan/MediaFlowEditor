@@ -29,9 +29,9 @@
 
 namespace mediaflow::editor {
 
-class FlowEpochParticipant {
+class EpochParticipant {
  public:
-  virtual ~FlowEpochParticipant() = default;
+  virtual ~EpochParticipant() = default;
 
   // 停发新请求并作废旧代次结果；不得操作 Source。
   virtual void quiesce(std::uint64_t epoch, std::chrono::nanoseconds target) = 0;
@@ -43,26 +43,26 @@ class FlowEpochParticipant {
   virtual void resume(std::uint64_t epoch) = 0;
 };
 
-struct FlowEpochBarrierStats {
+struct EpochBarrierStats {
   std::uint64_t runs = 0;
   std::uint64_t failures = 0;
   // 屏障执行期间到达的重复事件数。
   std::uint64_t rejections = 0;
 };
 
-class FlowEpochBarrier {
+class EpochBarrier {
  public:
   // 逐 Source 定位：epoch 用于标识新代次，target 是时间线落点；
   // 实现方负责把时间线落点映射到各 Source 的素材时刻。
   using SourcePositioner =
       std::function<core::Status(std::uint64_t epoch, std::chrono::nanoseconds target)>;
 
-  FlowEpochBarrier() = default;
+  EpochBarrier() = default;
 
-  FlowEpochBarrier(const FlowEpochBarrier&) = delete;
-  FlowEpochBarrier& operator=(const FlowEpochBarrier&) = delete;
+  EpochBarrier(const EpochBarrier&) = delete;
+  EpochBarrier& operator=(const EpochBarrier&) = delete;
 
-  void add_participant(FlowEpochParticipant* participant);
+  void add_participant(EpochParticipant* participant);
   void set_source_positioner(SourcePositioner positioner);
 
   // 按固定阶段执行一次屏障。running 期间的重复调用返回 not_ready，
@@ -70,14 +70,14 @@ class FlowEpochBarrier {
   core::Status run(std::uint64_t epoch, std::chrono::nanoseconds target);
 
   bool running() const noexcept;
-  FlowEpochBarrierStats stats() const noexcept;
+  EpochBarrierStats stats() const noexcept;
 
  private:
   mutable std::mutex mutex_;
-  std::vector<FlowEpochParticipant*> participants_;
+  std::vector<EpochParticipant*> participants_;
   SourcePositioner positioner_;
   bool running_ = false;
-  FlowEpochBarrierStats stats_;
+  EpochBarrierStats stats_;
 };
 
 }  // namespace mediaflow::editor

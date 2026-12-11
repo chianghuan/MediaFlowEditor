@@ -123,7 +123,7 @@ class CountingSurface final : public VideoSurface {
  public:
   SurfaceInfo info() const override { return SurfaceInfo{1280, 720}; }
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-  void on_flow_destroy() noexcept override { renderer_.release_resources(); }
+  void on_pipeline_destroy() noexcept override { renderer_.release_resources(); }
   Status present(const VideoToken&, const FrameRef& frame) override {
     if (!frame.valid()) {
       return ErrorCode::invalid_argument;

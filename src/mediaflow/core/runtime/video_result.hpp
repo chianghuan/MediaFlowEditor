@@ -4,58 +4,45 @@
 #pragma once
 
 #include <utility>
-#include <vector>
 
 #include "mediaflow/core/runtime/frame_ref.hpp"
-#include "mediaflow/core/runtime/layer_sample.hpp"
-#include "mediaflow/core/runtime/stage_result.hpp"
+#include "mediaflow/core/runtime/exec_result.hpp"
 
 namespace mediaflow::core {
 
 struct VideoResult {
-  StageStatus status = StageStatus::missing;
+  ExecStatus status = ExecStatus::missing;
   FrameRef frame;
-  std::vector<LayerSample> samples;
-  StageError error = StageError::none;
+  ExecError error = ExecError::none;
 
   static VideoResult success(FrameRef frame) {
-    return VideoResult{StageStatus::ok, std::move(frame), {}, StageError::none};
-  }
-
-  static VideoResult success(std::vector<LayerSample> samples) {
-    if (samples.size() > kMaxLayerSamples) {
-      return failed(StageError::too_many_samples);
-    }
-    VideoResult result;
-    result.status = StageStatus::ok;
-    result.samples = std::move(samples);
-    return result;
+    return VideoResult{ExecStatus::ok, std::move(frame), ExecError::none};
   }
 
   static VideoResult missing() { return {}; }
 
   static VideoResult no_material() {
-    return VideoResult{StageStatus::no_material, {}, {}, StageError::none};
+    return VideoResult{ExecStatus::no_material, {}, ExecError::none};
   }
 
   static VideoResult end_of_stream() {
-    return VideoResult{StageStatus::end_of_stream, {}, {}, StageError::none};
+    return VideoResult{ExecStatus::end_of_stream, {}, ExecError::none};
   }
 
   static VideoResult end_of_file() {
-    return VideoResult{StageStatus::end_of_file, {}, {}, StageError::none};
+    return VideoResult{ExecStatus::end_of_file, {}, ExecError::none};
   }
 
   static VideoResult skipped() {
-    return VideoResult{StageStatus::skipped, {}, {}, StageError::none};
+    return VideoResult{ExecStatus::skipped, {}, ExecError::none};
   }
 
   static VideoResult cancelled() {
-    return VideoResult{StageStatus::cancelled, {}, {}, StageError::none};
+    return VideoResult{ExecStatus::cancelled, {}, ExecError::none};
   }
 
-  static VideoResult failed(StageError error) {
-    return VideoResult{StageStatus::failed, {}, {}, error};
+  static VideoResult failed(ExecError error) {
+    return VideoResult{ExecStatus::failed, {}, error};
   }
 };
 

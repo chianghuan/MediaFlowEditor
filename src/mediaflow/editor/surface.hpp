@@ -10,7 +10,7 @@
 // 具体实现分别位于平台层。
 //
 // 生命周期：输出面由宿主创建，必须比播放器存活更久。播放器在销毁图之前调用
-// on_flow_destroy()，使渲染设备内的纹理池先于图内阶段释放。
+// on_pipeline_destroy()，使渲染设备内的纹理池先于图内阶段释放。
 
 #include <cstdint>
 
@@ -42,7 +42,7 @@ class VideoSurface : public core::IFramePresenter {
 
   // 图析构前的拆除回调：释放渲染设备中持有上游 FrameRef 的纹理池。
   // 播放器保证在此之前已完成停播与在途排空。
-  virtual void on_flow_destroy() noexcept = 0;
+  virtual void on_pipeline_destroy() noexcept = 0;
 };
 
 }  // namespace mediaflow::editor

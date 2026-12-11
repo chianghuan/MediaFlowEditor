@@ -341,7 +341,7 @@ TEST(FrameGraphExecutor, DeduplicatesConcurrentFanoutAndRoutesMultiOutletPorts) 
   token.timeline_ts = ms(1000);
   const VideoResult res = sync_wait(execute_render_plan(plan, token, evaluator, gpu_exec));
 
-  ASSERT_EQ(res.status, StageStatus::ok);
+  ASSERT_EQ(res.status, ExecStatus::ok);
   // 1101 (Clip1+Color) + 9000 (AIKeyer port 1) + 5000 (AIKeyer port 0) = 15101
   EXPECT_EQ(read_tag(res.frame), std::uint32_t{15101});
 

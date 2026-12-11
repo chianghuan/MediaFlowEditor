@@ -101,7 +101,7 @@ hal::IRenderer& DesktopVideoSurface::renderer() noexcept {
   return cpu_renderer_;
 }
 
-void DesktopVideoSurface::on_flow_destroy() noexcept {
+void DesktopVideoSurface::on_pipeline_destroy() noexcept {
 #if defined(MEDIAFLOW_HAS_VULKAN)
   window_.release_vulkan_cached_frame();
   if (vulkan_renderer_ != nullptr) {

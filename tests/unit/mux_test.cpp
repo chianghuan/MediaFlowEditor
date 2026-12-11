@@ -30,7 +30,7 @@ using mediaflow::core::TraceContext;
 using mediaflow::ffmpeg::BitstreamFormat;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::MediaStreamReader;
-using mediaflow::ffmpeg::MuxStage;
+using mediaflow::ffmpeg::Muxer;
 using mediaflow::ffmpeg::StreamKind;
 using mediaflow::hal::AudioStreamParams;
 using mediaflow::hal::MuxOptions;
@@ -186,8 +186,8 @@ std::chrono::nanoseconds video_frame_duration(const std::vector<EncodedPacket>& 
 
 }  // namespace
 
-TEST(MuxStage, OpenRejectsInvalidParameters) {
-  MuxStage mux;
+TEST(Muxer, OpenRejectsInvalidParameters) {
+  Muxer mux;
   const TempFile output("invalid.mp4");
 
   EXPECT_EQ(mux.open(output.path.string(), "mp4", {}).error(), ErrorCode::invalid_argument);
@@ -229,8 +229,8 @@ TEST(MuxStage, OpenRejectsInvalidParameters) {
             ErrorCode::invalid_argument);
 }
 
-TEST(MuxStage, PacketsRequireOpenAndHeader) {
-  MuxStage mux;
+TEST(Muxer, PacketsRequireOpenAndHeader) {
+  Muxer mux;
   EncodedPacket packet;
   packet.kind = StreamKind::video;
   packet.stream_index = 0;
@@ -256,11 +256,11 @@ TEST(MuxStage, PacketsRequireOpenAndHeader) {
   EXPECT_EQ(mux.write_trailer().error(), ErrorCode::not_ready);
 }
 
-TEST(MuxStage, CloseIsIdempotentAndAllowsReopen) {
+TEST(Muxer, CloseIsIdempotentAndAllowsReopen) {
   const TempFile output("reopen.mp4");
   std::vector<StreamParams> streams{video_stream()};
   {
-    MuxStage mux;
+    Muxer mux;
     ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
     mux.close();
     mux.close();  // 幂等
@@ -273,7 +273,7 @@ TEST(MuxStage, CloseIsIdempotentAndAllowsReopen) {
   EXPECT_TRUE(std::filesystem::exists(output.path));
 }
 
-TEST(MuxStage, RoundTripMp4PreservesStreamsAndPackets) {
+TEST(Muxer, RoundTripMp4PreservesStreamsAndPackets) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -311,7 +311,7 @@ TEST(MuxStage, RoundTripMp4PreservesStreamsAndPackets) {
   }
 
   const TempFile output("roundtrip.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
   EXPECT_TRUE(mux.header_written());
@@ -363,7 +363,7 @@ TEST(MuxStage, RoundTripMp4PreservesStreamsAndPackets) {
   }
 }
 
-TEST(MuxStage, RoundTripMatroskaPreservesPacketCounts) {
+TEST(Muxer, RoundTripMatroskaPreservesPacketCounts) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -385,7 +385,7 @@ TEST(MuxStage, RoundTripMatroskaPreservesPacketCounts) {
   streams.push_back(video);
 
   const TempFile output("roundtrip.mkv");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "matroska", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
   for (const EncodedPacket& packet : source_video.packets) {
@@ -405,7 +405,7 @@ TEST(MuxStage, RoundTripMatroskaPreservesPacketCounts) {
   EXPECT_TRUE(result_video.packets.front().bitstream_format == BitstreamFormat::avcc);
 }
 
-TEST(MuxStage, PerStreamOrderingRejectsOutOfOrderAndDuplicates) {
+TEST(Muxer, PerStreamOrderingRejectsOutOfOrderAndDuplicates) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -426,7 +426,7 @@ TEST(MuxStage, PerStreamOrderingRejectsOutOfOrderAndDuplicates) {
   streams.push_back(video);
 
   const TempFile output("ordering.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
 
@@ -444,7 +444,7 @@ TEST(MuxStage, PerStreamOrderingRejectsOutOfOrderAndDuplicates) {
   EXPECT_TRUE(mux.write_trailer().ok());
 }
 
-TEST(MuxStage, CrossStreamSameTimestampIsAccepted) {
+TEST(Muxer, CrossStreamSameTimestampIsAccepted) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -474,7 +474,7 @@ TEST(MuxStage, CrossStreamSameTimestampIsAccepted) {
   streams.push_back(audio);
 
   const TempFile output("cross_stream.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
 
@@ -495,7 +495,7 @@ TEST(MuxStage, CrossStreamSameTimestampIsAccepted) {
   EXPECT_TRUE(mux.write_trailer().ok());
 }
 
-TEST(MuxStage, InterleaveModesProduceSamePacketCounts) {
+TEST(Muxer, InterleaveModesProduceSamePacketCounts) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -535,7 +535,7 @@ TEST(MuxStage, InterleaveModesProduceSamePacketCounts) {
 
   auto write_and_read = [&](bool interleave) {
     const TempFile output(interleave ? "interleaved.mp4" : "grouped.mp4");
-    MuxStage mux;
+    Muxer mux;
     MuxOptions options;
     options.interleave = interleave;
     ModeResult result;
@@ -606,7 +606,7 @@ TEST(MuxStage, InterleaveModesProduceSamePacketCounts) {
   EXPECT_EQ(grouped.audio_packets, audio_count);
 }
 
-TEST(MuxStage, TrailerFlushMakesFileReadableBeforeClose) {
+TEST(Muxer, TrailerFlushMakesFileReadableBeforeClose) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -628,7 +628,7 @@ TEST(MuxStage, TrailerFlushMakesFileReadableBeforeClose) {
   streams.push_back(video);
 
   const TempFile output("flush.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
   for (std::size_t i = 0; i < written; ++i) {
@@ -650,7 +650,7 @@ TEST(MuxStage, TrailerFlushMakesFileReadableBeforeClose) {
   EXPECT_FALSE(mux.opened());
 }
 
-TEST(MuxStage, MixedBitstreamFormatsAreRejected) {
+TEST(Muxer, MixedBitstreamFormatsAreRejected) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -671,7 +671,7 @@ TEST(MuxStage, MixedBitstreamFormatsAreRejected) {
   streams.push_back(video);
 
   const TempFile output("mixed.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
 
@@ -687,7 +687,7 @@ TEST(MuxStage, MixedBitstreamFormatsAreRejected) {
   EXPECT_EQ(mux.submit_packet(second).error(), ErrorCode::invalid_argument);
 }
 
-TEST(MuxStage, RejectsMalformedLengthPrefixedVideo) {
+TEST(Muxer, RejectsMalformedLengthPrefixedVideo) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -712,7 +712,7 @@ TEST(MuxStage, RejectsMalformedLengthPrefixedVideo) {
   streams.push_back(video);
 
   const TempFile output("malformed.mp4");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "mp4", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
 
@@ -737,7 +737,7 @@ TEST(MuxStage, RejectsMalformedLengthPrefixedVideo) {
   EXPECT_EQ(drain(result, StreamKind::video).packets.size(), 1U);
 }
 
-TEST(MuxStage, ReaderToMuxToReaderPreservesPacketTimeline) {
+TEST(Muxer, ReaderToMuxToReaderPreservesPacketTimeline) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
@@ -796,7 +796,7 @@ TEST(MuxStage, ReaderToMuxToReaderPreservesPacketTimeline) {
   }
 
   const TempFile output("pipeline.mkv");
-  MuxStage mux;
+  Muxer mux;
   ASSERT_TRUE(mux.open(output.path.string(), "matroska", streams).ok());
   ASSERT_TRUE(mux.write_header().ok());
   for (const EncodedPacket& packet : source_video.packets) {

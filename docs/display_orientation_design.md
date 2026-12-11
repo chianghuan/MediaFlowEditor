@@ -37,7 +37,7 @@ $$
 
 - **语义**：正向展示变换（把存储帧变到正确展示方向需要施加的变换），左上角原点，$p$ 向右、$q$ 向下；忽略可能被封装器写错的平移项 $(x, y)$，输出矩形统一重新对齐到 $(0, 0)$。
 - **FFmpeg 符号陷阱**：`av_display_rotation_get(matrix)` 返回**逆时针（CCW）**角度（顺时针 90° 返回 `-90.0`），需取反 `-ccw` 才是顺时针角；且它不报告镜像翻转。
-- **与 `TransformStage` 顺序精确对齐的拆解算法**（`TransformStage` 固定顺序为：**裁剪 → 缩放(SAR) → 翻转 → 旋转**）：
+- **与展示归一化管线顺序精确对齐的拆解算法**（固定顺序为：**裁剪 → 缩放(SAR) → 翻转 → 旋转**）：
   - 计算左上 2×2 行列式 $\det = a \cdot d - b \cdot c$（使用 `double` 防定点溢出）。
   - 若 $\det \ge 0$：`flip_horizontal = false`，直接用 `-av_display_rotation_get(m)` 归约到 `{0, 90, 180, 270}`。
   - 若 $\det < 0$：`flip_horizontal = true`，将矩阵副本第 0 行 `(m[0], m[1])` 取反（等价于在行向量约定下左乘水平翻转矩阵 $H = \operatorname{diag}(-1, 1, 1)$ 抵消前置水平翻转，使 $\det > 0$ 变为纯旋转），再求 `-av_display_rotation_get(m_unflipped)`。
@@ -52,12 +52,12 @@ $$
 | 方案 | 优点 | 风险与限制 |
 | --- | --- | --- |
 | **A. 透传到 Compositor / GPU 采样处理** | 省一次中间缓冲读写；可与用户缩放合并采样 | 1. **破坏 Milestone 3 独立 Effect 组件契约**：所有方向敏感特效（运动模糊、扫光、渐变、转场、蒙版、AI 视觉坐标）都会因底层纹理躺倒而歪 90°，被迫每个 Shader 各自处理源方向；<br>2. **坐标系耦合**：用户的 `Crop`、`FillMode`、`LayerTransform` 全部定义在展示坐标系，推迟纠偏需反复在存储/展示坐标系间反算；<br>3. **当前 CPU 渲染器退化**：`DesktopCpuRenderer` 仅支持轴对齐 SIMD 快速路径，通用仿射按列采样会产生严重 Cache Miss；<br>4. 难以隔离不同平台硬解（如 Android `SurfaceTexture` 自带矩阵）的差异。 |
-| **B. 架构契约前置归一化（采用）** | 1. 进入 `Effect` / `Compositor` 的每路纹理**永远保证是标准正向展示坐标系**（`rotation=0, flip=false, SAR=1:1`）；<br>2. `Player` / `Grabber` / `Exporter` 共用 `VideoFlow`，一次修复全链路生效；<br>3. 导出端像素已旋正且不写二次 `DISPLAYMATRIX`，跨播放器零二次旋转风险。 | CPU 阶段对非 0° 或非 1:1 SAR 素材多一次帧变换（通过按需插入 + 16×16 分块转置将开销压至 ~0.5ms 级别；0° 方形像素素材零开销跳过）。 |
+| **B. 架构契约前置归一化（采用）** | 1. 进入 `EffectOp` / `CompositorOp` 的每路纹理**永远保证是标准正向展示坐标系**（`rotation=0, flip=false, SAR=1:1`）；<br>2. `Player` / `Grabber` / `Exporter` 共用 `VideoPipeline`，一次修复全链路生效；<br>3. 导出端像素已旋正且不写二次 `DISPLAYMATRIX`，跨播放器零二次旋转风险。 | CPU 兜底路径对非 0° 或非 1:1 SAR 素材多一次帧变换（通过按需执行 + 16×16 分块转置将开销压至 ~0.5ms 级别；0° 方形像素素材零开销跳过）。 |
 
-### 向 Milestone 3/5 GPU 管线的无缝演进
-- **当前 CPU 阶段**：
-  - `VideoFlow` 链为 `Demux → VideoDecode → ColorConvert → [TransformStage(按需)] → Upload → Compositor`。
-  - `TransformStage` 的固有顺序 **裁剪 → 缩放(SAR) → 翻转 → 旋转** 与规范 100% 一致；纯旋转/翻转走 16×16 分块转置快速路径；`rotation_cw == 0 && !flip_horizontal && sar == 1:1` 时不插入该阶段。
-  - 静态图片轨由各 `IImageDecoder`（WIC / ImageIO / `FFmpegSoftImageDecoder`）在解码期直接输出已旋正（含镜像）的 BGRA8，零 `VideoFlow` 结构变动。
-- **未来 GPU 阶段**：
-  - GPU 管线原本就需要一个前置 **Input Normalize Pass**（执行 `NV12/P010 → RGBA` 色转与 `HDR → SDR` 色调映射）；届时只需把 `Rotate / Flip / SAR` 免费合并进该 Pass 的 UV 采样中，**同时实现 0 额外 Pass、0 额外显存，并严格保持“下游 Effect / Compositor 永远拿到正向展示纹理”的架构契约不变**。
+### 在 `RenderPlan`（CPU / GPU）中的统一落点
+- **CPU 兜底路径**：
+  - `VideoPipeline` 经 `RenderPlan` 执行 `ClipDecodeOp → ColorNormalizeOp → CompositorOp`。
+  - `ColorNormalizeOp` 内部按固定顺序 **裁剪 → 缩放(SAR) → 翻转 → 旋转** 处理；纯旋转/翻转走 16×16 分块转置快速路径；`rotation_cw == 0 && !flip_horizontal && sar == 1:1` 时零开销跳过。
+  - 静态图片轨由各 `IImageDecoder`（WIC / ImageIO / `FFmpegSoftImageDecoder`）在解码期直接输出已旋正（含镜像）的 BGRA8，零额外几何开销。
+- **GPU 路径（Metal / Vulkan）**：
+  - `ColorNormalizeOp` 在单次 GPU Pass 内执行 `NV12/YUV420P → RGBA` 色转与色彩矩阵映射，同时将 `Rotate / Flip / SAR` 免费合并进顶点 UV 采样中，**实现 0 额外 Pass、0 额外显存，并严格保持“下游 Effect / Compositor 永远拿到正向展示纹理”的架构契约不变**。

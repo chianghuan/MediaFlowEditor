@@ -20,7 +20,7 @@
 #include "mediaflow/editor/media_extract.hpp"
 #include "mediaflow/editor/media_probe.hpp"
 #include "mediaflow/editor/surface.hpp"
-#include "mediaflow/editor/video_flow.hpp"
+#include "mediaflow/editor/video_pipeline.hpp"
 #include "mediaflow/ffmpeg/soft_image_decoder.hpp"
 #include "mediaflow/ffmpeg/soft_image_encoder.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
@@ -114,7 +114,7 @@ class SimpleSurface final : public VideoSurface {
   }
   SurfaceInfo info() const override { return SurfaceInfo{width_, height_}; }
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-  void on_flow_destroy() noexcept override {}
+  void on_pipeline_destroy() noexcept override {}
 
   std::uint64_t presented() const noexcept { return presented_; }
 
@@ -512,7 +512,7 @@ TEST(MediaExtract, KeyframeOnlyModesExtractAllKeyframesAndNearestKeyframeFast) {
   EXPECT_TRUE(p_sheet.value().width > 700U);
 }
 
-TEST(VideoFlow, SameGopForwardSeekSkipsReaderSeekAndDecoderFlush) {
+TEST(VideoPipeline, SameGopForwardSeekSkipsReaderSeekAndDecoderFlush) {
   const std::filesystem::path bbb = data_path("media-720p/BigBuckBunny-720p.mp4");
   ASSERT_TRUE(std::filesystem::exists(bbb));
 
@@ -534,7 +534,7 @@ TEST(VideoFlow, SameGopForwardSeekSkipsReaderSeekAndDecoderFlush) {
 
   mediaflow::editor::EditorRuntime runtime(mediaflow::core::RationalFps{24, 1});
   DesktopCpuRenderer renderer;
-  mediaflow::editor::VideoFlow video(runtime, renderer);
+  mediaflow::editor::VideoPipeline video(runtime, renderer);
 
   struct NullCommitter final : public mediaflow::core::IFrameCommitter {
     mediaflow::core::FrameRef last;
@@ -570,13 +570,10 @@ TEST(VideoFlow, SameGopForwardSeekSkipsReaderSeekAndDecoderFlush) {
     token.context.output_kind = mediaflow::core::OutputKind::export_;
     token.context.cancel = epochs.view();
     token.timeline_ts = pts;
-    token.clip_plan = true;
-    token.clips = mediaflow::core::resolve_clip_requests(content.timeline, pts);
-    token.active_tracks.push_back(1);
 
     const mediaflow::core::VideoResult res =
         mediaflow::core::sync_wait(video.execute(token));
-    ASSERT_EQ(res.status, mediaflow::core::StageStatus::ok);
+    ASSERT_EQ(res.status, mediaflow::core::ExecStatus::ok);
     ASSERT_TRUE(committer.last.valid());
   };
 

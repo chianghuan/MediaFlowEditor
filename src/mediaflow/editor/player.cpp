@@ -33,7 +33,7 @@ namespace mediaflow::editor {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-using core::StageStatus;
+using core::ExecStatus;
 using core::Status;
 using core::VideoResult;
 using core::VideoToken;
@@ -184,7 +184,7 @@ struct PlayerSession {
       graph.reset();
     }
     if (call_surface_destroy && surface != nullptr) {
-      surface->on_flow_destroy();
+      surface->on_pipeline_destroy();
     }
     surface = nullptr;
   }
@@ -293,11 +293,11 @@ core::Task<void> run_token(std::shared_ptr<PlayerSession> session, InFlightGuard
   VideoResult result = co_await session->graph->video().execute(token);
   slot.release();
 
-  if (result.status == StageStatus::ok) {
+  if (result.status == ExecStatus::ok) {
     session->consecutive_skipped.store(0, std::memory_order_relaxed);
-  } else if (result.status == StageStatus::skipped) {
+  } else if (result.status == ExecStatus::skipped) {
     session->consecutive_skipped.fetch_add(1, std::memory_order_relaxed);
-  } else if (result.status == StageStatus::failed) {
+  } else if (result.status == ExecStatus::failed) {
     session->failed.store(true, std::memory_order_relaxed);
   }
 
@@ -326,15 +326,15 @@ core::Task<void> run_refresh(std::shared_ptr<PlayerSession> session, InFlightGua
 
 core::Task<void> run_audio_block(std::shared_ptr<PlayerSession> session, InFlightGuard guard,
                                  core::AudioRequest request) {
-  core::AudioResult result = co_await session->graph->audio()->flow().execute(request);
-  if (result.status == StageStatus::failed) {
+  core::AudioResult result = co_await session->graph->audio()->execute(request);
+  if (result.status == ExecStatus::failed) {
     session->failed.store(true, std::memory_order_relaxed);
   }
   std::shared_ptr<ControlChannel> ctrl = session->control.lock();
   session.reset();
   guard.release();
   // 写完一块后立刻触发下一轮水位检查，尽快把 SPSC 环缓填满到目标水位。
-  if (result.status == StageStatus::ok && ctrl) {
+  if (result.status == ExecStatus::ok && ctrl) {
     ctrl->request_refill();
   }
   co_return;
@@ -387,7 +387,7 @@ class MediaFlowPlayer::Impl {
         return a_sink;
       }
     }
-    const core::VideoFlowUpdateResult result = session_->graph->compile(content_);
+    const VideoCompileResult result = session_->graph->compile(content_);
     if (!result.ok()) {
       return core::ErrorCode::invalid_argument;
     }
@@ -541,7 +541,7 @@ class MediaFlowPlayer::Impl {
     // 1. 停音频设备硬件回调并关闭音频设备（音频协程不碰 audio_output_，停回调后关闭安全）；
     // 2. 停泵 -> 递增代次触发 CancelView -> 全链路主动打断（汇点/视频Reader/预取器/音频Reader）；
     // 3. 关准入并等待所有在途协程（run_token / run_refresh / run_audio_block）归零；
-    // 4. 归零则同步拆图并回调 on_flow_destroy；极端超时则移交独立后台收尸线程，严禁强拆 UAF。
+    // 4. 归零则同步拆图并回调 on_pipeline_destroy；极端超时则移交独立后台收尸线程，严禁强拆 UAF。
     stop_audio_output();
     if (audio_device_open_ && audio_output_ != nullptr) {
       audio_output_->close();
@@ -577,7 +577,7 @@ class MediaFlowPlayer::Impl {
     orphan.owns_surface = orphan.surface_owner != nullptr;
     orphan.session = std::move(session_);
     if (!orphan.owns_surface && orphan.session) {
-      // 非托管裸引用 Surface：detach 返回后宿主可能销毁它，后台线程不再回调 on_flow_destroy。
+      // 非托管裸引用 Surface：detach 返回后宿主可能销毁它，后台线程不再回调 on_pipeline_destroy。
       orphan.session->surface = nullptr;
     }
     audio_output_owner_.reset();
@@ -846,7 +846,7 @@ class MediaFlowPlayer::Impl {
     if (!audio_enabled()) {
       return;
     }
-    AudioFlow& audio = *session_->graph->audio();
+    AudioPipeline& audio = *session_->graph->audio();
     const core::AudioFormat fmt = audio.format();
     const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
     audio_next_sample_ = core::time_to_sample(state.playhead, fmt.sample_rate);
@@ -864,7 +864,7 @@ class MediaFlowPlayer::Impl {
                              transport_.cancel_view(), state.speed,
                              master_volume_.load(std::memory_order_relaxed),
                              master_muted_.load(std::memory_order_relaxed));
-      const core::AudioResult res = core::sync_wait(audio.flow().execute(req));
+      const core::AudioResult res = core::sync_wait(audio.execute(req));
       if (!res.ok()) {
         break;
       }
@@ -897,7 +897,7 @@ class MediaFlowPlayer::Impl {
       }
     }
 
-    AudioFlow& audio = *session_->graph->audio();
+    AudioPipeline& audio = *session_->graph->audio();
     const core::AudioFormat fmt = audio.format();
     const std::int64_t total_samples = core::time_to_sample(content_.duration, fmt.sample_rate);
     if (audio_next_sample_ >= total_samples) {
@@ -1083,7 +1083,7 @@ class MediaFlowPlayer::Impl {
       core::TransportSnapshot state = core::sync_wait(transport_.snapshot(now));
       const std::chrono::nanoseconds clamped =
           std::clamp(state.playhead, std::chrono::nanoseconds::zero(), content_.duration);
-      // 若从播放态进入 Scrub，必须抬高硬取消下限并排空残留在 PreviewSinkStage / AudioFlow 中的旧播放任务，
+      // 若从播放态进入 Scrub，必须抬高硬取消下限并排空残留在 PreviewSink / AudioPipeline 中的旧播放任务，
       // 避免它们在暂停时钟下阻塞后续 scrub_advance 的 drain。
       if (was_playing) {
         core::Expected<core::TransportSnapshot> settled =
@@ -1278,7 +1278,7 @@ class MediaFlowPlayer::Impl {
       return core::ErrorCode::timeout;
     }
 
-    const core::VideoFlowUpdateResult result = session_->graph->compile(content);
+    const VideoCompileResult result = session_->graph->compile(content);
     if (!result.ok()) {
       return core::ErrorCode::invalid_argument;
     }
@@ -1314,9 +1314,6 @@ class MediaFlowPlayer::Impl {
     config.media_clock = &session_->clock;
     config.late_drop_threshold = normal_drop_threshold_;
     config.warmup_fill_all = true;
-    config.clip_resolver = [this](std::chrono::nanoseconds timestamp) {
-      return core::resolve_clip_requests(content_.timeline, timestamp);
-    };
 
     pump_.restart(config, start_index);
     playing_ = true;
@@ -1404,15 +1401,6 @@ class MediaFlowPlayer::Impl {
     token.context.clock = &session_->clock;
     token.context.immediate_present = true;
     token.scrub = scrub_hint;
-    token.clip_plan = true;
-    token.clips = core::resolve_clip_requests(content_.timeline, target);
-    token.active_tracks.clear();
-    for (const core::ClipRequest& request : token.clips) {
-      if (std::find(token.active_tracks.begin(), token.active_tracks.end(), request.track) ==
-          token.active_tracks.end()) {
-        token.active_tracks.push_back(request.track);
-      }
-    }
 
     auto completion = std::make_shared<RefreshCompletion>();
     InFlightGuard guard(session_, InFlightKind::refresh);
@@ -1425,7 +1413,7 @@ class MediaFlowPlayer::Impl {
                                      [&completion] { return completion->done; })) {
       return core::ErrorCode::timeout;
     }
-    return completion->result.status == StageStatus::failed
+    return completion->result.status == ExecStatus::failed
                ? core::Status{core::ErrorCode::render_failed}
                : core::Status{};
   }

@@ -123,7 +123,7 @@ class MediaFlowEditor {
   // 彻底卸载当前目标并销毁全部底层 Reader / Decoder / 帧缓冲池（如移动端退后台、关闭工程）。
   core::Status release_resources();
 
-  // 兼容既有接口：若当前为预览态则执行彻底释放（排空、回调 on_flow_destroy 并销毁图）。
+  // 兼容既有接口：若当前为预览态则执行彻底释放（排空、回调 on_pipeline_destroy 并销毁图）。
   core::Status detach_surface();
 
   // 原位形态切换（移动端主路径：复用热 Reader / Decoder / Compositor，不重复创建硬解会话；

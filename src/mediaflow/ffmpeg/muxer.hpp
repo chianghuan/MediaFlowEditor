@@ -26,13 +26,13 @@
 
 namespace mediaflow::ffmpeg {
 
-class MuxStage final : public hal::IMuxer {
+class Muxer final : public hal::IMuxer {
  public:
-  explicit MuxStage(core::TokenTracer tracer = {});
-  ~MuxStage() override;
+  explicit Muxer(core::TokenTracer tracer = {});
+  ~Muxer() override;
 
-  MuxStage(const MuxStage&) = delete;
-  MuxStage& operator=(const MuxStage&) = delete;
+  Muxer(const Muxer&) = delete;
+  Muxer& operator=(const Muxer&) = delete;
 
   core::Status open(const std::string& path, std::string_view format,
                     std::span<const hal::StreamParams> streams,

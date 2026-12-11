@@ -51,7 +51,7 @@ class PathRecordingOpener final : public draft::AssetOpener {
 
 }  // namespace
 
-// 可切换底层渲染代理：使 VideoFlow 内的 UploadStage / CompositorStage 始终绑定稳定地址，
+// 可切换底层渲染代理：使 VideoPipeline 内的渲染求值器始终绑定稳定地址，
 // 预览态可透明委托给外部 VideoSurface::renderer()，切离预览（Export）时无缝切回内置离屏
 // DesktopCpuRenderer，彻底消除外部 Surface 销毁后的悬空风险且无需重建解码与合成链。
 class MediaFlowEditor::RendererProxy final : public hal::IRenderer {
@@ -260,7 +260,7 @@ Status MediaFlowEditor::ensure_shared_graph(VideoSurface* surface, bool need_aud
 
   if (!shared_graph_) {
     shared_graph_ = std::make_shared<PlayerGraph>(*runtime_, *renderer_proxy_, surface, want_audio,
-                                                  AudioFlowConfig{}, renderer_proxy_);
+                                                  AudioPipelineConfig{}, renderer_proxy_);
     shared_graph_has_audio_ = want_audio;
     if (!shared_graph_->compile(content_).ok()) {
       shared_graph_->shutdown();

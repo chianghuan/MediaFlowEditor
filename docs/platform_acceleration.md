@@ -26,7 +26,7 @@
 
 ## 2. 视频 GPU 加速设计（色彩转换 + 多轨合成）
 
-当前视频处理的主要 CPU 热点集中在 **`ColorConvertStage`（逐像素 YUV→BGRA）** 与 **`DesktopCpuRenderer`（逐像素几何缩放 + 多轨 Alpha 混合）**。
+当前视频 CPU 兜底链路的主要热点集中在 **逐像素色彩转换（YUV→BGRA）** 与 **`DesktopCpuRenderer`（逐像素几何缩放 + 多轨 Alpha 混合）**。
 
 ### 2.1 Phase 1 管线形态（先不引入零拷贝与 HDR）
 
@@ -34,19 +34,19 @@
 
 ```mermaid
 flowchart LR
-    D["VideoDecodeStage\n(YUV420P / NV12)"] --> U["UploadStage\n上传 R8 / RG8 平面纹理\n(1.5 B/px)"]
-    I["ImageSourceStage\n(BGRA8 静态图)"] --> U2["上传 RGBA8 纹理"]
-    U --> C["GPU Compositor / Effect Pass\nYUV->RGB + 变换 + Alpha 混合\n(+ 未来 LUT / 滤镜 / 转场)"]
+    D["ClipDecoder\n(YUV420P / NV12)"] --> U["ColorNormalizeOp\n上传 R8 / RG8 平面纹理\n(1.5 B/px) + GPU 色转/朝向归一化"]
+    I["ImageLoadOp\n(BGRA8 静态图)"] --> U2["上传 RGBA8 纹理"]
+    U --> C["CompositorOp / GPU Effect Pass\n变换 + Alpha 混合\n(+ 未来 LUT / 滤镜 / 转场)"]
     U2 --> C
-    C --> P["预览路径：直接呈现 Swapchain\n(零回读)"]
-    C --> E["导出路径：GPU RGBA->NV12 Pass\n回读 1.5 B/px 送编码器"]
+    C --> P["PreviewSink：直接呈现 Swapchain\n(零回读)"]
+    C --> E["ExportSink：GPU RGBA->NV12 Pass\n回读 1.5 B/px 送编码器"]
 ```
 
 这一形态的直接收益：
 1. **上传带宽降低 62.5%**：上传 `YUV420P`（3 张 `R8`）或 `NV12`（`R8` + `RG8`）仅 `1.5 B/px`，远低于 `RGBA8` 的 `4 B/px`。
 2. **消除 CPU 色彩转换热点**：BT.709 / BT.601 矩阵与 Limited/Full Range 展开直接在 Fragment / Compute Shader 中与采样合并完成，耗时近似归零。
 3. **导出回读同样降 62.5%**：离线导出在 GPU 端完成 `RGBA → NV12` 转换后再回读给软/硬编码器，大幅降低 PCIe / 内存带宽压力。
-4. **无 GPU 优雅降级**：保留 `platform/common/cpu_renderer` 与 `ColorConvertStage` 作为兜底，无 GPU 的 Linux 容器或 CI 环境自动走 CPU 链路，无需上层切换业务代码。
+4. **无 GPU 优雅降级**：保留 `platform/common/cpu_renderer` 与 CPU SIMD 色彩/几何内核作为兜底，无 GPU 的 Linux 容器或 CI 环境自动走 CPU 链路，无需上层切换业务代码。
 
 ### 2.2 跨 6 平台 GPU 后端技术选型对比
 
@@ -94,7 +94,7 @@ flowchart LR
 ### 3.3 分层优化路线（按投入产出比排序）
 
 1. **第一层：CPU SIMD 向量化 + 平台 DSP 数学库（最核心，覆盖全部 6 平台）**
-   - 对 `AudioMixStage` 与音频效果中的热循环（多轨乘加 `dst[i] += src[i] * gain`、淡入淡出包络、软限幅、`float32 ↔ int16` 转换）采用对齐平面布局与 SIMD 加速：
+   - 对 `AudioMixer` 与音频效果中的热循环（多轨乘加 `dst[i] += src[i] * gain`、淡入淡出包络、软限幅、`float32 ↔ int16` 转换）采用对齐平面布局与 SIMD 加速：
      - **macOS / iOS**：直接调用系统 **Accelerate / `vDSP`**（系统级硬件优化，零三方依赖）；
      - **Android / 鸿蒙 / ARM Linux**：**ARM NEON**；
      - **Windows / x86 Linux**：**SSE4 / AVX2**。

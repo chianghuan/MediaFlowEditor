@@ -139,7 +139,7 @@ TEST(Win32VulkanSurface, PresentsNativeTextureViaSwapchainAndCleansUpSafely) {
   ASSERT_TRUE(surface.present(mediaflow::core::VideoToken{}, rendered.value().frame).ok());
   EXPECT_EQ(surface.presented(), std::uint64_t{1});
 
-  surface.on_flow_destroy();
+  surface.on_pipeline_destroy();
   surface.close();
   EXPECT_EQ(surface.run_message_loop(), 0);
 }

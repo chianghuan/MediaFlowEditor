@@ -3,11 +3,11 @@
 
 #pragma once
 
-// 音频图契约：AudioRequest / AudioResult 与时间线样本区间解析。
+// 音频管线契约：AudioRequest / AudioResult 与时间线样本区间解析。
 //
 // 约束：
-// - 复用 TokenContext（epoch / speed / cancel / clock）与 BasicStage / BasicFlow 骨架；
-// - 音频图内部样本统一 planar float32（第 c 声道在偏移 c * frames）；
+// - 复用 TokenContext（epoch / speed / cancel / clock）与 core::run_on() 执行治理；
+// - 音频管线内部样本统一 planar float32（第 c 声道在偏移 c * frames）；
 // - 设备回调边界与离线导出边界才转换为 interleaved float32。
 
 #include <algorithm>
@@ -19,7 +19,7 @@
 #include <vector>
 
 #include "mediaflow/core/runtime/request.hpp"
-#include "mediaflow/core/runtime/stage_result.hpp"
+#include "mediaflow/core/runtime/exec_result.hpp"
 #include "mediaflow/core/timeline/timeline.hpp"
 
 namespace mediaflow::core {
@@ -144,39 +144,39 @@ struct AudioRequest {
 };
 
 struct AudioResult {
-  StageStatus status = StageStatus::ok;
+  ExecStatus status = ExecStatus::ok;
   AudioBlock samples;
   SampleRange range;
-  StageError error = StageError::none;
+  ExecError error = ExecError::none;
 
-  bool ok() const noexcept { return status == StageStatus::ok; }
+  bool ok() const noexcept { return status == ExecStatus::ok; }
 
   static AudioResult success(AudioBlock block, SampleRange sample_range = {}) {
-    return AudioResult{StageStatus::ok, std::move(block), sample_range, StageError::none};
+    return AudioResult{ExecStatus::ok, std::move(block), sample_range, ExecError::none};
   }
 
   static AudioResult missing() noexcept {
-    return AudioResult{StageStatus::missing, AudioBlock{}, SampleRange{}, StageError::none};
+    return AudioResult{ExecStatus::missing, AudioBlock{}, SampleRange{}, ExecError::none};
   }
 
   static AudioResult no_material() noexcept {
-    return AudioResult{StageStatus::no_material, AudioBlock{}, SampleRange{}, StageError::none};
+    return AudioResult{ExecStatus::no_material, AudioBlock{}, SampleRange{}, ExecError::none};
   }
 
   static AudioResult end_of_stream() noexcept {
-    return AudioResult{StageStatus::end_of_stream, AudioBlock{}, SampleRange{}, StageError::none};
+    return AudioResult{ExecStatus::end_of_stream, AudioBlock{}, SampleRange{}, ExecError::none};
   }
 
   static AudioResult skipped() noexcept {
-    return AudioResult{StageStatus::skipped, AudioBlock{}, SampleRange{}, StageError::none};
+    return AudioResult{ExecStatus::skipped, AudioBlock{}, SampleRange{}, ExecError::none};
   }
 
   static AudioResult cancelled() noexcept {
-    return AudioResult{StageStatus::cancelled, AudioBlock{}, SampleRange{}, StageError::none};
+    return AudioResult{ExecStatus::cancelled, AudioBlock{}, SampleRange{}, ExecError::none};
   }
 
-  static AudioResult failed(StageError err) noexcept {
-    return AudioResult{StageStatus::failed, AudioBlock{}, SampleRange{}, err};
+  static AudioResult failed(ExecError err) noexcept {
+    return AudioResult{ExecStatus::failed, AudioBlock{}, SampleRange{}, err};
   }
 };
 

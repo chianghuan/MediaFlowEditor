@@ -14,8 +14,9 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/executor/inline_executor.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/video_flow.hpp"
+#include "mediaflow/core/runtime/run_on.hpp"
 #include "mediaflow/core/runtime/token_pump.hpp"
+#include "mediaflow/core/runtime/video_result.hpp"
 #include "mediaflow/core/timeline/frame_table.hpp"
 #include "support/test_framework.hpp"
 
@@ -23,34 +24,25 @@ namespace {
 
 using mediaflow::core::byte_buffer_traits;
 using mediaflow::core::CancelView;
-using mediaflow::core::ClipRequest;
 using mediaflow::core::Executor;
 using mediaflow::core::FixedIntervalClock;
-using mediaflow::core::VideoFlowBuilder;
-using mediaflow::core::VideoFlowBuildResult;
-using mediaflow::core::FlowError;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::InlineExecutor;
-using mediaflow::core::LayerSample;
 using mediaflow::core::OutputKind;
-using mediaflow::core::TokenContext;
-using mediaflow::core::VideoStage;
-using mediaflow::core::VideoResult;
-using mediaflow::core::StageStatus;
+using mediaflow::core::ExecStatus;
 using mediaflow::core::Task;
-using mediaflow::core::VideoToken;
 using mediaflow::core::TokenAdmission;
+using mediaflow::core::TokenContext;
 using mediaflow::core::TokenId;
 using mediaflow::core::TokenPump;
 using mediaflow::core::TokenPumpConfig;
 using mediaflow::core::TrackId;
+using mediaflow::core::VideoResult;
+using mediaflow::core::VideoToken;
 
 template <class T>
 concept HasFrameMember = requires(const T& value) { value.frame; };
-
-template <class T>
-concept HasSamplesMember = requires(const T& value) { value.samples; };
 
 template <class T>
 concept HasTimelineTsMember = requires(const T& value) { value.timeline_ts; };
@@ -61,38 +53,28 @@ concept HasClipsMember = requires(const T& value) { value.clips; };
 template <class T>
 concept HasVideoRequestMembers = requires(const T& value) {
   value.timeline_ts;
-  value.active_tracks;
-  value.clip_plan;
-  value.clips;
   value.scrub;
+  value.keyframe_only;
 };
 
 static_assert(std::same_as<decltype(VideoToken::context), TokenContext>);
 static_assert(std::same_as<decltype(VideoResult::frame), FrameRef>);
-static_assert(std::same_as<decltype(VideoResult::samples), std::vector<LayerSample>>);
-static_assert(!HasFrameMember<TokenContext> && !HasSamplesMember<TokenContext>);
-static_assert(!HasFrameMember<VideoToken> && !HasSamplesMember<VideoToken>);
-static_assert(HasFrameMember<VideoResult> && HasSamplesMember<VideoResult>);
+static_assert(!HasFrameMember<TokenContext>);
+static_assert(!HasFrameMember<VideoToken>);
+static_assert(HasFrameMember<VideoResult>);
 static_assert(HasVideoRequestMembers<VideoToken>);
-static_assert(!HasTimelineTsMember<TokenContext> && !HasClipsMember<TokenContext>);
+static_assert(!HasTimelineTsMember<TokenContext> && !HasClipsMember<TokenContext> &&
+              !HasClipsMember<VideoToken>);
 
-// 每次执行取一个池化帧，用于验证在途帧数受槽位容量约束。
-class FrameSourceStage final : public VideoStage {
- public:
-  FrameSourceStage(std::string_view name, Executor& executor, FrameBufferPool& pool, int value)
-      : VideoStage(name, executor), pool_(pool), value_(value) {}
-
- protected:
-  Task<VideoResult> on_execute(const VideoToken&) override {
-    auto handle = pool_.acquire();
-    *handle.as<int>() = value_;
-    co_return VideoResult::success(FrameRef(std::move(handle)));
-  }
-
- private:
-  FrameBufferPool& pool_;
-  int value_;
-};
+Task<VideoResult> acquire_pooled_frame(Executor& executor, const VideoToken& token,
+                                       FrameBufferPool& pool, int value) {
+  return mediaflow::core::run_on<VideoResult>(
+      executor, token, "source", nullptr, [&pool, value]() -> Task<VideoResult> {
+        auto handle = pool.acquire();
+        *handle.as<int>() = value;
+        co_return VideoResult::success(FrameRef(std::move(handle)));
+      });
+}
 
 }  // namespace
 
@@ -110,14 +92,8 @@ TEST(VideoToken, SeparatesSharedContextFromVideoPayload) {
   request.context.cancel = CancelView(&current, &floor);
 
   request.timeline_ts = std::chrono::milliseconds(120);
-  request.active_tracks = {2};
-  request.clip_plan = true;
-  ClipRequest clip;
-  clip.track = 2;
-  clip.clip_id = 19;
-  clip.source_ts = std::chrono::milliseconds(80);
-  request.clips = {clip};
   request.scrub.active = true;
+  request.keyframe_only = true;
 
   EXPECT_EQ(request.context.id, TokenId{17});
   EXPECT_EQ(request.context.epoch, std::uint64_t{7});
@@ -129,13 +105,8 @@ TEST(VideoToken, SeparatesSharedContextFromVideoPayload) {
   EXPECT_TRUE(request.stale());
 
   EXPECT_EQ(request.timeline_ts, std::chrono::milliseconds(120));
-  EXPECT_EQ(request.active_tracks, (std::vector<TrackId>{2}));
-  EXPECT_TRUE(request.clip_plan);
-  ASSERT_EQ(request.clips.size(), static_cast<std::size_t>(1));
-  EXPECT_EQ(request.clips[0].track, TrackId{2});
-  EXPECT_EQ(request.clips[0].clip_id, std::uint64_t{19});
-  EXPECT_EQ(request.clips[0].source_ts, std::chrono::milliseconds(80));
   EXPECT_TRUE(request.scrub.active);
+  EXPECT_TRUE(request.keyframe_only);
 
   request.context.epoch = 8;
   EXPECT_FALSE(request.cancelled());
@@ -156,7 +127,6 @@ TEST(TokenPump, WarmupPreRollsCapacityMinusOne) {
   TokenPumpConfig config;
   config.epoch = 7;
   config.speed = 1.5;
-  config.active_tracks = {0, 2};
 
   EXPECT_EQ(pump.start(config), static_cast<std::size_t>(2));
   EXPECT_TRUE(pump.running());
@@ -171,7 +141,6 @@ TEST(TokenPump, WarmupPreRollsCapacityMinusOne) {
   EXPECT_EQ(tokens[1].timeline_ts, std::chrono::milliseconds(40));
   EXPECT_EQ(tokens[1].context.epoch, std::uint64_t{7});
   EXPECT_NEAR(tokens[1].context.speed, 1.5, 1e-9);
-  EXPECT_EQ(tokens[1].active_tracks, (std::vector<TrackId>{0, 2}));
 
   // warmup 不等待完成；重复 start 不再发放。
   EXPECT_EQ(pump.start(config), static_cast<std::size_t>(0));
@@ -427,12 +396,6 @@ TEST(FixedIntervalClock, BoundarySelectsNewFrame) {
 TEST(TokenPump, InFlightFramesBoundedBySlotCapacity) {
   InlineExecutor executor;
   FrameBufferPool pool(byte_buffer_traits(sizeof(int)), 8);
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<FrameSourceStage>("source", executor, pool, 1);
-  EXPECT_EQ(builder.set_output(source), FlowError::none);
-  VideoFlowBuildResult built = builder.build();
-  EXPECT_TRUE(built.ok());
-  mediaflow::core::VideoFlow flow = std::move(built.flow);
 
   TokenAdmission admission(3);
   FixedIntervalClock clock(25);
@@ -441,8 +404,9 @@ TEST(TokenPump, InFlightFramesBoundedBySlotCapacity) {
   std::vector<TokenAdmission::Slot> slots;
   std::size_t peak_live = 0;
   TokenPump pump(admission, clock, [&](VideoToken token, TokenAdmission::Slot slot) {
-    const VideoResult result = mediaflow::core::sync_wait(flow.execute(token));
-    EXPECT_EQ(result.status, StageStatus::ok);
+    const VideoResult result =
+        mediaflow::core::sync_wait(acquire_pooled_frame(executor, token, pool, 1));
+    EXPECT_EQ(result.status, ExecStatus::ok);
     frames.push_back(result.frame);
     slots.push_back(std::move(slot));
     peak_live = std::max(peak_live, pool.live_count());

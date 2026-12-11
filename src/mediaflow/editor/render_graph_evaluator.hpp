@@ -69,7 +69,7 @@ class RenderGraphEvaluator final : public core::IRenderNodeEvaluator {
   void prewarm_dry_run(const core::SequenceSpec& spec, core::Timestamp playhead, int direction = 1,
                        bool keyframe_scrub_mode = false, bool include_now_clips = false);
 
-  // ---- FlowEpochBarrier / 播放控制面协同 --------------------------------
+  // ---- EpochBarrier / 播放控制面协同 ------------------------------------
   void abort_in_flight(bool permanent = false) noexcept;
   void quiesce(std::uint64_t epoch, std::chrono::nanoseconds target);
   core::Status position_sources(const PlayerContent& content, std::uint64_t epoch,

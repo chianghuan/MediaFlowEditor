@@ -232,7 +232,7 @@ bool length_prefixed_to_annexb(std::uint8_t* data, std::size_t size) noexcept {
 
 }  // namespace
 
-class MuxStage::Impl {
+class Muxer::Impl {
  public:
   explicit Impl(core::TokenTracer tracer) : tracer_(std::move(tracer)) {}
   ~Impl() { close(); }
@@ -283,7 +283,7 @@ class MuxStage::Impl {
   bool fast_start_ = false;
 };
 
-core::Status MuxStage::Impl::configure_video(AVStream* stream,
+core::Status Muxer::Impl::configure_video(AVStream* stream,
                                              const hal::VideoStreamParams& parameters) {
   AVCodecParameters* codecpar = stream->codecpar;
   codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -308,7 +308,7 @@ core::Status MuxStage::Impl::configure_video(AVStream* stream,
   return {};
 }
 
-core::Status MuxStage::Impl::configure_audio(AVStream* stream,
+core::Status Muxer::Impl::configure_audio(AVStream* stream,
                                              const hal::AudioStreamParams& parameters) {
   AVCodecParameters* codecpar = stream->codecpar;
   codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
@@ -353,7 +353,7 @@ core::Status MuxStage::Impl::configure_audio(AVStream* stream,
   return {};
 }
 
-core::Status MuxStage::Impl::open(const std::string& path, std::string_view format,
+core::Status Muxer::Impl::open(const std::string& path, std::string_view format,
                                   std::span<const hal::StreamParams> streams,
                                   const hal::MuxOptions& mux_options) {
   if (format_ != nullptr) {
@@ -438,7 +438,7 @@ core::Status MuxStage::Impl::open(const std::string& path, std::string_view form
   return {};
 }
 
-core::Status MuxStage::Impl::write_header() {
+core::Status Muxer::Impl::write_header() {
   if (format_ == nullptr) {
     return core::ErrorCode::not_ready;
   }
@@ -460,7 +460,7 @@ core::Status MuxStage::Impl::write_header() {
   return {};
 }
 
-void MuxStage::Impl::refresh_durations() noexcept {
+void Muxer::Impl::refresh_durations() noexcept {
   for (std::size_t i = 0; i < streams_.size(); ++i) {
     const AVStream* stream = format_->streams[i];
     StreamState& state = streams_[i];
@@ -472,7 +472,7 @@ void MuxStage::Impl::refresh_durations() noexcept {
   }
 }
 
-core::Status MuxStage::Impl::submit_packet(const EncodedPacket& packet) {
+core::Status Muxer::Impl::submit_packet(const EncodedPacket& packet) {
   if (format_ == nullptr || !header_written_) {
     // 规范要求：未写文件头就写包返回容器写入失败，且不产生部分输出。
     return core::ErrorCode::container_write_failed;
@@ -546,7 +546,7 @@ core::Status MuxStage::Impl::submit_packet(const EncodedPacket& packet) {
   return {};
 }
 
-core::Status MuxStage::Impl::write_trailer() {
+core::Status Muxer::Impl::write_trailer() {
   if (format_ == nullptr || !header_written_) {
     return core::ErrorCode::not_ready;
   }
@@ -565,7 +565,7 @@ core::Status MuxStage::Impl::write_trailer() {
   return {};
 }
 
-void MuxStage::Impl::close() noexcept {
+void Muxer::Impl::close() noexcept {
   if (format_ != nullptr) {
     if (format_->pb != nullptr) {
       avio_closep(&format_->pb);
@@ -581,31 +581,31 @@ void MuxStage::Impl::close() noexcept {
   fast_start_ = false;
 }
 
-MuxStage::MuxStage(core::TokenTracer tracer)
+Muxer::Muxer(core::TokenTracer tracer)
     : impl_(std::make_unique<Impl>(std::move(tracer))) {}
 
-MuxStage::~MuxStage() = default;
+Muxer::~Muxer() = default;
 
-core::Status MuxStage::open(const std::string& path, std::string_view format,
+core::Status Muxer::open(const std::string& path, std::string_view format,
                             std::span<const hal::StreamParams> streams,
                             const hal::MuxOptions& options) {
   return impl_->open(path, format, streams, options);
 }
 
-core::Status MuxStage::write_header() { return impl_->write_header(); }
+core::Status Muxer::write_header() { return impl_->write_header(); }
 
-core::Status MuxStage::submit_packet(const EncodedPacket& packet) {
+core::Status Muxer::submit_packet(const EncodedPacket& packet) {
   return impl_->submit_packet(packet);
 }
 
-core::Status MuxStage::write_trailer() { return impl_->write_trailer(); }
+core::Status Muxer::write_trailer() { return impl_->write_trailer(); }
 
-void MuxStage::close() noexcept { impl_->close(); }
+void Muxer::close() noexcept { impl_->close(); }
 
-bool MuxStage::opened() const noexcept { return impl_->opened(); }
+bool Muxer::opened() const noexcept { return impl_->opened(); }
 
-bool MuxStage::header_written() const noexcept { return impl_->header_written(); }
+bool Muxer::header_written() const noexcept { return impl_->header_written(); }
 
-bool MuxStage::trailer_written() const noexcept { return impl_->trailer_written(); }
+bool Muxer::trailer_written() const noexcept { return impl_->trailer_written(); }
 
 }  // namespace mediaflow::ffmpeg

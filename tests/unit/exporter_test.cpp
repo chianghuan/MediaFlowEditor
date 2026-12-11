@@ -77,7 +77,7 @@ class SimpleSurface final : public VideoSurface {
   }
   SurfaceInfo info() const override { return SurfaceInfo{320, 180}; }
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-  void on_flow_destroy() noexcept override {
+  void on_pipeline_destroy() noexcept override {
     renderer_.release_resources();
     destroyed_.fetch_add(1, std::memory_order_relaxed);
   }

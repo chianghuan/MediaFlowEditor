@@ -24,7 +24,7 @@
 #include "mediaflow/core/executor/executor.hpp"
 #include "mediaflow/core/runtime/frame_ref.hpp"
 #include "mediaflow/core/runtime/render_plan.hpp"
-#include "mediaflow/core/runtime/stage_result.hpp"
+#include "mediaflow/core/runtime/exec_result.hpp"
 #include "mediaflow/core/runtime/video_result.hpp"
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/core/trace/metrics.hpp"
@@ -33,45 +33,45 @@ namespace mediaflow::core {
 
 // 单个 RenderNode 的多端口输出载荷。
 struct NodeOutputs {
-  StageStatus status = StageStatus::missing;
-  StageError error = StageError::none;
+  ExecStatus status = ExecStatus::missing;
+  ExecError error = ExecError::none;
   // ports[port] 为第 port 个输出口的帧载荷（支持 output_count >= 1）。
   std::vector<FrameRef> ports;
 
   static NodeOutputs single(FrameRef frame) {
     NodeOutputs out;
-    out.status = StageStatus::ok;
+    out.status = ExecStatus::ok;
     out.ports.push_back(std::move(frame));
     return out;
   }
 
   static NodeOutputs multi(std::vector<FrameRef> frames) {
     NodeOutputs out;
-    out.status = StageStatus::ok;
+    out.status = ExecStatus::ok;
     out.ports = std::move(frames);
     return out;
   }
 
-  static NodeOutputs status_only(StageStatus st, StageError err = StageError::none) {
+  static NodeOutputs status_only(ExecStatus st, ExecError err = ExecError::none) {
     NodeOutputs out;
     out.status = st;
     out.error = err;
     return out;
   }
 
-  static NodeOutputs cancelled() { return status_only(StageStatus::cancelled); }
-  static NodeOutputs skipped() { return status_only(StageStatus::skipped); }
-  static NodeOutputs missing() { return status_only(StageStatus::missing); }
-  static NodeOutputs no_material() { return status_only(StageStatus::no_material); }
-  static NodeOutputs failed(StageError err = StageError::execution_failed) {
-    return status_only(StageStatus::failed, err);
+  static NodeOutputs cancelled() { return status_only(ExecStatus::cancelled); }
+  static NodeOutputs skipped() { return status_only(ExecStatus::skipped); }
+  static NodeOutputs missing() { return status_only(ExecStatus::missing); }
+  static NodeOutputs no_material() { return status_only(ExecStatus::no_material); }
+  static NodeOutputs failed(ExecError err = ExecError::execution_failed) {
+    return status_only(ExecStatus::failed, err);
   }
 };
 
 // 节点输入项：由 FrameGraphExecutor 按 RenderNode::inputs 拉齐后按序传入算子。
 struct EvaluatedInput {
-  StageStatus status = StageStatus::missing;
-  StageError error = StageError::none;
+  ExecStatus status = ExecStatus::missing;
+  ExecError error = ExecError::none;
   FrameRef frame;
 };
 

@@ -10,9 +10,9 @@
 // 排他耗时不在阶段内累计，而由采集端用 wall - upstream 计算。
 //
 // 语义：
-//   wall      Stage::execute 中 on_execute 的总耗时，包含本阶段等待上游的时间
-//   upstream  execute_input 中等待某个上游返回的时间，归属「等待方」阶段
-//   排他耗时 = wall - Σ upstream（多输入阶段按 token 求和后相减）
+//   wall      执行单元在 run_on 内的总耗时，包含本节点等待上游的时间
+//   upstream  等待上游返回的时间，归属「等待方」节点
+//   排他耗时 = wall - Σ upstream（多输入节点按 token 求和后相减）
 
 #include <chrono>
 #include <cstdint>
@@ -24,15 +24,15 @@ namespace mediaflow::core {
 
 enum class WaitPhase {
   admit,     // 等待准入槽位（当前泵采用丢帧背压，暂无等待路径）
-  upstream,  // 等待上游阶段返回
-  wall,      // 本阶段 on_execute 总耗时，含上游等待
+  upstream,  // 等待上游节点返回
+  wall,      // 本节点执行总耗时，含上游等待
   present,   // 等待上屏或提交
 };
 
 struct PhaseSample {
   WaitPhase phase = WaitPhase::wall;
-  // 阶段名指向 Stage 内部字符串，生命周期与 Flow 一致；采样端不得长期持有。
-  std::string_view stage;
+  // 节点名指向调用方持久字符串或字面量；采样端不得长期持有。
+  std::string_view node;
   TokenId token_id = 0;
   std::uint64_t epoch = 0;
   std::chrono::nanoseconds duration{0};
@@ -55,7 +55,7 @@ class Metrics {
 
   bool enabled() const noexcept { return sink_ != nullptr; }
 
-  void phase(WaitPhase phase, std::string_view stage, const TokenContext& context,
+  void phase(WaitPhase phase, std::string_view node, const TokenContext& context,
              std::chrono::nanoseconds duration) const;
 
   Clock::time_point now() const noexcept { return now_(); }
@@ -73,7 +73,7 @@ class PhaseTimer {
   std::chrono::nanoseconds elapsed() const noexcept;
 
   // 记录到 sinks；未启用时是空操作。
-  void record(WaitPhase phase, std::string_view stage, const TokenContext& context) const;
+  void record(WaitPhase phase, std::string_view node, const TokenContext& context) const;
 
  private:
   const Metrics* metrics_ = nullptr;

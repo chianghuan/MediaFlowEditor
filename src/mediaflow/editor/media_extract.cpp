@@ -277,7 +277,7 @@ Status extract_audio(std::string_view media_path, std::string_view output_path,
   std::uint64_t wav_data_bytes = 0;
 
   std::unique_ptr<ffmpeg::AudioEncoder> aac_encoder;
-  std::unique_ptr<ffmpeg::MuxStage> muxer;
+  std::unique_ptr<ffmpeg::Muxer> muxer;
   std::vector<float> aac_pending;
   constexpr std::size_t kAacFrameSamples = 1024;
 
@@ -297,7 +297,7 @@ Status extract_audio(std::string_view media_path, std::string_view output_path,
     hal::StreamParams sp;
     sp.kind = hal::StreamKind::audio;
     sp.audio = params.value();
-    muxer = std::make_unique<ffmpeg::MuxStage>();
+    muxer = std::make_unique<ffmpeg::Muxer>();
     hal::MuxOptions mux_opts;
     mux_opts.fast_start = true;
     if (const Status st = muxer->open(core::path_to_utf8(staged_path), "m4a",

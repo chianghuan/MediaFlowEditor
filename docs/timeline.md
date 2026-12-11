@@ -1,6 +1,6 @@
 # MediaFlow Timeline：时间线、时间映射与帧选择
 
-本文说明时间线模型、时间映射（`warp` / `unwarp`）、活动片段查询，以及帧索引 `FrameIndex` 与选帧游标 `FrameCursor`。图结构与编译见 [flow.md](flow.md)，阶段接口见 [stage.md](stage.md)。
+本文说明时间线模型、时间映射（`warp` / `unwarp`）、活动片段查询，以及帧索引 `FrameIndex` 与选帧游标 `FrameCursor`。视频每帧微 DAG 架构见 [render_plan_architecture.md](render_plan_architecture.md)，音视频双管线协同见 [audio_video_pipeline.md](audio_video_pipeline.md)。
 
 源码：
 
@@ -263,7 +263,7 @@ flowchart TD
 ```mermaid
 sequenceDiagram
   participant P as TokenPump
-  participant S as Source Stage
+  participant S as ClipDecoder
   participant TL as Timeline
   participant FC as FrameCursor
   P->>S: token(timeline_ts, epoch, speed, ...)
@@ -271,12 +271,12 @@ sequenceDiagram
   TL->>TL: warp(clip, timeline_ts)
   TL-->>S: ActiveClip 0..2（含 source_ts）
   alt 无活动片段
-    S-->>P: StageResult::missing()
+    S-->>P: VideoResult::missing()
   else 有活动片段
     S->>FC: select(source_ts, reverse)
     alt hit
       FC-->>S: hit
-      S-->>P: StageResult::success(frame)
+      S-->>P: VideoResult::success(frame)
     else needs_decode
       FC-->>S: needs_decode
       S->>S: 解码下一帧
@@ -287,18 +287,18 @@ sequenceDiagram
       S->>S: 建表或 seek 到目标之前
     else absent
       FC-->>S: absent
-      S-->>P: StageResult::missing()
+      S-->>P: VideoResult::missing()
     end
   end
 ```
 
 职责边界：
 
-- `TokenPump` 负责按 `TokenAdmission` 空槽背压发放 `VideoToken`（帧时间戳由 `FixedIntervalClock` 按 `t(n) = floor(n * den * 1e9 / num)` 独立取整计算，可选经 `clip_resolver` 预解析 `ClipRequest`）；消费端呈现节律由 `PreviewSinkStage` 对齐 `IMediaClock`（`PlaybackClock`）控制。
+- `TokenPump` 负责按 `TokenAdmission` 空槽背压发放 `VideoToken`（帧时间戳由 `FixedIntervalClock` 按 `t(n) = floor(n * den * 1e9 / num)` 独立取整计算）；消费端呈现节律由 `PreviewSink` 对齐 `IMediaClock`（`PlaybackClock`）控制。
 - `Timeline` 不产生 token，也不关心播放、导出、epoch 或槽位；所有函数都是同步纯计算（`add_clip` 除外）。
-- `FlowCompiler` 只读取 `Timeline::clips()` 的 `track` 集合来编译拓扑，不使用时间映射。
+- `CachedRenderPlanBuilder` 每帧查询 `Timeline` 生成纯数据 `RenderPlan`（内含各活动片段的 `source_ts`），并由 `FrameGraphExecutor` 驱动求值。
 - 音频侧同样使用 `warp` 换算源样本区间 `[warp(t0), warp(t1))`，不得另建一套变速/倒放映射。
-- 取消、deadline 与槽位归还在 Source/下游阶段处理；本层不感知取消。
+- 取消、deadline 与槽位归还在解码与下游节点处理；本层不感知取消。
 
 ## 7. 设计考量与意图
 

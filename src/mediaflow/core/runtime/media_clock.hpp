@@ -6,9 +6,9 @@
 // 播放主时钟抽象（IMediaClock）与墙钟实现（WallMediaClock）。
 //
 // 设计定位：
-// - 为生产端追帧、流水线后半段过期早停、PreviewSinkStage 节律呈现提供统一只读时间基准。
+// - 为生产端追帧、流水线后半段过期早停、PreviewSink 节律呈现提供统一只读时间基准。
 // - 当前纯视频阶段由 WallMediaClock（基于单调墙钟锚点反演）驱动；
-// - 未来接入 AudioFlow 时，可在同一接口下替换为基于音频输出硬件采样数的 AudioMasterClock，
+// - 接入 AudioPipeline 时，可在同一接口下替换为基于音频输出硬件采样数的 AudioMediaClock，
 //   视频侧流水线与呈现逻辑无需修改。
 
 #include <chrono>

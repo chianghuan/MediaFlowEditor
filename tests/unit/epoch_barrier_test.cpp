@@ -20,7 +20,7 @@ namespace core = mediaflow::core;
 namespace editor = mediaflow::editor;
 
 // 控制线程阶段里带停顿的参与者：模拟图与音频预渲染的本地收束。
-class SlowParticipant final : public editor::FlowEpochParticipant {
+class SlowParticipant final : public editor::EpochParticipant {
  public:
   SlowParticipant(std::function<void(std::uint64_t)> publish, std::chrono::milliseconds delay)
       : publish_(std::move(publish)), delay_(delay) {}
@@ -43,7 +43,7 @@ class SlowParticipant final : public editor::FlowEpochParticipant {
   std::chrono::milliseconds delay_;
 };
 
-class RecordingParticipant final : public editor::FlowEpochParticipant {
+class RecordingParticipant final : public editor::EpochParticipant {
  public:
   RecordingParticipant(std::string name, std::vector<std::string>& log) : name_(std::move(name)), log_(log) {}
 
@@ -76,11 +76,11 @@ class RecordingParticipant final : public editor::FlowEpochParticipant {
 
 }  // namespace
 
-TEST(FlowEpochBarrier, RunsPhasesInFixedOrderAcrossParticipants) {
+TEST(EpochBarrier, RunsPhasesInFixedOrderAcrossParticipants) {
   std::vector<std::string> log;
   RecordingParticipant first("a", log);
   RecordingParticipant second("b", log);
-  editor::FlowEpochBarrier barrier;
+  editor::EpochBarrier barrier;
   barrier.add_participant(&first);
   barrier.add_participant(&second);
   barrier.set_source_positioner([&log](std::uint64_t epoch, std::chrono::nanoseconds target) {
@@ -105,10 +105,10 @@ TEST(FlowEpochBarrier, RunsPhasesInFixedOrderAcrossParticipants) {
   }
 }
 
-TEST(FlowEpochBarrier, RejectsReentrantRunWithoutTouchingPhases) {
+TEST(EpochBarrier, RejectsReentrantRunWithoutTouchingPhases) {
   std::vector<std::string> log;
   RecordingParticipant participant("a", log);
-  editor::FlowEpochBarrier barrier;
+  editor::EpochBarrier barrier;
   barrier.add_participant(&participant);
   barrier.set_source_positioner([](std::uint64_t, std::chrono::nanoseconds) {
     return core::Status{};
@@ -131,10 +131,10 @@ TEST(FlowEpochBarrier, RejectsReentrantRunWithoutTouchingPhases) {
   EXPECT_EQ(log.size(), 3u);
 }
 
-TEST(FlowEpochBarrier, AbortsOnPositionerFailureWithoutResettingOrResuming) {
+TEST(EpochBarrier, AbortsOnPositionerFailureWithoutResettingOrResuming) {
   std::vector<std::string> log;
   RecordingParticipant participant("a", log);
-  editor::FlowEpochBarrier barrier;
+  editor::EpochBarrier barrier;
   barrier.add_participant(&participant);
   barrier.set_source_positioner(
       [](std::uint64_t, std::chrono::nanoseconds) { return core::Status{core::ErrorCode::container_seek_failed}; });
@@ -149,12 +149,12 @@ TEST(FlowEpochBarrier, AbortsOnPositionerFailureWithoutResettingOrResuming) {
   EXPECT_EQ(log[0], "a:quiesce:2:50000000");
 }
 
-TEST(FlowEpochBarrier, AbortsOnResetFailureWithoutResuming) {
+TEST(EpochBarrier, AbortsOnResetFailureWithoutResuming) {
   std::vector<std::string> log;
   RecordingParticipant first("a", log);
   RecordingParticipant second("b", log);
   second.fail_reset = true;
-  editor::FlowEpochBarrier barrier;
+  editor::EpochBarrier barrier;
   barrier.add_participant(&first);
   barrier.add_participant(&second);
   barrier.set_source_positioner([](std::uint64_t, std::chrono::nanoseconds) {
@@ -170,10 +170,10 @@ TEST(FlowEpochBarrier, AbortsOnResetFailureWithoutResuming) {
   EXPECT_FALSE(barrier.running());
 }
 
-TEST(FlowEpochBarrier, RequiresSourcePositioner) {
+TEST(EpochBarrier, RequiresSourcePositioner) {
   std::vector<std::string> log;
   RecordingParticipant participant("a", log);
-  editor::FlowEpochBarrier barrier;
+  editor::EpochBarrier barrier;
   barrier.add_participant(&participant);
 
   const core::Status status = barrier.run(1, std::chrono::nanoseconds::zero());
@@ -182,7 +182,7 @@ TEST(FlowEpochBarrier, RequiresSourcePositioner) {
   EXPECT_EQ(barrier.stats().failures, 1u);
 }
 
-TEST(FlowEpochBarrier, RealtimeCallbackOnlyReadsEpochAndFillsSilence) {
+TEST(EpochBarrier, RealtimeCallbackOnlyReadsEpochAndFillsSilence) {
   std::atomic<std::uint64_t> epoch{1};
   std::atomic<bool> stop{false};
   std::atomic<std::size_t> pulls{0};
@@ -220,7 +220,7 @@ TEST(FlowEpochBarrier, RealtimeCallbackOnlyReadsEpochAndFillsSilence) {
     }
   });
 
-  editor::FlowEpochBarrier barrier;
+  editor::EpochBarrier barrier;
   SlowParticipant participant(
       [&epoch](std::uint64_t value) { epoch.store(value, std::memory_order_release); },
       std::chrono::milliseconds(40));

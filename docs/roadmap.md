@@ -73,7 +73,7 @@ flowchart LR
 - [ ] **GPU 渲染基础设施（详见 [docs/platform_acceleration.md](platform_acceleration.md)）**：
   - `DedicatedThreadExecutor` 固定渲染线程亲和；
   - 跨平台 GPU Backend（YUV 平面直传 `R8`/`RG8`、GPU 色转与多轨合成、导出端 GPU `RGBA→NV12` 回读、无 GPU 环境自动回落 CPU）。
-- [ ] **独立 Effect 组件（替换 `CompositorStage`）**：
+- [ ] **独立 Effect 组件（挂入 `RenderGraphEvaluator`）**：
   - 宿主注入 `IGpuContext` 原生句柄（同流水线强共享 Context，跨 `clone()` 独立，兼容 `retarget` 原位复用）；
   - 统一输入契约：**声明式特效描述模型 JSON**（版本号增量更新）+ **`pts`** + **当前时刻全部轨道画面 `GpuTexture` 输入**；
   - 支持基础混合模式（Blend Mode）、蒙版（Mask）、3D LUT（`.cube`）、滤镜、转场（Transitions）、贴纸与多 Pass Shader 节点图。

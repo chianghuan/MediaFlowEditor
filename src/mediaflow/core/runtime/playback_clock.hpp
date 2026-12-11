@@ -6,7 +6,7 @@
 // 统一自适应播放主时钟（PlaybackClock）：组合 WallMediaClock 与 AudioMediaClock。
 //
 // 设计目标（ISSUE-04 AV Sync）：
-// 1. 同一主时钟同时服务视频 PreviewSinkStage 节律呈现、后半段过期早停、驱动线程
+// 1. 同一主时钟同时服务视频 PreviewSink 节律呈现、后半段过期早停、驱动线程
 //    追帧 skip_to / 自然结束判定与 UI 播头快照，彻底消除视频/控制面双时钟分裂；
 // 2. 自动无锁接管与降级：
 //    - 无音频设备/无音轨：始终运行在 Wall 模式；

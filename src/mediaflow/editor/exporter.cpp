@@ -151,7 +151,7 @@ core::Task<void> run_export_video_token(std::shared_ptr<PlayerGraph> graph,
   slot.release();
   {
     std::lock_guard<std::mutex> lock(signal->mutex);
-    if (result.status == core::StageStatus::failed && !signal->failed) {
+    if (result.status == core::ExecStatus::failed && !signal->failed) {
       signal->failed = true;
       signal->failure_status = core::ErrorCode::encode_failed;
     }
@@ -603,12 +603,12 @@ class MediaFlowExporter::Impl {
         const std::int64_t count = std::min<std::int64_t>(kAudioBlockFrames, end_sample - cur_sample);
         core::AudioRequest req = graph->audio()->make_request(
             core::SampleRange{cur_sample, count}, run_epoch, epochs_.view(), 1.0, 1.0F, false);
-        const core::AudioResult res = core::sync_wait(graph->audio()->flow().execute(req));
-        if (res.status == core::StageStatus::cancelled) {
+        const core::AudioResult res = core::sync_wait(graph->audio()->execute(req));
+        if (res.status == core::ExecStatus::cancelled) {
           wav_err = core::ErrorCode::cancelled;
           break;
         }
-        if (res.status == core::StageStatus::failed) {
+        if (res.status == core::ExecStatus::failed) {
           wav_err = core::ErrorCode::audio_encode_failed;
           break;
         }
@@ -720,7 +720,7 @@ class MediaFlowExporter::Impl {
       return;
     }
 
-    ffmpeg::MuxStage muxer;
+    ffmpeg::Muxer muxer;
     hal::MuxOptions mux_opts;
     mux_opts.interleave = true;
     mux_opts.fast_start = config.container.fast_start;
@@ -741,7 +741,7 @@ class MediaFlowExporter::Impl {
       return;
     }
 
-    // 4. 经 FlowEpochBarrier 复位复用的解码器与 Reader 到 export_in，不重建硬解会话。
+    // 4. 经 EpochBarrier 复位复用的解码器与 Reader 到 export_in，不重建硬解会话。
     if (const core::Status synced = graph->barrier().run(run_epoch, export_in); !synced.ok()) {
       muxer.close();
       std::error_code ec;
@@ -773,14 +773,14 @@ class MediaFlowExporter::Impl {
       notify_progress(init_snap);
     }
 
-    // 音频提交器（由 OfflineAudioSinkStage 回调）：交错 float32 -> AAC 编码 -> 串行写盘。
+    // 音频提交器（由 OfflineAudioSink 回调）：交错 float32 -> AAC 编码 -> 串行写盘。
     struct AudioCommitter final : public core::IAudioCommitter {
       ffmpeg::AudioEncoder& encoder;
-      ffmpeg::MuxStage& mux;
+      ffmpeg::Muxer& mux;
       std::mutex& mux_mtx;
       std::uint8_t stream_idx = 0;
 
-      AudioCommitter(ffmpeg::AudioEncoder& enc, ffmpeg::MuxStage& m, std::mutex& mtx,
+      AudioCommitter(ffmpeg::AudioEncoder& enc, ffmpeg::Muxer& m, std::mutex& mtx,
                      std::uint8_t idx)
           : encoder(enc), mux(m), mux_mtx(mtx), stream_idx(idx) {}
 
@@ -852,11 +852,11 @@ class MediaFlowExporter::Impl {
         core::AudioRequest req = graph->audio()->make_request(
             core::SampleRange{audio_next_sample, count}, run_epoch, epochs_.view(), 1.0, 1.0F,
             false);
-        const core::AudioResult res = core::sync_wait(graph->audio()->flow().execute(req));
-        if (res.status == core::StageStatus::cancelled) {
+        const core::AudioResult res = core::sync_wait(graph->audio()->execute(req));
+        if (res.status == core::ExecStatus::cancelled) {
           return core::ErrorCode::cancelled;
         }
-        if (res.status == core::StageStatus::failed) {
+        if (res.status == core::ExecStatus::failed) {
           return core::ErrorCode::audio_encode_failed;
         }
         audio_next_sample += count;
@@ -878,7 +878,7 @@ class MediaFlowExporter::Impl {
       struct VideoCommitter final : public core::IFrameCommitter {
         Impl& owner;
         ffmpeg::FFmpegSoftVideoEncoder& encoder;
-        ffmpeg::MuxStage& mux;
+        ffmpeg::Muxer& mux;
         std::mutex& mux_mtx;
         core::FrameBufferPool& resample_pool;
         std::uint32_t target_w;
@@ -891,7 +891,7 @@ class MediaFlowExporter::Impl {
         std::atomic<std::int64_t>& video_pts_ns;
         std::atomic<std::uint64_t>& committed_frames;
 
-        VideoCommitter(Impl& o, ffmpeg::FFmpegSoftVideoEncoder& enc, ffmpeg::MuxStage& m,
+        VideoCommitter(Impl& o, ffmpeg::FFmpegSoftVideoEncoder& enc, ffmpeg::Muxer& m,
                        std::mutex& mtx, core::FrameBufferPool& rp, std::uint32_t tw,
                        std::uint32_t th, FillMode fm, std::uint8_t idx,
                        std::chrono::nanoseconds in_ts, std::chrono::nanoseconds dur,
@@ -993,7 +993,7 @@ class MediaFlowExporter::Impl {
         return;
       }
 
-      // 空槽全速背压驱动：4 槽并发流水解码/合成，ExportSinkStage 按 TokenId 保序送编码器。
+      // 空槽全速背压驱动：4 槽并发流水解码/合成，ExportSink 按 TokenId 保序送编码器。
       core::TokenAdmission admission(kExportAdmissionCapacity);
       auto signal = std::make_shared<ExportTokenSignal>();
 
@@ -1030,14 +1030,6 @@ class MediaFlowExporter::Impl {
         token.context.clock = nullptr;
         token.context.late_drop_threshold = std::chrono::nanoseconds::zero();
         token.timeline_ts = export_in + export_clock.timestamp(issued);
-        token.clip_plan = true;
-        token.clips = core::resolve_clip_requests(content.timeline, token.timeline_ts);
-        for (const core::ClipRequest& req : token.clips) {
-          if (std::find(token.active_tracks.begin(), token.active_tracks.end(), req.track) ==
-              token.active_tracks.end()) {
-            token.active_tracks.push_back(req.track);
-          }
-        }
 
         core::Expected<core::TokenAdmission::Slot> acquired = admission.try_acquire(token);
         if (!acquired) {
@@ -1084,12 +1076,12 @@ class MediaFlowExporter::Impl {
         core::AudioRequest req = graph->audio()->make_request(
             core::SampleRange{audio_next_sample, count}, run_epoch, epochs_.view(), 1.0, 1.0F,
             false);
-        const core::AudioResult res = core::sync_wait(graph->audio()->flow().execute(req));
-        if (res.status == core::StageStatus::cancelled) {
+        const core::AudioResult res = core::sync_wait(graph->audio()->execute(req));
+        if (res.status == core::ExecStatus::cancelled) {
           run_error = core::ErrorCode::cancelled;
           break;
         }
-        if (res.status == core::StageStatus::failed) {
+        if (res.status == core::ExecStatus::failed) {
           run_error = core::ErrorCode::audio_encode_failed;
           break;
         }

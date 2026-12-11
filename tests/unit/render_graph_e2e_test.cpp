@@ -80,7 +80,7 @@ TEST(RenderGraphE2E, TwentyNonOverlappingTracksOnlyActivateCurrentClip) {
   tok.timeline_ts = ms(500);
   const VideoResult res =
       sync_wait(execute_render_plan(plan, tok, eval, runtime.render));
-  ASSERT_EQ(res.status, StageStatus::ok);
+  ASSERT_EQ(res.status, ExecStatus::ok);
   ASSERT_TRUE(res.frame.valid());
 
   EXPECT_EQ(eval.session_stats().total_open_decoders(), std::size_t{1});
@@ -128,7 +128,7 @@ TEST(RenderGraphE2E, SameSourceOverlapAndDiffSourceDryRunPrewarmOnRealMp4s) {
   tok1.timeline_ts = ms(2500);
   const VideoResult res1 =
       sync_wait(execute_render_plan(overlap_plan, tok1, eval, runtime.render));
-  ASSERT_EQ(res1.status, StageStatus::ok);
+  ASSERT_EQ(res1.status, ExecStatus::ok);
   ASSERT_TRUE(res1.frame.valid());
   // 同源交叠必须持有 2 个独立会话（Clip 1 和 Clip 2），绝不共享导致 seek 抖动！
   EXPECT_EQ(eval.session_stats().total_open_decoders(), std::size_t{2});
@@ -147,7 +147,7 @@ TEST(RenderGraphE2E, SameSourceOverlapAndDiffSourceDryRunPrewarmOnRealMp4s) {
   tok2.timeline_ts = ms(5500);
   const VideoResult res2 =
       sync_wait(execute_render_plan(sintel_plan, tok2, eval, runtime.render));
-  ASSERT_EQ(res2.status, StageStatus::ok);
+  ASSERT_EQ(res2.status, ExecStatus::ok);
   ASSERT_TRUE(res2.frame.valid());
   EXPECT_EQ(eval.session_stats().prewarm_hits, std::uint64_t{1});
   eval.shutdown();
@@ -189,7 +189,7 @@ TEST(RenderGraphE2E, VulkanGpuZeroReadbackOverlapTransitionAndDiffSourceSwitch) 
   tok.timeline_ts = ms(2500);
   const VideoResult res =
       sync_wait(execute_render_plan(plan, tok, eval, vk_renderer.context().executor()));
-  ASSERT_EQ(res.status, StageStatus::ok);
+  ASSERT_EQ(res.status, ExecStatus::ok);
   ASSERT_TRUE(res.frame.valid());
 
   const auto* out_tex = res.frame.as<mediaflow::hal::GpuTexture>();

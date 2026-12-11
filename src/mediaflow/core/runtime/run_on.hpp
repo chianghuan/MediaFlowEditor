@@ -3,9 +3,9 @@
 
 #pragma once
 
-// run_on：独立于图节点继承体系的协程执行治理组合子。
+// run_on：协程执行治理组合子。
 //
-// 将原本绑定在 BasicStage::execute() 中的通用基础设施抽离为自由函数：
+// 为管线各异步执行单元提供统一基础设施：
 //   1. 切线程前第 1 道硬取消门（零开销短路）；
 //   2. co_await schedule_on(executor)（已在目标执行器上时零开销直通）；
 //   3. 排队醒来后第 2 道硬取消门；
@@ -13,7 +13,7 @@
 //   5. co_await await_on(executor, fn())（内部异步飘线程后自动兜底拉回目标 strand）；
 //   6. 出站前第 3 道硬取消门（防止旧代次结果泄露）。
 //
-// 适用对象：ClipDecoder、FrameGraphExecutor、PreviewSink/ExportSink::consume、以及 BasicStage。
+// 适用对象：ClipDecoder、FrameGraphExecutor、PreviewSink/ExportSink、AudioTrackDecoder、AudioMixer、AudioSink。
 
 #include <string_view>
 #include <utility>

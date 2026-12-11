@@ -20,10 +20,10 @@
 #include "mediaflow/core/runtime/clock_source.hpp"
 #include "mediaflow/core/runtime/epoch_source.hpp"
 #include "mediaflow/core/runtime/media_clock.hpp"
-#include "mediaflow/core/runtime/preview_sink_stage.hpp"
+#include "mediaflow/core/runtime/preview_sink.hpp"
+#include "mediaflow/core/runtime/run_on.hpp"
 #include "mediaflow/core/runtime/token_admission.hpp"
 #include "mediaflow/core/runtime/token_pump.hpp"
-#include "mediaflow/core/runtime/video_flow.hpp"
 #include "support/coroutine_test_support.hpp"
 #include "support/test_framework.hpp"
 
@@ -34,7 +34,6 @@ using mediaflow::core::byte_buffer_traits;
 using mediaflow::core::EpochSource;
 using mediaflow::core::Executor;
 using mediaflow::core::FixedIntervalClock;
-using mediaflow::core::FlowError;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
 using mediaflow::core::IFramePresenter;
@@ -42,9 +41,9 @@ using mediaflow::core::IMediaClock;
 using mediaflow::core::InlineExecutor;
 using mediaflow::core::MediaClockSnapshot;
 using mediaflow::core::OutputKind;
-using mediaflow::core::PreviewSinkStage;
+using mediaflow::core::PreviewSink;
 using mediaflow::core::SerialExecutor;
-using mediaflow::core::StageStatus;
+using mediaflow::core::ExecStatus;
 using mediaflow::core::Status;
 using mediaflow::core::Task;
 using mediaflow::core::ThreadPoolExecutor;
@@ -53,10 +52,7 @@ using mediaflow::core::TokenAdmission;
 using mediaflow::core::TokenId;
 using mediaflow::core::TokenPump;
 using mediaflow::core::TokenPumpConfig;
-using mediaflow::core::VideoFlow;
-using mediaflow::core::VideoFlowBuilder;
 using mediaflow::core::VideoResult;
-using mediaflow::core::VideoStage;
 using mediaflow::core::VideoToken;
 using mediaflow::core::WallMediaClock;
 using mediaflow::test::wait_on;
@@ -83,47 +79,26 @@ class ManualMediaClock final : public IMediaClock {
   MediaClockSnapshot snapshot_{};
 };
 
-class SimpleSourceStage final : public VideoStage {
+class SimpleFrameSource {
  public:
-  explicit SimpleSourceStage(Executor& executor)
-      : VideoStage("simple-source", executor), pool_(byte_buffer_traits(sizeof(int)), 16) {}
+  explicit SimpleFrameSource(Executor& executor)
+      : executor_(executor), pool_(byte_buffer_traits(sizeof(int)), 16) {}
+
+  Task<VideoResult> produce(const VideoToken& token) {
+    return mediaflow::core::run_on<VideoResult>(
+        executor_, token, "simple-source", nullptr, [this]() -> Task<VideoResult> {
+          executed_.fetch_add(1, std::memory_order_release);
+          BufferHandle handle = pool_.acquire();
+          co_return VideoResult::success(FrameRef(std::move(handle)));
+        });
+  }
 
   std::size_t executed() const noexcept { return executed_.load(std::memory_order_acquire); }
 
- protected:
-  Task<VideoResult> on_execute(const VideoToken&) override {
-    executed_.fetch_add(1, std::memory_order_release);
-    BufferHandle handle = pool_.acquire();
-    co_return VideoResult::success(FrameRef(std::move(handle)));
-  }
-
  private:
+  Executor& executor_;
   FrameBufferPool pool_;
   std::atomic<std::size_t> executed_{0};
-};
-
-// 模拟后半段重算力 Stage（如 ColorConvert / Compositor）：验证 expired_for_playback() 早停短路。
-class EarlyDropPassStage final : public VideoStage {
- public:
-  explicit EarlyDropPassStage(Executor& executor) : VideoStage("early-drop-pass", executor) {}
-
-  std::size_t processed() const noexcept { return processed_.load(std::memory_order_acquire); }
-
- protected:
-  Task<VideoResult> on_execute(const VideoToken& token) override {
-    VideoResult upstream = co_await execute_input(0, token);
-    if (upstream.status != StageStatus::ok) {
-      co_return upstream;
-    }
-    if (token.expired_for_playback()) {
-      co_return VideoResult::skipped();
-    }
-    processed_.fetch_add(1, std::memory_order_release);
-    co_return upstream;
-  }
-
- private:
-  std::atomic<std::size_t> processed_{0};
 };
 
 class SyncRecordingPresenter final : public IFramePresenter {
@@ -159,9 +134,9 @@ class SyncRecordingPresenter final : public IFramePresenter {
 struct CompletionCounter {
   std::mutex mutex;
   std::condition_variable cv;
-  std::vector<std::pair<TokenId, StageStatus>> finished;
+  std::vector<std::pair<TokenId, ExecStatus>> finished;
 
-  void record(TokenId id, StageStatus status) {
+  void record(TokenId id, ExecStatus status) {
     {
       std::lock_guard<std::mutex> lock(mutex);
       finished.emplace_back(id, status);
@@ -176,9 +151,11 @@ struct CompletionCounter {
   }
 };
 
-Task<void> run_and_record(VideoFlow& flow, VideoToken token, CompletionCounter& counter) {
+Task<void> run_and_record(SimpleFrameSource& source, PreviewSink& sink, VideoToken token,
+                          CompletionCounter& counter) {
   const TokenId id = token.context.id;
-  VideoResult result = co_await flow.execute(token);
+  VideoResult produced = co_await source.produce(token);
+  VideoResult result = co_await sink.consume(token, std::move(produced));
   counter.record(id, result.status);
   co_return;
 }
@@ -225,14 +202,8 @@ TEST(PacedPipeline, PreviewSinkOrdersOutOfOrderFramesAndPacesByClock) {
   ManualMediaClock clock;
   clock.set(std::chrono::milliseconds(0), true, 1);
 
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<SimpleSourceStage>(present);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", present, presenter,
-                                                   PreviewSinkStage::NowFn{}, &timer);
-  ASSERT_EQ(builder.connect(source, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
+  SimpleFrameSource source(present);
+  PreviewSink sink("preview", present, presenter, PreviewSink::NowFn{}, &timer);
 
   CompletionCounter counter;
   auto make_token = [&](TokenId id, std::chrono::milliseconds ts) {
@@ -245,9 +216,12 @@ TEST(PacedPipeline, PreviewSinkOrdersOutOfOrderFramesAndPacesByClock) {
   };
 
   // 刻意乱序送入：先到帧 2（80ms）、再帧 1（40ms）、最后帧 0（0ms）。
-  mediaflow::core::dispatch_on(present, run_and_record(built.flow, make_token(2, std::chrono::milliseconds(80)), counter));
-  mediaflow::core::dispatch_on(present, run_and_record(built.flow, make_token(1, std::chrono::milliseconds(40)), counter));
-  mediaflow::core::dispatch_on(present, run_and_record(built.flow, make_token(0, std::chrono::milliseconds(0)), counter));
+  mediaflow::core::dispatch_on(
+      present, run_and_record(source, sink, make_token(2, std::chrono::milliseconds(80)), counter));
+  mediaflow::core::dispatch_on(
+      present, run_and_record(source, sink, make_token(1, std::chrono::milliseconds(40)), counter));
+  mediaflow::core::dispatch_on(
+      present, run_and_record(source, sink, make_token(0, std::chrono::milliseconds(0)), counter));
 
   // 0ms 时只应上屏第 0 帧，第 1、2 帧留在待呈队列等时钟。
   ASSERT_TRUE(presenter.wait_count(1));
@@ -287,14 +261,8 @@ TEST(PacedPipeline, PreviewSinkPauseHoldsFutureFramesAndResumeContinuesWithoutNe
   ManualMediaClock clock;
   clock.set(std::chrono::milliseconds(0), true, 1);
 
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<SimpleSourceStage>(present);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", present, presenter,
-                                                   PreviewSinkStage::NowFn{}, &timer);
-  ASSERT_EQ(builder.connect(source, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
+  SimpleFrameSource source(present);
+  PreviewSink sink("preview", present, presenter, PreviewSink::NowFn{}, &timer);
 
   CompletionCounter counter;
   VideoToken future_frame;
@@ -302,7 +270,7 @@ TEST(PacedPipeline, PreviewSinkPauseHoldsFutureFramesAndResumeContinuesWithoutNe
   future_frame.context.epoch = 1;
   future_frame.context.clock = &clock;
   future_frame.timeline_ts = std::chrono::milliseconds(30);
-  mediaflow::core::dispatch_on(present, run_and_record(built.flow, future_frame, counter));
+  mediaflow::core::dispatch_on(present, run_and_record(source, sink, future_frame, counter));
 
   ASSERT_TRUE(wait_until_true([&sink] { return sink.pending_count() == 1; }));
 
@@ -333,14 +301,8 @@ TEST(PacedPipeline, PreviewSinkSeekCancelsPendingFramesImmediately) {
   const std::uint64_t epoch1 = epochs.current();
   clock.set(std::chrono::milliseconds(0), true, epoch1);
 
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<SimpleSourceStage>(present);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", present, presenter,
-                                                   PreviewSinkStage::NowFn{}, &timer);
-  ASSERT_EQ(builder.connect(source, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
+  SimpleFrameSource source(present);
+  PreviewSink sink("preview", present, presenter, PreviewSink::NowFn{}, &timer);
 
   CompletionCounter counter;
   for (TokenId id = 1; id <= 3; ++id) {
@@ -350,7 +312,7 @@ TEST(PacedPipeline, PreviewSinkSeekCancelsPendingFramesImmediately) {
     t.context.cancel = epochs.view();
     t.context.clock = &clock;
     t.timeline_ts = std::chrono::milliseconds(id * 100);
-    mediaflow::core::dispatch_on(present, run_and_record(built.flow, t, counter));
+    mediaflow::core::dispatch_on(present, run_and_record(source, sink, t, counter));
   }
   ASSERT_TRUE(wait_until_true([&sink] { return sink.pending_count() == 3; }));
 
@@ -365,7 +327,7 @@ TEST(PacedPipeline, PreviewSinkSeekCancelsPendingFramesImmediately) {
   EXPECT_EQ(presenter.ids().size(), std::size_t{0});
   for (const auto& [id, status] : counter.finished) {
     (void)id;
-    EXPECT_EQ(status, StageStatus::cancelled);
+    EXPECT_EQ(status, ExecStatus::cancelled);
   }
 }
 
@@ -376,27 +338,33 @@ TEST(PacedPipeline, LateFramesShortCircuitAfterDecodeAndAllowSkipToGap) {
   // 当前主时钟已经在 300ms。
   clock.set(std::chrono::milliseconds(300), true, 1);
 
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<SimpleSourceStage>(executor);
-  auto& heavy = builder.add_stage<EarlyDropPassStage>(executor);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", executor, presenter);
-  ASSERT_EQ(builder.connect(source, heavy), FlowError::none);
-  ASSERT_EQ(builder.connect(heavy, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
+  SimpleFrameSource source(executor);
+  PreviewSink sink("preview", executor, presenter);
+  std::atomic<std::size_t> heavy_processed{0};
+
+  auto run_pipeline = [&](const VideoToken& token) -> Task<VideoResult> {
+    VideoResult decoded = co_await source.produce(token);
+    if (decoded.status != ExecStatus::ok) {
+      co_return decoded;
+    }
+    if (token.expired_for_playback()) {
+      co_return co_await sink.consume(token, VideoResult::skipped());
+    }
+    heavy_processed.fetch_add(1, std::memory_order_release);
+    co_return co_await sink.consume(token, std::move(decoded));
+  };
 
   // 严重迟到帧（id=0 @ 100ms，落后 200ms > 60ms 阈值）：
-  // 上游解码阶段仍执行（维持参考链），但后半段 heavy 与 sink 均早停跳过。
+  // 上游解码阶段仍执行（维持参考链），但后半段渲染与 sink 均早停跳过。
   VideoToken stale_frame;
   stale_frame.context.id = 0;
   stale_frame.context.epoch = 1;
   stale_frame.context.clock = &clock;
   stale_frame.context.late_drop_threshold = std::chrono::milliseconds(60);
   stale_frame.timeline_ts = std::chrono::milliseconds(100);
-  EXPECT_EQ(wait_on(executor, built.flow.execute(stale_frame)).status, StageStatus::skipped);
+  EXPECT_EQ(wait_on(executor, run_pipeline(stale_frame)).status, ExecStatus::skipped);
   EXPECT_EQ(source.executed(), std::size_t{1});
-  EXPECT_EQ(heavy.processed(), std::size_t{0});
+  EXPECT_EQ(heavy_processed.load(std::memory_order_acquire), std::size_t{0});
   EXPECT_EQ(presenter.ids().size(), std::size_t{0});
 
   // skip_to 跳号直接发 id=5 @ 300ms：不死等 1..4，立即处理并上屏。
@@ -406,9 +374,9 @@ TEST(PacedPipeline, LateFramesShortCircuitAfterDecodeAndAllowSkipToGap) {
   caught_up.context.clock = &clock;
   caught_up.context.late_drop_threshold = std::chrono::milliseconds(60);
   caught_up.timeline_ts = std::chrono::milliseconds(300);
-  EXPECT_EQ(wait_on(executor, built.flow.execute(caught_up)).status, StageStatus::ok);
+  EXPECT_EQ(wait_on(executor, run_pipeline(caught_up)).status, ExecStatus::ok);
   EXPECT_EQ(source.executed(), std::size_t{2});
-  EXPECT_EQ(heavy.processed(), std::size_t{1});
+  EXPECT_EQ(heavy_processed.load(std::memory_order_acquire), std::size_t{1});
   const std::vector<TokenId> caught_ids = presenter.ids();
   ASSERT_EQ(caught_ids.size(), std::size_t{1});
   EXPECT_EQ(caught_ids[0], TokenId{5});
@@ -420,13 +388,8 @@ TEST(PacedPipeline, ImmediatePresentBypassesClockWhilePaused) {
   ManualMediaClock clock;
   clock.set(std::chrono::milliseconds(0), false, 1);
 
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<SimpleSourceStage>(executor);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", executor, presenter);
-  ASSERT_EQ(builder.connect(source, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
+  SimpleFrameSource source(executor);
+  PreviewSink sink("preview", executor, presenter);
 
   VideoToken refresh;
   refresh.context.id = 7;
@@ -434,7 +397,8 @@ TEST(PacedPipeline, ImmediatePresentBypassesClockWhilePaused) {
   refresh.context.clock = &clock;
   refresh.context.immediate_present = true;
   refresh.timeline_ts = std::chrono::milliseconds(500);
-  EXPECT_EQ(wait_on(executor, built.flow.execute(refresh)).status, StageStatus::ok);
+  VideoResult produced = wait_on(executor, source.produce(refresh));
+  EXPECT_EQ(wait_on(executor, sink.consume(refresh, std::move(produced))).status, ExecStatus::ok);
   const std::vector<TokenId> refreshed_ids = presenter.ids();
   ASSERT_EQ(refreshed_ids.size(), std::size_t{1});
   EXPECT_EQ(refreshed_ids[0], TokenId{7});
@@ -449,14 +413,8 @@ TEST(PacedPipeline, SlotDrivenPipelineRefillsImmediatelyUponConsumption) {
   ManualMediaClock clock;
   clock.set(std::chrono::milliseconds(0), true, 1);
 
-  VideoFlowBuilder builder;
-  auto& source = builder.add_stage<SimpleSourceStage>(decode);
-  auto& sink = builder.add_stage<PreviewSinkStage>("preview", present, presenter,
-                                                   PreviewSinkStage::NowFn{}, &timer);
-  ASSERT_EQ(builder.connect(source, sink), FlowError::none);
-  ASSERT_EQ(builder.set_output(sink), FlowError::none);
-  auto built = builder.build();
-  ASSERT_TRUE(built.ok());
+  SimpleFrameSource source(decode);
+  PreviewSink sink("preview", present, presenter, PreviewSink::NowFn{}, &timer);
 
   constexpr std::size_t kSlots = 4;
   constexpr TokenId kTotalFrames = 6;
@@ -469,9 +427,10 @@ TEST(PacedPipeline, SlotDrivenPipelineRefillsImmediatelyUponConsumption) {
   auto run_slot = [&](VideoToken token, TokenAdmission::Slot slot) {
     mediaflow::core::dispatch_on(
         decode,
-        [](VideoFlow& flow, VideoToken t, TokenAdmission::Slot s, std::mutex& mu,
-           TokenPump*& pump_ref) -> Task<void> {
-          (void)co_await flow.execute(t);
+        [](SimpleFrameSource& src, PreviewSink& preview_sink, VideoToken t,
+           TokenAdmission::Slot s, std::mutex& mu, TokenPump*& pump_ref) -> Task<void> {
+          VideoResult frame = co_await src.produce(t);
+          (void)co_await preview_sink.consume(t, std::move(frame));
           s.release();
           // 消费归还槽位后立刻驱动下一帧进入流水线（最多发到 kTotalFrames）。
           std::lock_guard<std::mutex> lock(mu);
@@ -479,7 +438,7 @@ TEST(PacedPipeline, SlotDrivenPipelineRefillsImmediatelyUponConsumption) {
             pump_ref->pump();
           }
           co_return;
-        }(built.flow, std::move(token), std::move(slot), pump_mutex, pump_ptr));
+        }(source, sink, std::move(token), std::move(slot), pump_mutex, pump_ptr));
   };
 
   TokenPump pump(admission, fps_clock, run_slot);

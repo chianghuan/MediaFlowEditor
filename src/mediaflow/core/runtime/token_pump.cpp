@@ -3,7 +3,6 @@
 
 #include "mediaflow/core/runtime/token_pump.hpp"
 
-#include <algorithm>
 #include <utility>
 
 #include "mediaflow/core/error.hpp"
@@ -84,21 +83,6 @@ VideoToken TokenPump::make_token() const {
   token.timeline_ts = clock_.timestamp(next_index_);
   token.context.speed = config_.speed;
   token.context.output_kind = config_.output_kind;
-  token.active_tracks = config_.active_tracks;
-
-  // 控制面已给出时间线视图：逐轨解析 clip，并把活动轨道收窄到真正有素材的轨道。
-  // 空列表在 clip_plan 下表示「此刻没有任何轨道有素材」，不再是「全部轨道」。
-  if (config_.clip_resolver) {
-    token.clip_plan = true;
-    token.clips = config_.clip_resolver(token.timeline_ts);
-    token.active_tracks.clear();
-    for (const ClipRequest& request : token.clips) {
-      if (std::find(token.active_tracks.begin(), token.active_tracks.end(), request.track) ==
-          token.active_tracks.end()) {
-        token.active_tracks.push_back(request.track);
-      }
-    }
-  }
 
   if (config_.deadline_budget.count() < 0) {
     // 负预算：不设截止时间。汇点按 deadline 为空判定为永不迟到。

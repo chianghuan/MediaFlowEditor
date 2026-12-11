@@ -62,28 +62,28 @@ stateDiagram-v2
 
 - **解码侧重资源代价高且跨形态完全同构**：
   - `MediaStreamReader`（容器上下文 + 流信息）与 `IVideoDecoder`（如 iOS `VTDecompressionSession`、Android `MediaCodec` 跨进程会话）的销毁与重新申请动辄数十至数百毫秒；在移动端取消导出切回编辑时，重建硬解会造成明显冻结，且在系统媒体守护进程异步回收旧会话的窗口期立刻申请新会话容易触发瞬时配额耗尽。
-  - 同一个 `Editor` 在预览与导出解的是**同一批轨道与素材**，且解码阶段始终按源素材原生分辨率输出，与目标画布尺寸或输出帧率无关。切换形态时只需经 `FlowEpochBarrier` 递增 `epoch`，触发 `decoder->flush()`、`reorder_.clear()` 与 `reader->seek(target)`（与常规 `seek()` 完全同路径，毫秒级清零内部缓冲），即可零污染复用。
+  - 同一个 `Editor` 在预览与导出解的是**同一批轨道与素材**，且解码阶段始终按源素材原生分辨率输出，与目标画布尺寸或输出帧率无关。切换形态时只需经 `EpochBarrier` 递增 `epoch`，触发 `decoder->flush()`、`reorder_.clear()` 与 `reader->seek(target)`（与常规 `seek()` 完全同路径，毫秒级清零内部缓冲），即可零污染复用。
 - **编码与封装资源仅属导出态**：
   - 预览不需要编码器与封装器；进入导出时申请编码器的几十毫秒完全淹没在整体导出耗时中，用户体验无感；
   - 退出导出形态（完成、失败、取消或 `retarget_to_player`）时**立即销毁 `IVideoEncoder`、`AudioEncoder` 与 `IMuxer`**，第一时间归还硬件编码会话与输出文件句柄。
 
 ### 3.2 GPU 特效/合成组件独立所有权（`Compositor` → `EffectEngine`，彻底与输出形态解耦）
 
-当前的 `CompositorStage` 仅承担基础 CPU 图层合成占位，**未来将被运行在 GPU 上的特效渲染组件（`EffectEngine`，负责 3D LUT、转场、贴纸、人脸挂件/AR 网格、滤镜链与多轨合成）整体替代**。该组件持有极重的长生命周期 GPU 资源：
+当前的 `RenderGraphEvaluator` + `IRenderer` 承担基础图层合成，**未来可扩展或对接运行在 GPU 上的特效渲染组件（`EffectEngine`，负责 3D LUT、转场、贴纸、人脸挂件/AR 网格、滤镜链与多轨合成）**。该组件持有极重的长生命周期 GPU 资源：
 
 - GPU Context 与**专属 GPU 渲染线程执行器（`IGpuContext::executor()`，保证 OpenGL / Filament 线程亲和性）**；
 - Shader / Material / Pipeline 编译缓存；
 - 3D LUT 纹理、贴纸贴图集、人脸检测/挂件模型权重与网格资产；
 - GPU FBO / RenderTarget 纹理缓冲池。
 
-因此必须在架构上确立三条硬边界，纠正历史上由 `VideoSurface::renderer()` 反向持有渲染器的所有权倒挂：
+因此必须在架构上确立三条硬边界，消除 `VideoSurface::renderer()` 反向持有渲染器带来的所有权倒挂：
 
 1. **所有权严格独立于 `Preview` 与 `Export` 形态**：
-   - 将现有代码中放在 `MediaFlowPlayer` 内部的图组合（原 [player_graph.hpp](../src/mediaflow/editor/player_graph.hpp) 中的 `VideoFlow` + `AudioFlow` + `FlowEpochBarrier`）连同特效/合成渲染组件一起**直接上移归 `MediaFlowEditor` 持有**（不引入任何新的中间层概念），**绝不附着在 `VideoSurface`、`MediaFlowPlayer` 或 `MediaFlowExporter` 上**；
+   - 将现有代码中放在 `MediaFlowPlayer` 内部的图组合（原 [player_graph.hpp](../src/mediaflow/editor/player_graph.hpp) 中的 `VideoPipeline` + `AudioPipeline` + `EpochBarrier`）连同特效/合成渲染组件一起**直接上移归 `MediaFlowEditor` 持有**（不引入任何新的中间层概念），**绝不附着在 `VideoSurface`、`MediaFlowPlayer` 或 `MediaFlowExporter` 上**；
    - `Preview`（`VideoSurface`）和 `Export`（`IVideoEncoder` / Readback）都只是该组件输出帧 `FrameRef(GpuTexture)` 的**下游消费者**：预览拿到纹理后送入窗口 `SwapChain` 上屏，导出拿到同一张纹理后零拷贝送入平台硬编（如 `CVPixelBuffer` / `Surface`）或经 GPU Shader `RGB→YUV` / Readback 送入软编。
 2. **`retarget` 时 100% 常驻保留，FBO 尺寸固定锚定草稿 `canvas`**：
    - `Editor` 内部渲染与特效管线**始终以草稿 `canvas` 分辨率为唯一工作尺寸**，`Preview ↔ Export` 切换时，GPU Context、专属渲染线程、输出 FBO 缓冲池、已加载的 LUT/贴纸/人脸模型与 Shader 管线**全部原位保留，连 FBO 尺寸都无需重配**；
-   - 配合 `FlowEpochBarrier` 的 `epoch++`，仅重置与时间连续性相关的轻量时序状态（如粒子计时器、人脸跟踪平滑滤波历史帧），保证导出从起点确定性渲染。
+   - 配合 `EpochBarrier` 的 `epoch++`，仅重置与时间连续性相关的轻量时序状态（如粒子计时器、人脸跟踪平滑滤波历史帧），保证导出从起点确定性渲染。
 3. **`clone()` 并行导出时的隔离与共享**：
    - `editor.clone()` 产生的新 `Editor` 在建图时创建独立的特效会话实例（隔离可变 FBO、GL 上下文或时序状态，避免预览与后台导出并发踩踏），底层只读重资产（预编译 Shader 包、模型权重）可由引擎工厂跨实例共享。
 
@@ -92,12 +92,12 @@ stateDiagram-v2
 | 资源项 | `Preview → Export` | `Export → Preview` | `release_resources()` / 析构 |
 | --- | --- | --- | --- |
 | 线程池（`pool` / `audio_pool`）、`BackendRegistry` | **保留复用** | **保留复用** | 析构释放（共享时按引用计数） |
-| 各视频轨 `MediaStreamReader` + `DemuxStage` + `IVideoDecoder`（硬解会话）+ `ColorConvertStage` + `UploadStage` | **保留复用**（`epoch++` → `flush` + `seek`） | **保留复用**（`epoch++` → `flush` + `seek`） | **彻底销毁** |
-| 各音频轨 `MediaStreamReader` + `SoftAudioDecoder` + `AudioMixStage` | **保留复用**（`epoch++` → `seek`） | **保留复用**（`epoch++` → `seek`） | **彻底销毁** |
-| **GPU 特效/合成组件（现 `CompositorStage` / 未来 `EffectEngine`：GPU Context、专属渲染线程、Shader、LUT、贴纸、人脸挂件模型、固定 `canvas` 纹理池）** | **保留复用**（FBO 尺寸不变，仅重置时序特效状态） | **保留复用**（FBO 尺寸不变，仅重置时序特效状态） | **彻底销毁** |
-| 外部 `VideoSurface*` / `IAudioOutput*` | **立即解绑**（调 `on_flow_destroy()`、`audio->close()`，记录 `PreviewBookmark`） | **重新绑定**宿主传入的当前有效实例，恢复 `PreviewBookmark` | 未绑定 / 解绑 |
-| `PreviewSinkStage` / `PlaybackClock` / `SpscAudioRingBuffer` | **销毁** | **按需创建** | **彻底销毁** |
-| `ExportSinkStage` / `Resample + ToYuv` / `IVideoEncoder` / `AudioEncoder` / `IMuxer` | **按 `ExportConfig` 创建** | **立即销毁**（释放硬编会话与文件句柄） | **彻底销毁** |
+| 各视频片段 `ClipSessionManager`（`MediaStreamReader` + `ClipDemuxer` + `ClipDecoder` 硬解会话） | **保留复用**（`epoch++` → `flush` + `seek`） | **保留复用**（`epoch++` → `flush` + `seek`） | **彻底销毁** |
+| 各音频轨 `AudioTrackDecoder`（`MediaStreamReader` + `SoftAudioDecoder`）+ `AudioMixer` | **保留复用**（`epoch++` → `seek`） | **保留复用**（`epoch++` → `seek`） | **彻底销毁** |
+| **GPU 渲染与特效后端（`RenderGraphEvaluator` / `IRenderer`：GPU Context、专属渲染线程、Shader、LUT、贴纸、人脸挂件模型、固定 `canvas` 纹理池）** | **保留复用**（FBO 尺寸不变，仅重置时序特效状态） | **保留复用**（FBO 尺寸不变，仅重置时序特效状态） | **彻底销毁** |
+| 外部 `VideoSurface*` / `IAudioOutput*` | **立即解绑**（调 `on_pipeline_destroy()`、`audio->close()`，记录 `PreviewBookmark`） | **重新绑定**宿主传入的当前有效实例，恢复 `PreviewBookmark` | 未绑定 / 解绑 |
+| `PreviewSink` / `PlaybackClock` / `SpscAudioRingBuffer` | **销毁** | **按需创建** | **彻底销毁** |
+| `ExportSink` / `Resample + ToYuv` / `IVideoEncoder` / `AudioEncoder` / `IMuxer` | **按 `ExportConfig` 创建** | **立即销毁**（释放硬编会话与文件句柄） | **彻底销毁** |
 
 > [!IMPORTANT]
 > **外部 `VideoSurface` 不跨形态私自缓存**：移动端（尤其 Android 跳转导出页或退后台）预览 `Surface` 可能随时被系统销毁。`retarget_to_exporter` 立即解绑外部指针，仅保留几十字节的 `PreviewBookmark`（`playhead`、`loop`、`volume`、`muted`）；切回时由宿主显式传入当前有效的 `VideoSurface` 与 `IAudioOutput`。
@@ -115,28 +115,26 @@ flowchart LR
         EDriver["Export 驱动\nTokenPump(export_output)\n无时钟 · 空槽全速 · 零丢帧"]
     end
 
-    subgraph SharedVideo["共享视频与 GPU 特效前端（跨 retarget 常驻复用）"]
-        VDemux["DemuxStage × N"] --> VDec["VideoDecodeStage × N\n(硬解 / 软解会话常驻)"]
-        VDec --> VColor["ColorConvertStage × N"]
-        VColor --> VUpload["UploadStage × N\n(运行于 GPU 专属执行器)"]
-        VUpload --> VComp["Compositor / GPU EffectEngine\n(LUT · 转场 · 贴纸 · 人脸挂件 · GPU 资源常驻)"]
+    subgraph SharedVideo["共享视频与 GPU 渲染前端（跨 retarget 常驻复用）"]
+        VPlan["RenderPlan + FrameGraphExecutor\n(每帧微 DAG 并发拉取)"] --> VDec["ClipSessionManager\n(ClipDemuxer + ClipDecoder 常驻会话)"]
+        VDec --> VComp["RenderGraphEvaluator + IRenderer\n(色彩归一化 · 滤镜 · 转场 · 合成 · GPU 资源常驻)"]
     end
 
     subgraph VideoTail["视频末端（按形态挂载）"]
-        PSink["PreviewSinkStage\n节律等待 → VideoSurface 视口缩放上屏"]
-        ESink["ExportSinkStage\n(窗口按 TokenId 保序 + CFR 补帧)"] --> Resample["Resample (canvas → 导出尺寸)\n+ BGRA → NV12/YUV420P"] --> VEnc["IVideoEncoder"]
+        PSink["PreviewSink\n节律等待 → VideoSurface 视口缩放上屏"]
+        ESink["ExportSink\n(窗口按 TokenId 保序 + CFR 补帧)"] --> Resample["Resample (canvas → 导出尺寸)\n+ BGRA → NV12/YUV420P"] --> VEnc["IVideoEncoder"]
     end
 
     subgraph SharedAudio["共享音频前端（跨 retarget 常驻复用）"]
-        ATrack["AudioTrackStage × M\n(独占 Reader + 解码 + 变速/倒放)"] --> AMix["AudioMixStage\n(淡入淡出 + 多轨混音)"]
+        ATrack["AudioTrackDecoder × M\n(独占 Reader + 解码 + 变速/倒放)"] --> AMix["AudioMixer\n(淡入淡出 + 多轨混音)"]
     end
 
     subgraph AudioTail["音频末端（按形态挂载）"]
-        ARing["RealtimeAudioSinkStage\n→ SpscAudioRingBuffer → IAudioOutput"]
-        AOff["OfflineAudioSinkStage\n→ AudioEncoder (AAC-LC)"]
+        ARing["RealtimeAudioSink\n→ SpscAudioRingBuffer → IAudioOutput"]
+        AOff["OfflineAudioSink\n→ AudioEncoder (AAC-LC)"]
     end
 
-    Mux["IMuxer (ffmpeg::MuxStage)\n单串行通道交错写盘"]
+    Mux["IMuxer (ffmpeg::Muxer)\n单串行通道交错写盘"]
 
     PDriver -.-> VComp
     EDriver -.-> VComp
@@ -158,8 +156,8 @@ flowchart LR
    - `output_kind = core::OutputKind::export_output`
    - `media_clock = nullptr`，`deadline = {}`，`late_drop_threshold = 0`（禁用一切播放态迟到早停与跳帧）
    - 准入窗口容量 `D`（默认 4 槽）：4 个 `VideoToken` 在多轨解码、SIMD 色转与合成上并发流水推进；每当 1 帧完成编码写盘归还槽位，立即泵入下一帧。
-2. **`ExportSinkStage` 窗口保序 + CFR 补帧**：
-   - 并发窗口内各帧解码耗时不同（如跨 GOP 帧更慢），到达汇点可能乱序；`ExportSinkStage` 按 `token.context.id` 严格递增排队，仅当连续前缀到齐时才向编码提交器输出，确保进入编码器的 PTS 严格单调递增，且最多只驻留 `D` 帧内存。
+2. **`ExportSink` 窗口保序 + CFR 补帧**：
+   - 并发窗口内各帧解码耗时不同（如跨 GOP 帧更慢），到达汇点可能乱序；`ExportSink` 按 `token.context.id` 严格递增排队，仅当连续前缀到齐时才向编码提交器输出，确保进入编码器的 PTS 严格单调递增，且最多只驻留 `D` 帧内存。
    - 时间线上的空白无素材区间（`no_material` / `missing` / `end_of_stream`）自动注入画布尺寸的不透明黑底帧，保证恒定帧率（CFR）输出总帧数与导出区间严格一致。
 
 ### 5.2 像素转换与视频编码排空
@@ -173,7 +171,7 @@ flowchart LR
 ### 5.3 音视频步进协同与串行封装
 
 1. **控制交错水位（防内存暴涨）**：
-   - 尽管 `ffmpeg::MuxStage` 开启了 `interleave = true`（底层 `av_interleaved_write_frame`），但如果一口气先把全片音频编完再编视频，封装器内部交错队列会囤积全片压缩包。
+   - 尽管 `ffmpeg::Muxer` 开启了 `interleave = true`（底层 `av_interleaved_write_frame`），但如果一口气先把全片音频编完再编视频，封装器内部交错队列会囤积全片压缩包。
    - 导出驱动按时间线窗口协同推进：**每当视频已提交 PTS 推进到 $T_v$，驱动立即拉取并编码音频样本直至音频已提交 PTS $T_a \ge \min(T_v + \Delta, T_{\text{end}})$**（例如 $\Delta = 200\text{ms}$），使音视频交错缓冲始终有界（几百 KB 以内）。
 2. **`IMuxer` 串行提交**：
    - `IMuxer::submit_packet` 非线程安全；视频编码包与音频编码包统一在同一个 `mux` `SerialExecutor`（或导出提交串行队列）上写入，严格遵守 `open → write_header → submit_packet × N → write_trailer → close` 生命周期。
@@ -190,7 +188,7 @@ flowchart LR
      4. 执行同卷原子重命名替换到 `output_path`（POSIX `rename` / Windows `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`），仅在此步成功后导出状态才置为 `ExportState::completed`。
    - **取消与失败回滚**：`cancel()` 或任意阶段失败时，在途协程排空后先执行 `muxer.close()` 释放文件句柄，再删除 `.part` 临时文件，`output_path` 保持未被污染的原始状态。
 2. **后续策略演进（本阶段暂不纳入，留待专项方案完善）**：
-   - **断点续导与分段导出**：虽然 `ExportSinkStage` 已预留 `next_token_id` / `last_committed_ts` 检查点字段，但真实容器层的断点续导涉及关键帧对齐、fMP4（Fragmented MP4）或分段切片合并（Concat Mux）与崩溃恢复校验，不在首版导出闭环内强塞，作为后续独立特性演进。
+   - **断点续导与分段导出**：虽然 `ExportSink` 已预留 `next_token_id` / `last_committed_ts` 检查点字段，但真实容器层的断点续导涉及关键帧对齐、fMP4（Fragmented MP4）或分段切片合并（Concat Mux）与崩溃恢复校验，不在首版导出闭环内强塞，作为后续独立特性演进。
 
 ### 5.5 草稿 `canvas` 恒定渲染、编码前重采样与统一 `FillMode`
 
@@ -204,10 +202,10 @@ flowchart LR
      - `stretch`：`src_rect` 取完整 `canvas`，`dst_rect` 铺满整个目标区域，非等比拉伸；
    - `VideoSurface` 与 `ExportVideoOptions` 共用同一个 `FillMode`（默认均为 `FillMode::aspect_fit`），且 CPU 侧重采样内核也可在桌面预览上屏与软编导出之间直接共用，消除 `win32_surface` / `cocoa_surface` 中的重复缩放代码。
 2. **保护 GPU 特效一致性与 `retarget` 零重配**：
-   - 前端 `CompositorStage` / 未来 GPU `EffectEngine` **始终固定按草稿 `canvas (Cw, Ch)` 尺寸渲染**，像素级滤镜（模糊核半径、描边像素宽度、粒子尺寸、人脸跟踪中间缓冲）锚定在唯一不变的 `canvas` 尺寸上，既避免特效随输出分辨率走样，`retarget` 时也无需重建任何 FBO 纹理池；
+   - 前端 `RenderGraphEvaluator` / 未来 GPU `EffectEngine` **始终固定按草稿 `canvas (Cw, Ch)` 尺寸渲染**，像素级滤镜（模糊核半径、描边像素宽度、粒子尺寸、人脸跟踪中间缓冲）锚定在唯一不变的 `canvas` 尺寸上，既避免特效随输出分辨率走样，`retarget` 时也无需重建任何 FBO 纹理池；
    - 超出画布的图层在合成出图时已被 `Cw × Ch` 边界自然裁切，下游做异比例 `aspect_fit` 留黑边时天然不会出现画布外元素越界穿帮。
 3. **导出编码前一步重采样（`Resample + ToYuv`）**：
-   - 位于 `ExportSinkStage` 保序输出之后、`IVideoEncoder::submit_frame` 之前；
+   - 位于 `ExportSink` 保序输出之后、`IVideoEncoder::submit_frame` 之前；
    - `ExportVideoOptions` 内部仅保留唯一的 `(width, height, fill_mode)` 真值，消除预设与像素宽高两套字段冲突（上层 UI/CLI 的 `720p/1080p/4K` 按钮通过纯计算助手 `resolve_export_size(preset, canvas_w, canvas_h)` 折算为偶数宽高填入）；
    - 分辨率推导规则：
      - `width == 0 && height == 0`（默认）：沿用草稿 `canvas` 宽高（向偶数对齐），若无变化则跳过缩放直接 `ToYuv`；
@@ -225,14 +223,14 @@ flowchart LR
    - `EditorConfig` 移除 `output_fps`（草稿与编辑器本体与输出帧率解耦）。
 2. **`attach` / `retarget` 时按目标 Config 切换 `runtime.clock` 节律**：
    - 单个 `MediaFlowEditor` 内的 `Player` 与 `Exporter` 严格互斥；每次 `attach_surface(..., PlayerConfig)` / `retarget_to_player(..., PlayerConfig)` 或 `attach_exporter(ExportConfig)` / `retarget_to_exporter(ExportConfig)` 时，在旧会话已停泵并排空在途协程的静默点，将 `runtime_->clock` 切换为目标 Config 的 `RationalFps`（默认均为 `{30, 1}`），随后启动该目标的 `TokenPump`（对于 `clone()` 出的新 `Editor`，拥有独立的 `EditorRuntime::clock` 实例，并行预览 30fps 与后台导出 60fps 同样零冲突）。
-3. **对共享解码层（`VideoDecodeStage`）零重配，天然完成 CFR 抽帧 / 补重帧**：
+3. **对共享解码层（`ClipDecoder`）零重配，天然完成 CFR 抽帧 / 补重帧**：
    - 软硬视频解码器（`FFmpegSoftVideoDecoder` / `VideoToolboxDecoder`）始终按源素材包自身的容器 PTS 解码，不依赖输出 `fps`，因此切换帧率**无需重建解码器**；
-   - **升帧率**（如 `30fps` 素材按 `60fps` 泵出）：相邻 `timeline_ts` 落在同一源帧区间，`VideoDecodeStage`（`hold = true`）直接从 `FrameReorderBuffer` 零解码复用当前源帧（CFR Frame Hold）；
-   - **降帧率**（如 `60fps` 素材按 `24fps` 泵出）：`VideoDecodeStage` 解码推进并经 `prune_forward` 实时丢弃跨过的中间源帧（CFR Frame Drop）。
+   - **升帧率**（如 `30fps` 素材按 `60fps` 泵出）：相邻 `timeline_ts` 落在同一源帧区间，`ClipDecoder`（`hold = true`）直接从 `FrameReorderBuffer` 零解码复用当前源帧（CFR Frame Hold）；
+   - **降帧率**（如 `60fps` 素材按 `24fps` 泵出）：`ClipDecoder` 解码推进并经 `prune_forward` 实时丢弃跨过的中间源帧（CFR Frame Drop）。
 4. **对 GPU 特效层、编码层与音频层的影响**：
    - **特效/转场层**：所有关键帧插值、转场进度与特效统一基于 `token.timeline_ts`（纳秒时刻）求值而非按帧序号计数，改变 `fps` 不会改变动画快慢，仅改变时间采样密度；
    - **编码与封装层**：`ExportVideoOptions::fps`（`num, den`）同步决定总导出帧数、编码器 `time_base / framerate`、`keyframe_interval` 换算出的 `gop_size`、`preset_auto` 自动码控的像素吞吐率，以及 `IMuxer` 写入 MP4 `mdhd / stts` 的流时间基；
-   - **音频层（`AudioFlow`）**：完全运行在采样率域（如 `48kHz` `SampleRange`），与视频 `fps` 正交无关，仅在交错封装时按当前视频已提交的纳秒 PTS 水位协同步进。
+   - **音频层（`AudioPipeline`）**：完全运行在采样率域（如 `48kHz` `SampleRange`），与视频 `fps` 正交无关，仅在交错封装时按当前视频已提交的纳秒 PTS 水位协同步进。
 
 ---
 
@@ -255,7 +253,7 @@ flowchart LR
 | **速度/压缩比** | `EncoderSpeedPreset` (`fast / balanced / quality`) | `-preset veryfast / medium / slow` | `RealTime = false`（离线高质量模式）+ `PrioritizeEncodingSpeedOverQuality` | `KEY_PRIORITY` / `KEY_COMPLEXITY` |
 | **GOP / 全 I 帧** | `keyframe_interval`（`0` = All-Intra）+ `max_b_frames` | `gop_size`、`max_b_frames`、`+cgop` | `MaxKeyFrameInterval` + `MaxKeyFrameIntervalDuration` + `AllowFrameReordering` | `KEY_I_FRAME_INTERVAL` + `KEY_MAX_B_FRAMES` |
 | **色彩防偏色** | `hal::ColorInfo`（默认 BT.709 SDR Limited） | 写入 `AVCodecContext` VUI + 容器 `colr (nclx)` | 写入 `CVBuffer` / `VTCompression` ColorPrimaries/Transfer/YCbCrMatrix | `KEY_COLOR_STANDARD / TRANSFER / RANGE` |
-| **流式秒开** | `MuxOptions::fast_start = true` | `movflags=+faststart`（`write_trailer` 时前置 `moov`） | 同左（统一复用 `ffmpeg::MuxStage`） | 同左 |
+| **流式秒开** | `MuxOptions::fast_start = true` | `movflags=+faststart`（`write_trailer` 时前置 `moov`） | 同左（统一复用 `ffmpeg::Muxer`） | 同左 |
 
 ### 6.2 `ExportConfig` 与 `MediaFlowExporter`
 
@@ -550,11 +548,11 @@ class MediaFlowEditor {
    - 实现 `ffmpeg::FFmpegSoftVideoEncoder : public hal::IVideoEncoder`（支持 H.264 / HEVC，自动协商 `libx264`/`libx265` 或内置编码器，处理 `BGRA8 → YUV420P` 转换、多包排空与 `stream_params()` SPS/PPS 提取）；
    - 单测覆盖：校验不同码控档位（如 High vs Low 码率/体积显著差异、All-Intra 每帧关键帧、无 B 帧模式、`fast_start` `moov` 前置），并经 `MediaStreamReader` + `FFmpegSoftVideoDecoder` 回读校验总帧数、分辨率、色彩元数据与单调 PTS。
 2. **Step 2 — 既有双图上移至 `MediaFlowEditor` 与特效/渲染组件所有权解耦**
-   - 不引入新抽象层：将现有的双图组合（原 [player_graph.hpp](../src/mediaflow/editor/player_graph.hpp) 中的 `VideoFlow` + `AudioFlow` + `FlowEpochBarrier`）从 `MediaFlowPlayer` 内部上移归 `MediaFlowEditor` 直接持有；
-   - 解除 `VideoSurface::renderer()` 的所有权倒挂：将特效/合成渲染器（当前为 CPU `DesktopRenderer`，未来对接 GPU `EffectEngine`）一并归 `MediaFlowEditor` 常驻持有，并将 `UploadStage` / `CompositorStage` 绑定到渲染组件的专属 `IGpuContext::executor()`；
-   - 支持在不销毁 `Reader / Decoder / EffectEngine`（且保持 `canvas` FBO 尺寸不变）的前提下热切换 `VideoFlow` / `AudioFlow` 的末端 Sink，保持现有 490+ 预览与播控单测 100% 零回归。
+   - 不引入新抽象层：将现有的双图组合（原 [player_graph.hpp](../src/mediaflow/editor/player_graph.hpp) 中的 `VideoPipeline` + `AudioPipeline` + `EpochBarrier`）从 `MediaFlowPlayer` 内部上移归 `MediaFlowEditor` 直接持有；
+   - 解除 `VideoSurface::renderer()` 的所有权倒挂：将渲染器（当前支持 CPU / Vulkan / Metal，未来对接 GPU `EffectEngine`）一并归 `MediaFlowEditor` 常驻持有，并将渲染算子绑定到渲染组件的专属 `IGpuContext::executor()`；
+   - 支持在不销毁 `ClipSessionManager / RenderGraphEvaluator`（且保持 `canvas` FBO 尺寸不变）的前提下热切换 `VideoPipeline` / `AudioPipeline` 的末端 Sink，保持现有预览与播控单测 100% 零回归。
 3. **Step 3 — `MediaFlowExporter` 离线驱动、编码前重采样、音视频交错与原子落盘**
-   - 串接 `TokenPump(export_output)` + `ExportSinkStage`（窗口保序 + CFR 黑帧补齐）+ 编码前 `Resample (canvas → 目标导出分辨率) + ToYuv` + `IVideoEncoder` + `AudioFlow(offline)` + `ffmpeg::AudioEncoder` + `ffmpeg::MuxStage`；
+   - 串接 `TokenPump(export_output)` + `ExportSink`（窗口保序 + CFR 黑帧补齐）+ 编码前 `Resample (canvas → 目标导出分辨率) + ToYuv` + `IVideoEncoder` + `AudioPipeline(offline)` + `ffmpeg::AudioEncoder` + `ffmpeg::Muxer`；
    - 实现音视频窗口协同步进、`start / cancel / wait / snapshot`、同目录 `.part` 临时文件写入、`write_trailer + close` 后原子重命名替换，以及取消/失败时的临时文件清理；
    - 单测覆盖：多轨画中画 + 变速 + 倒放 + 内嵌/独立音频草稿导出成 MP4，回读验证音视频时长一致、无丢帧；校验中途 `cancel()` 零 UAF、不残留 `.part` 文件且**不破坏已存在的同名旧目标文件**。
 4. **Step 4 — `MediaFlowEditor::clone()` 与 `retarget` 全闭环 + 平台硬编扩展**

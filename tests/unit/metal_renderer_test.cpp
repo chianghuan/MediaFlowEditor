@@ -7,7 +7,8 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
-#include "mediaflow/core/runtime/video_flow.hpp"
+#include "mediaflow/core/runtime/video_result.hpp"
+#include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/hal/renderer.hpp"
 #include "mediaflow/platform/apple/metal_renderer.hpp"
 #include "support/test_framework.hpp"
@@ -17,7 +18,7 @@ namespace {
 using mediaflow::core::BufferHandle;
 using mediaflow::core::FrameBufferPool;
 using mediaflow::core::FrameRef;
-using mediaflow::core::StageStatus;
+using mediaflow::core::ExecStatus;
 using mediaflow::core::VideoResult;
 using mediaflow::core::VideoToken;
 using mediaflow::hal::BitDepth;

@@ -8,7 +8,7 @@
 // 原理：
 // - 音频设备回调每消费 N 帧有效混音样本，调用 on_frames_consumed(N, device_latency)
 //   更新原子采样计数与最新回调时间戳（无锁、无分配，可安全在设备回调线程执行）；
-// - 视频侧（PreviewSinkStage / 过期早停）通过统一 IMediaClock::snapshot() 查询：
+// - 视频侧（PreviewSink / 过期早停）通过统一 IMediaClock::snapshot() 查询：
 //     playhead = anchor_playhead + ((played_samples / sample_rate) + clamped_wall_interp) * speed
 //                - device_latency
 //   天然对齐到声音真实从耳机/扬声器出来的时刻（自动补偿蓝牙耳机等硬件延迟）。

@@ -17,12 +17,11 @@ add_executable(mediaflow_unit_tests
   unit/core_smoke_test.cpp
   unit/coroutine_smoke_test.cpp
   unit/coroutine_task_test.cpp
-  unit/demux_stage_test.cpp
+  unit/clip_demuxer_test.cpp
   unit/draft_asset_test.cpp
   unit/draft_loader_test.cpp
   unit/draft_path_test.cpp
   unit/packet_prefetch_test.cpp
-  unit/effect_stage_test.cpp
   unit/epoch_cancel_test.cpp
   unit/error_trace_test.cpp
   unit/output_sink_test.cpp
@@ -31,8 +30,6 @@ add_executable(mediaflow_unit_tests
   unit/serial_executor_test.cpp
   unit/frame_allocator_test.cpp
   unit/frame_ref_test.cpp
-  unit/flow_test.cpp
-  unit/flow_compiler_test.cpp
   unit/keyframe_index_test.cpp
   unit/lifecycle_test.cpp
   unit/observability_test.cpp
@@ -44,14 +41,11 @@ add_executable(mediaflow_unit_tests
   unit/timer_executor_test.cpp
   unit/token_admission_test.cpp
   unit/token_pump_test.cpp
-  unit/track_fallback_test.cpp
-  unit/track_join_test.cpp
   unit/transport_test.cpp
   unit/thread_name_test.cpp
   unit/video_decoder_test.cpp
   unit/clip_decoder_test.cpp
   unit/clip_session_manager_test.cpp
-  unit/video_encode_mux_stage_test.cpp
 )
 
 target_link_libraries(mediaflow_unit_tests PRIVATE mediaflow_test_support mediaflow::pipeline mediaflow_hal_mock)
@@ -105,7 +99,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
 
   # 编辑器层依赖 ffmpeg 读取/解码，其用例随 ffmpeg 一起注册。
   target_sources(mediaflow_unit_tests PRIVATE
-    unit/audio_flow_test.cpp
+    unit/audio_pipeline_test.cpp
     unit/display_orientation_test.cpp
     unit/editor_test.cpp
     unit/exporter_test.cpp

@@ -21,7 +21,7 @@
 #include "mediaflow/editor/editor_runtime.hpp"
 #include "mediaflow/editor/player.hpp"
 #include "mediaflow/editor/surface.hpp"
-#include "mediaflow/editor/video_flow.hpp"
+#include "mediaflow/editor/video_pipeline.hpp"
 #include "mediaflow/hal/mock/mock_renderer.hpp"
 #include "support/test_framework.hpp"
 
@@ -140,7 +140,7 @@ class FakeSurface final : public VideoSurface {
 
   SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-  void on_flow_destroy() noexcept override { destroyed_.fetch_add(1, std::memory_order_acq_rel); }
+  void on_pipeline_destroy() noexcept override { destroyed_.fetch_add(1, std::memory_order_acq_rel); }
 
   std::size_t presented() const noexcept { return presented_.load(std::memory_order_acquire); }
   std::size_t destroyed() const noexcept { return destroyed_.load(std::memory_order_acquire); }
@@ -374,10 +374,10 @@ TEST(Editor, MissingAssetKeepsClipOffline) {
   EXPECT_EQ(surface.destroyed(), std::size_t{1});
 }
 
-TEST(EditorVideoFlow, MixedContentDoesNotBuildAudioChain) {
+TEST(EditorVideoPipeline, MixedContentDoesNotBuildAudioChain) {
   mediaflow::editor::EditorRuntime runtime{30};
   FakeSurface surface;
-  mediaflow::editor::VideoFlow flow(runtime, surface);
+  mediaflow::editor::VideoPipeline flow(runtime, surface);
 
   mediaflow::editor::PlayerContent content;
   content.canvas_width = 640;
@@ -397,23 +397,23 @@ TEST(EditorVideoFlow, MixedContentDoesNotBuildAudioChain) {
   ASSERT_TRUE(content.timeline.add_clip(audio).ok());
   content.track_kinds.emplace(audio.track, mediaflow::editor::TrackKind::audio);
 
-  const mediaflow::core::VideoFlowUpdateResult compiled = flow.compile(content);
+  const mediaflow::editor::VideoCompileResult compiled = flow.compile(content);
   ASSERT_TRUE(compiled.ok());
   EXPECT_EQ(compiled.created_tracks, std::size_t{0});
   EXPECT_TRUE(compiled.tracks.empty());
   EXPECT_TRUE(flow.sink() != nullptr);
 }
 
-TEST(EditorVideoFlow, RepeatedCompileFailedAssemblyAndShutdownAreSafe) {
+TEST(EditorVideoPipeline, RepeatedCompileFailedAssemblyAndShutdownAreSafe) {
   mediaflow::editor::EditorRuntime runtime{30};
   FakeSurface surface;
-  mediaflow::editor::VideoFlow flow(runtime, surface);
+  mediaflow::editor::VideoPipeline flow(runtime, surface);
 
   mediaflow::editor::PlayerContent empty;
   empty.canvas_width = 640;
   empty.canvas_height = 360;
   ASSERT_TRUE(flow.compile(empty).ok());
-  mediaflow::core::PreviewSinkStage* sink = flow.sink();
+  mediaflow::core::PreviewSink* sink = flow.sink();
   ASSERT_TRUE(sink != nullptr);
   ASSERT_TRUE(flow.compile(empty).ok());
   EXPECT_EQ(flow.sink(), sink);
@@ -627,7 +627,7 @@ struct RenderBlockGate {
   bool armed = false;
   bool entered = false;
   bool released = false;
-  std::atomic<std::size_t> on_flow_destroy_calls{0};
+  std::atomic<std::size_t> on_pipeline_destroy_calls{0};
   std::atomic<bool> surface_alive{false};
   std::mutex destruct_mutex;
   std::condition_variable destruct_cv;
@@ -723,8 +723,8 @@ class BlockingSurface final : public VideoSurface {
   SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
   mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
 
-  void on_flow_destroy() noexcept override {
-    gate_->on_flow_destroy_calls.fetch_add(1, std::memory_order_acq_rel);
+  void on_pipeline_destroy() noexcept override {
+    gate_->on_pipeline_destroy_calls.fetch_add(1, std::memory_order_acq_rel);
   }
 
   std::size_t presented() const noexcept { return presented_.load(std::memory_order_relaxed); }
@@ -781,21 +781,21 @@ TEST(EditorPlayer, DetachTimeoutReapsSafelyOnBlockedRender) {
   ASSERT_TRUE(gate->wait_entered());
 
   // 渲染器卡死超过 drain_timeout：detach_surface 必须快速返回 timeout，
-  // 且绝不能在在途协程尚未退出前调用 on_flow_destroy 强拆图。
+  // 且绝不能在在途协程尚未退出前调用 on_pipeline_destroy 强拆图。
   const Status detached = editor->detach_surface();
   EXPECT_TRUE(detached.error() == ErrorCode::timeout);
   EXPECT_FALSE(editor->surface_attached());
-  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{0});
+  EXPECT_EQ(gate->on_pipeline_destroy_calls.load(std::memory_order_acquire), std::size_t{0});
 
   // 宿主立即释放编辑器与输出面的强引用：后台收尸线程应继续保活直到渲染线程返回。
   editor.reset();
   surface.reset();
   EXPECT_TRUE(gate->surface_alive.load(std::memory_order_acquire));
 
-  // 放行卡死的渲染器：后台收尸线程在在途归零后安全执行 on_flow_destroy 并析构输出面。
+  // 放行卡死的渲染器：后台收尸线程在在途归零后安全执行 on_pipeline_destroy 并析构输出面。
   gate->release();
   ASSERT_TRUE(gate->wait_surface_destructed());
-  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
+  EXPECT_EQ(gate->on_pipeline_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
 }
 
 TEST(EditorPlayer, RefreshFrameTimeoutTrackedAndReapedSafely) {
@@ -832,7 +832,7 @@ TEST(EditorPlayer, RefreshFrameTimeoutTrackedAndReapedSafely) {
   // run_refresh 已纳入统一在途计数：立刻 detach 不得 0ms 强拆，而是超时转交后台收尸。
   const Status detached = editor->detach_surface();
   EXPECT_TRUE(detached.error() == ErrorCode::timeout);
-  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{0});
+  EXPECT_EQ(gate->on_pipeline_destroy_calls.load(std::memory_order_acquire), std::size_t{0});
 
   editor.reset();
   surface.reset();
@@ -840,7 +840,7 @@ TEST(EditorPlayer, RefreshFrameTimeoutTrackedAndReapedSafely) {
 
   gate->release();
   ASSERT_TRUE(gate->wait_surface_destructed());
-  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
+  EXPECT_EQ(gate->on_pipeline_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
 }
 
 TEST(EditorPlayer, SeekAndRebuildFailWithTimeoutWhenDrainBlocked) {
@@ -881,7 +881,7 @@ TEST(EditorPlayer, SeekAndRebuildFailWithTimeoutWhenDrainBlocked) {
   ASSERT_TRUE(editor.load(kEmptyDraftWide).ok());
   EXPECT_EQ(editor.canvas_width(), std::uint32_t{800});
   EXPECT_TRUE(editor.detach_surface().ok());
-  EXPECT_EQ(gate->on_flow_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
+  EXPECT_EQ(gate->on_pipeline_destroy_calls.load(std::memory_order_acquire), std::size_t{1});
 }
 
 TEST(EditorPlayer, StopAndStoppedSeekRefreshDisplayedFrame) {
@@ -989,7 +989,7 @@ TEST(EditorPlayer, ProgressCallbackReachesExactOneOnNaturalCompletion) {
   ASSERT_TRUE(editor.detach_surface().ok());
 }
 
-TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
+TEST(EditorVideoPipeline, ReplaceSinkPreservesWarmTrackChains) {
   const std::optional<std::filesystem::path> media = resolve_repo_media();
   ASSERT_TRUE(media.has_value());
 
@@ -1005,7 +1005,7 @@ TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
     std::size_t committed = 0;
   } committer;
 
-  mediaflow::editor::VideoFlow flow(runtime, renderer, &preview_surface);
+  mediaflow::editor::VideoPipeline flow(runtime, renderer, &preview_surface);
   mediaflow::editor::PlayerContent content;
   content.canvas_width = 320;
   content.canvas_height = 180;
@@ -1026,7 +1026,7 @@ TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
   ASSERT_TRUE(flow.sink() != nullptr);
   ASSERT_TRUE(flow.export_sink() == nullptr);
 
-  // 原位热切换到 ExportSinkStage：保留既有轨道链（track_count 不变），可执行导出帧提交。
+  // 原位热切换到 ExportSink：保留既有轨道链（track_count 不变），可执行导出帧提交。
   ASSERT_TRUE(flow.attach_export_sink(committer).ok());
   EXPECT_EQ(flow.track_count(), std::size_t{1});
   EXPECT_TRUE(flow.sink() == nullptr);
@@ -1037,14 +1037,11 @@ TEST(EditorVideoFlow, ReplaceSinkPreservesWarmTrackChains) {
   token.context.epoch = 1;
   token.context.output_kind = mediaflow::core::OutputKind::export_;
   token.timeline_ts = std::chrono::nanoseconds::zero();
-  token.clip_plan = true;
-  token.clips = mediaflow::core::resolve_clip_requests(content.timeline, token.timeline_ts);
-  token.active_tracks = {10};
   const auto res = mediaflow::core::sync_wait(flow.execute(token));
-  EXPECT_TRUE(res.status == mediaflow::core::StageStatus::ok);
+  EXPECT_TRUE(res.status == mediaflow::core::ExecStatus::ok);
   EXPECT_EQ(committer.committed, std::size_t{1});
 
-  // 再热切回 PreviewSinkStage：轨道链依然原位保留。
+  // 再热切回 PreviewSink：轨道链依然原位保留。
   ASSERT_TRUE(flow.attach_preview_sink(preview_surface).ok());
   EXPECT_EQ(flow.track_count(), std::size_t{1});
   EXPECT_TRUE(flow.sink() != nullptr);
@@ -1133,7 +1130,7 @@ TEST(EditorPlayer, SlowScrubUnderHighDecodeLatencyDoesNotOscillateToKeyframe) {
     }
     SurfaceInfo info() const override { return SurfaceInfo{640, 360}; }
     mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-    void on_flow_destroy() noexcept override {}
+    void on_pipeline_destroy() noexcept override {}
 
     std::size_t keyframe_steps() const noexcept {
       return keyframe_steps_.load(std::memory_order_acquire);
@@ -1215,7 +1212,7 @@ TEST(EditorPlayer, Draft12BackwardScrub4To6sIsMonotonic) {
     }
     SurfaceInfo info() const override { return SurfaceInfo{1280, 720}; }
     mediaflow::hal::IRenderer& renderer() noexcept override { return renderer_; }
-    void on_flow_destroy() noexcept override {}
+    void on_pipeline_destroy() noexcept override {}
 
     std::vector<std::pair<std::chrono::nanoseconds, mediaflow::core::SeekAccuracy>> steps() const {
       std::lock_guard<std::mutex> lock(mu_);

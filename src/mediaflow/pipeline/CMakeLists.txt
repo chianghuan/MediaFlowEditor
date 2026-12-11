@@ -8,11 +8,10 @@
 # 主要组件：
 #   scrub_planner        拖动解码策略（不依赖 hal）
 #   packet_prefetch      容器读的异步预读缓存（IO 与解码并行）
-#   demux_stage          容器解复用（只依赖 hal 的包抽象）
+#   clip_demuxer         容器解复用（只依赖 hal 的包抽象）
 #   frame_reorder        解码产物按 pts 呈现重排
 #   clip_decoder         无 Stage 壳的视频片段解码器（基于 run_on，实例持久复用、flush、失败映射）
 #   clip_session_manager 按 ClipId 的 5 态解码会话生命周期管理器
-#   video_encode_stage / muxer_stage 离线导出编码与封装 Stage
 
 # 按目标 CPU 架构隔离 SIMD 像素内核编译单元：
 #   - ARM64（macOS/iOS/Android/Linux/Win-ARM64）：编译 pixel_kernels_neon.cpp
@@ -40,13 +39,11 @@ endif()
 add_library(mediaflow_pipeline STATIC
   scrub_planner.cpp
   packet_prefetch.cpp
-  demux_stage.cpp
+  clip_demuxer.cpp
   frame_reorder.cpp
   clip_decoder.cpp
   clip_session_manager.cpp
   video_frame.cpp
-  video_encode_stage.cpp
-  muxer_stage.cpp
   ${mediaflow_simd_sources}
 )
 

@@ -8,10 +8,8 @@
 
 | 组件 | 路径 | 当前状态 | 能力 |
 |---|---|---|---|
-| `CompositorStage` | `src/mediaflow/pipeline/compositor_stage.hpp` | 已接入 `VideoFlow` | 多轨图层叠加、2D 变换（平移/缩放/旋转）、透明度、混合模式（`source_over` / `add` / `multiply`） |
-| `TransformStage` | `src/mediaflow/pipeline/transform_stage.hpp` | 已接入 `VideoFlow` | 2D 缩放 / 旋转 / 水平翻转（当前用于展示朝向归一化） |
-| `VideoEffectStage` | `src/mediaflow/pipeline/video_effect_stage.hpp` | 已实现（未接入 `VideoFlow`） | 3D LUT 调色滤镜 + 透明度（`rgba8`） |
-| `TransitionStage` | `src/mediaflow/pipeline/transition_stage.hpp` | 已实现（未接入 `VideoFlow`） | 双片段转场混合 |
+| `RenderPlan` / `FrameGraphExecutor` | `src/mediaflow/core/runtime/render_plan.hpp` | 已接入 `VideoPipeline` | 每帧声明式微 DAG：多轨图层叠加（`CompositorOp`）、2D 变换/朝向归一化（`ColorNormalizeOp`）、滤镜（`EffectOp`）、交叠转场（`TransitionOp`）、跨轨遮罩（`MatteApplyOp`）与复合片段嵌套 |
+| `RenderGraphEvaluator` + `IRenderer` | `src/mediaflow/editor/render_graph_evaluator.hpp` | 已接入 `VideoPipeline`（支持 CPU / Metal / Vulkan） | 节点求值后端、纹理上传/色转/旋转翻转、混合模式（`source_over` / `add` / `multiply`） |
 | `IAudioEffect` | `src/mediaflow/hal/audio_effect.hpp` | HAL 抽象与 Mock | 音频效果器接口 |
 
 ---
@@ -101,7 +99,7 @@ ISF 是一套开源规范，通过在 `.fs`（Fragment Shader）文件顶部嵌�
 | **ISF 官方基础滤镜库** | 开源（Vidvox） | 上百个常用滤镜、模糊、色彩、变形、转场源码 | https://github.com/mrRay/ISF_Files |
 | **GL Transitions** | **MIT** | 60+ 高质量开源视频转场，统一 `vec4 transition(vec2 uv)` + `progress` 接口 | https://gl-transitions.com/gallery <br> https://github.com/gl-transitions/gl-transitions |
 | **Shadertoy** | 各作品独立（注意 CC-BY-NC，商用需逐个核查） | 海量 2D/3D 创意特效、故障风、光效、扭曲、粒子灵感与源码 | https://www.shadertoy.com |
-| **HaldCLUT / `.cube` 3D LUT** | 开源 | 经典胶片模拟调色 LUT，可转 `.cube` 直接接入现有 `VideoEffectStage` | https://github.com/cedeber/hald-clut |
+| **HaldCLUT / `.cube` 3D LUT** | 开源 | 经典胶片模拟调色 LUT，可转 `.cube` 直接接入 `RenderPlan` 的 `EffectOp` | https://github.com/cedeber/hald-clut |
 | **OpenFX (OFX)** | BSD | DaVinci Resolve / Nuke 桌面专业插件标准（偏桌面专业路线，轻量/移动端偏重） | https://openeffects.org |
 | **商业 Effect SDK** | 商业授权 | 若需海量潮流贴纸、美颜、3D 道具等运营级素材库，可通过 `BackendRegistry` 封装接入（如火山引擎/优图/相芯等） | — |
 
@@ -111,12 +109,12 @@ ISF 是一套开源规范，通过在 `.fs`（Fragment Shader）文件顶部嵌�
 
 ### 5.1 架构落点与图像处理关键点
 
-- **挂载位置**：必须是 **Per-Track（单轨）Stage**，位于 `CompositorStage` 之前，允许多轨并行抠像。
+- **挂载位置**：必须是 **Per-Track（单轨）算子节点**（如 `RenderPlan` 中的 `EffectOp` / `MatteApplyOp`），位于 `CompositorOp` 之前，允许多轨并行抠像。
   - **Chroma Key（绿幕/蓝幕）**：纯数学无状态（YCbCr 色度距离 + 软阈值羽化 + **Spill Suppression 溢色抑制**），CPU SIMD 即可 1080p 实时；跨平台无差异，适合 P0 优先落地，跑通整条 Alpha 合成与参数快照链路。
-  - **AI 人像/主体抠像**：**必须放在 `TransformStage` 之后**（旋转/翻转归一化后再推理，避免竖拍画面未转正导致模型精度暴跌）。
+  - **AI 人像/主体抠像**：**必须放在 `ColorNormalizeOp` 之后**（旋转/翻转归一化后再推理，避免竖拍画面未转正导致模型精度暴跌）。
 - **Alpha 语义与内部拆分**：
-  - 全链路严格统一 `Straight` vs `Premultiplied Alpha` 与 `CompositorStage::BlendMode::source_over`；
-  - Stage 内部按 **`生成 R8 Mask → Mask 后处理（腐蚀/膨胀/羽化） → 溢色抑制 & 写回 Alpha`** 拆解，便于后续扩展多蒙版与迁移 GPU。
+  - 全链路严格统一 `Straight` vs `Premultiplied Alpha` 与 `BlendMode::source_over`；
+  - 算子内部按 **`生成 R8 Mask → Mask 后处理（腐蚀/膨胀/羽化） → 溢色抑制 & 写回 Alpha`** 拆解，便于后续扩展多蒙版与迁移 GPU。
 - **AI 性能与剪辑交互**：
   - **低分推理 + 原图 Fast Guided Filter 引导上采样**（256~512 边长推理，速度提升 5~10 倍且发丝清晰）；
   - 复用 `token.scrub.active`（Scrub 降精度/快路径）与 `OutputKind::export_`（导出全精度）；
@@ -129,7 +127,7 @@ ISF 是一套开源规范，通过在 `.fs`（Fragment Shader）文件顶部嵌�
 1. `BackendKind` 新增 `matting`，在 `src/mediaflow/hal/matting.hpp` 定义纯跨平台 `IMattingBackend`；
 2. `platform/apple/` 实现基于 Apple `Vision.framework` 的后端（仅 Apple CMake 链接）；
 3. 上层 UI 通过 `backends().available(BackendKind::matting)` 做运行时能力发现；
-4. **跨平台草稿降级**：`draft/` 始终无损解析并保留抠像配置；无可用后端时，预览跳过挂载 `MattingStage` 透传原画面并写入 `editor.warnings()`，导出支持 Strict 模式明确报错；
+4. **跨平台草稿降级**：`draft/` 始终无损解析并保留抠像配置；无可用后端时，预览跳过挂载 `MattingOp` 透传原画面并写入 `editor.warnings()`，导出支持 Strict 模式明确报错；
 5. `hal/mock/` 提供 `MockMattingBackend` 保证 Windows/Linux CI 全链路覆盖；未来 Windows 接入 `ONNX Runtime + DirectML` 只需注册后端，核心层零改动。
 
 ### 5.3 开源 Matting 算法与协议对比
@@ -180,9 +178,9 @@ ISF 是一套开源规范，通过在 `.fs`（Fragment Shader）文件顶部嵌�
 
 在 `MediaFlowEditor` 的音频架构中，音频能力应严格按实时性分为两类：
 
-1. **实时效果器（实现 `hal::IAudioEffect`，挂入 `AudioFlow` 轨道链）**：
+1. **实时效果器（实现 `hal::IAudioEffect`，挂入 `AudioPipeline` 轨道处理链）**：
    - 包括基础变声（音高/共振峰调节）、变速不变调、实时人声降噪、EQ / 压缩 / 混响；
-   - 要求固定帧块、无阻塞、低延迟，播放与导出共享同一条 `AudioFlow` 确定性执行。
+   - 要求固定帧块、无阻塞、低延迟，播放与导出共享同一条 `AudioPipeline` 确定性执行。
 2. **离线分析 / 生成任务（独立于播放热路径，产出字幕或新音频素材）**：
    - **STT + VAD**：复用 `MediaStreamReader` 解码音轨，离线产出词级时间戳字幕轨（SubtitleTrack）或静音剪除区间；
    - **TTS / 仿声 / AI 变声 / 人声分离**：离线生成新的音频文件（WAV / AAC）作为普通 Clip 挂入音频轨，播放、Scrub、倒放与导出零推理开销，天然跨平台。
@@ -256,7 +254,7 @@ ISF 是一套开源规范，通过在 `.fs`（Fragment Shader）文件顶部嵌�
 ## 9. 推荐演进路线摘要
 
 1. **近期（CPU 阶段即可出效果）**：
-   - 将已有 `VideoEffectStage`（补 `.cube` 3D LUT 解析）与 `TransitionStage` 接入 `VideoFlow`；
+   - 在 `RenderGraphEvaluator` 中补齐 `.cube` 3D LUT 解析与内置基础滤镜/转场算子；
    - 实现跨平台 CPU SIMD **Chroma Key（绿幕抠像）**，跑通全链路 Alpha 合成与参数快照；
    - 音频侧可率先通过 `hal::IAudioEffect` 接入 `Signalsmith Stretch`（变声/变速）与 `RNNoise` / `DeepFilterNet`（降噪）；
    - （可选）接入 `MediaStreamReader` 离线分析通道 + `NanoTrack` / Apple `Vision` 落地目标追踪，或 `sherpa-onnx` 落地离线 STT 自动字幕与 VAD 剪气口。

@@ -1,6 +1,6 @@
 # MediaFlow Scrub：拖动式 Seek 的取消、解码与上屏策略
 
-本文说明播放器拖动进度条（scrub）时的运行时策略：哪些在途帧应该继续、哪些必须作废、解码器如何选择顺序解码或跳关键帧、以及汇点如何决定上屏。阅读前建议先了解 [flow.md](flow.md) 的运行期 DAG、[stage.md](stage.md) 的阶段契约与 [timeline.md](timeline.md) 的时间映射。
+本文说明播放器拖动进度条（scrub）时的运行时策略：哪些在途帧应该继续、哪些必须作废、解码器如何选择顺序解码或跳关键帧、以及汇点如何决定上屏。阅读前建议先了解 [render_plan_architecture.md](render_plan_architecture.md) 的视频渲染管线与 [timeline.md](timeline.md) 的时间映射。
 
 源码：
 
@@ -9,7 +9,7 @@
 - [request.hpp](../src/mediaflow/core/runtime/request.hpp) / [video_token.hpp](../src/mediaflow/core/runtime/video_token.hpp)：`TokenContext` / `VideoToken` 的代次快照与 `stale()` / `cancelled()`
 - [keyframe_index.hpp](../src/mediaflow/core/runtime/keyframe_index.hpp) / [keyframe_index.cpp](../src/mediaflow/core/runtime/keyframe_index.cpp)：关键帧索引
 - [scrub_planner.hpp](../src/mediaflow/pipeline/scrub_planner.hpp) / [scrub_planner.cpp](../src/mediaflow/pipeline/scrub_planner.cpp)：解码策略（顺序续解 / 关键帧跳转 / supersede）
-- 规划中：`ScrubDecodeStage`、`ScrubController`、`PreviewSinkStage` 的 scrub/final 模式接入（当前 `PreviewSinkStage` 已实现播放态主时钟节律呈现与暂停态 `immediate_present` 刷新）
+- 规划中：`ScrubController`、`PreviewSink` 的 scrub/final 模式接入（当前 `ClipDecoder` 已内置 `ScrubPlanner` 策略与关键帧模式，`PreviewSink` 已实现播放态主时钟节律呈现与暂停态 `immediate_present` 刷新）
 
 ## 1. 定位与范围
 
@@ -43,7 +43,7 @@ bool VideoToken::stale() const noexcept { return context.stale(); }
 bool VideoToken::cancelled() const noexcept { return context.cancelled(); }
 ```
 
-代次单调递增，旧 token 不会复活；`CancelView` 只保存指向 `EpochSource` 内部原子量的指针，生命周期必须覆盖所有 token 与 Flow。
+代次单调递增，旧 token 不会复活；`CancelView` 只保存指向 `EpochSource` 内部原子量的指针，生命周期必须覆盖所有 token 与管线。
 
 ### 2.2 操作与语义
 
@@ -270,7 +270,7 @@ sequenceDiagram
 | `ScrubPlanner`（顺序 / 关键帧决策、帧预算、落点回退、supersede 收尾） | 已实现 |
 | `Metrics` 分阶段耗时打点基础设施 | 已实现 |
 | 结果携带 `source_ts` | 待实现 |
-| `ScrubDecodeStage`（执行计划） | 待实现 |
+| `ClipDecoder` 内置 Scrub 解码与关键帧模式 | 已实现 |
 | `ScrubController`（速度估计、滞回、settle 触发） | 待实现 |
-| `PreviewSinkStage` scrub/final 模式与单调游标 | 待实现 |
+| `PreviewSink` scrub/final 模式与单调游标 | 待实现 |
 | Scrub 专用观测指标 | 待随 `ScrubController` 接入 |
