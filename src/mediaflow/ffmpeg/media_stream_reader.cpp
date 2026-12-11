@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Jiang Huan. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
 
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
+#include "mediaflow/ffmpeg/color_mapping.hpp"
 #include "mediaflow/ffmpeg/display_orientation.hpp"
 
 #include <algorithm>
@@ -46,7 +47,7 @@ std::size_t packet_footprint(const EncodedPacket& packet) noexcept {
 
 }  // namespace
 
-class MultiStreamReader::Impl {
+class MediaStreamReader::Impl {
  public:
   explicit Impl(ReaderOptions options) : options_(std::move(options)) {}
   ~Impl() { close(); }
@@ -321,6 +322,9 @@ class MultiStreamReader::Impl {
         info.video.sar_num = sar_num;
         info.video.sar_den = sar_den;
         info.video.codec_name = codec_name(parameters->codec_id);
+        info.video.color = extract_av_color_info(
+            parameters->color_primaries, parameters->color_trc, parameters->color_space,
+            parameters->color_range, static_cast<AVPixelFormat>(parameters->format));
         state.has_video_codec = parameters->codec_id == AV_CODEC_ID_H264 ||
                                 parameters->codec_id == AV_CODEC_ID_HEVC;
         state.video_codec = parameters->codec_id == AV_CODEC_ID_HEVC ? VideoCodec::hevc
@@ -629,46 +633,46 @@ class MultiStreamReader::Impl {
   std::atomic<bool> io_interrupted_{false};
 };
 
-MultiStreamReader::MultiStreamReader(ReaderOptions options)
+MediaStreamReader::MediaStreamReader(ReaderOptions options)
     : impl_(std::make_unique<Impl>(std::move(options))) {}
 
-MultiStreamReader::~MultiStreamReader() = default;
+MediaStreamReader::~MediaStreamReader() = default;
 
-core::Expected<ContainerInfo> MultiStreamReader::open(const std::string& path) {
+core::Expected<ContainerInfo> MediaStreamReader::open(const std::string& path) {
   return impl_->open(path);
 }
 
-core::Status MultiStreamReader::seek(std::chrono::nanoseconds timeline_ts) {
+core::Status MediaStreamReader::seek(std::chrono::nanoseconds timeline_ts) {
   return impl_->seek(timeline_ts);
 }
 
-core::Expected<SeekOutcome> MultiStreamReader::seek(std::chrono::nanoseconds timeline_ts,
+core::Expected<SeekOutcome> MediaStreamReader::seek(std::chrono::nanoseconds timeline_ts,
                                                     SeekOptions options) {
   return impl_->seek(timeline_ts, options);
 }
 
-core::Task<core::Expected<EncodedPacket>> MultiStreamReader::next_packet(StreamKind kind) {
+core::Task<core::Expected<EncodedPacket>> MediaStreamReader::next_packet(StreamKind kind) {
   co_return impl_->next_packet(kind);
 }
 
-core::Status MultiStreamReader::flush() { return impl_->flush(); }
+core::Status MediaStreamReader::flush() { return impl_->flush(); }
 
-void MultiStreamReader::set_abort(bool abort) noexcept { impl_->set_abort(abort); }
+void MediaStreamReader::set_abort(bool abort) noexcept { impl_->set_abort(abort); }
 
-bool MultiStreamReader::aborting() const noexcept { return impl_->aborting(); }
+bool MediaStreamReader::aborting() const noexcept { return impl_->aborting(); }
 
-void MultiStreamReader::close() noexcept { impl_->close(); }
+void MediaStreamReader::close() noexcept { impl_->close(); }
 
-const ContainerInfo& MultiStreamReader::info() const noexcept { return impl_->info(); }
+const ContainerInfo& MediaStreamReader::info() const noexcept { return impl_->info(); }
 
-const ReaderStats& MultiStreamReader::stats() const noexcept { return impl_->stats(); }
+const ReaderStats& MediaStreamReader::stats() const noexcept { return impl_->stats(); }
 
-const core::KeyframeIndex& MultiStreamReader::video_keyframes() const noexcept {
+const core::KeyframeIndex& MediaStreamReader::video_keyframes() const noexcept {
   return impl_->video_keyframes();
 }
 
-std::uint64_t MultiStreamReader::epoch() const noexcept { return impl_->epoch(); }
+std::uint64_t MediaStreamReader::epoch() const noexcept { return impl_->epoch(); }
 
-bool MultiStreamReader::io_interrupted() const noexcept { return impl_->io_interrupted(); }
+bool MediaStreamReader::io_interrupted() const noexcept { return impl_->io_interrupted(); }
 
 }  // namespace mediaflow::ffmpeg

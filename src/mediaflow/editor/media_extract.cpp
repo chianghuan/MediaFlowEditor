@@ -24,7 +24,7 @@
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/media_probe.hpp"
 #include "mediaflow/ffmpeg/audio_encoder.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/muxer.hpp"
 #include "mediaflow/ffmpeg/sample_converter.hpp"
 #include "mediaflow/ffmpeg/soft_audio_decoder.hpp"
@@ -208,7 +208,7 @@ Status extract_audio(std::string_view media_path, std::string_view output_path,
 
   ffmpeg::ReaderOptions reader_opts;
   reader_opts.subscribed_kinds = 1U << static_cast<unsigned>(hal::StreamKind::audio);
-  ffmpeg::MultiStreamReader reader(reader_opts);
+  ffmpeg::MediaStreamReader reader(reader_opts);
   Expected<ffmpeg::ContainerInfo> opened = reader.open(std::string(media_path));
   if (!opened) {
     return opened.error();
@@ -569,7 +569,7 @@ Expected<std::vector<ExtractedFrameInfo>> extract_keyframes(
 
   ffmpeg::ReaderOptions r_opts;
   r_opts.subscribed_kinds = 1U << static_cast<unsigned>(hal::StreamKind::video);
-  ffmpeg::MultiStreamReader reader(r_opts);
+  ffmpeg::MediaStreamReader reader(r_opts);
   Expected<ffmpeg::ContainerInfo> opened = reader.open(std::string(media_path));
   if (!opened) {
     return opened.error();

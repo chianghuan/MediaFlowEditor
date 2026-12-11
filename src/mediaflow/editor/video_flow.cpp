@@ -16,7 +16,7 @@
 #include "mediaflow/core/runtime/video_token.hpp"
 #include "mediaflow/editor/surface.hpp"
 #include "mediaflow/ffmpeg/display_orientation.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/soft_image_decoder.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 #include "mediaflow/pipeline/color_convert_stage.hpp"
@@ -30,11 +30,11 @@
 
 namespace mediaflow::editor {
 
-// 单轨独占的包源：直接操作该轨道独享的 MultiStreamReader，不再经过跨消费者抢租约的
+// 单轨独占的包源：直接操作该轨道独享的 MediaStreamReader，不再经过跨消费者抢租约的
 // SourceGate，消除多轨和音视频之间的游标切换与回退重放开销。
 class TrackVideoPacketSource final : public pipeline::IEncodedPacketSource {
  public:
-  explicit TrackVideoPacketSource(ffmpeg::MultiStreamReader& reader) : reader_(reader) {}
+  explicit TrackVideoPacketSource(ffmpeg::MediaStreamReader& reader) : reader_(reader) {}
 
   core::Expected<pipeline::SourcePacket> next(const pipeline::SourceReadContext& context,
                                               hal::StreamKind kind) override {
@@ -90,7 +90,7 @@ class TrackVideoPacketSource final : public pipeline::IEncodedPacketSource {
   }
 
  private:
-  ffmpeg::MultiStreamReader& reader_;
+  ffmpeg::MediaStreamReader& reader_;
   std::mutex mutex_;
   std::uint64_t epoch_ = 0;
 };
@@ -105,15 +105,64 @@ namespace {
 using core::Status;
 using hal::StreamKind;
 
-// 源色彩：草稿模型不携带码流色彩元数据，预览路径按 BT.709 / SDR / 有限范围处理。
-constexpr hal::ColorInfo kSourceColor{hal::ColorPrimaries::bt709, hal::TransferFunction::sdr,
-                                      hal::MatrixCoefficients::bt709, hal::ColorRange::limited,
-                                      hal::BitDepth::bit8};
-
-// 合成后工作空间：RGBA8、全范围、不做矩阵变换。
+// 合成后工作空间：BT.709 / SDR、全范围、8-bit RGB 直通。
 constexpr hal::ColorInfo kWorkingColor{hal::ColorPrimaries::bt709, hal::TransferFunction::sdr,
                                        hal::MatrixCoefficients::identity, hal::ColorRange::full,
                                        hal::BitDepth::bit8};
+
+// 合并容器色彩与解码首帧 VUI 色彩，并按 ITU/FFmpeg 标准为未标注字段兜底：
+// - range 默认 limited（MPEG/TV range）
+// - matrix 未标注时按分辨率兜底（HD >= 720p 用 BT.709，SD 用 BT.601）
+// - primaries 未标注时跟随 matrix（bt601 → bt601, bt2020_ncl → bt2020, 其余 → bt709）
+// - transfer 未标注时默认 SDR
+hal::ColorInfo resolve_source_color(const hal::ColorInfo& container, const hal::ColorInfo& decoded,
+                                    std::uint32_t width, std::uint32_t height) noexcept {
+  hal::ColorInfo out = container;
+  if (out.primaries == hal::ColorPrimaries::unspecified &&
+      decoded.primaries != hal::ColorPrimaries::unspecified) {
+    out.primaries = decoded.primaries;
+  }
+  if (out.transfer == hal::TransferFunction::unspecified &&
+      decoded.transfer != hal::TransferFunction::unspecified) {
+    out.transfer = decoded.transfer;
+  }
+  if ((out.matrix == hal::MatrixCoefficients::unspecified ||
+       out.matrix == hal::MatrixCoefficients::identity) &&
+      decoded.matrix != hal::MatrixCoefficients::unspecified &&
+      decoded.matrix != hal::MatrixCoefficients::identity) {
+    out.matrix = decoded.matrix;
+  }
+  if (out.range == hal::ColorRange::unspecified && decoded.range != hal::ColorRange::unspecified) {
+    out.range = decoded.range;
+  }
+  if (out.bit_depth == hal::BitDepth::unknown && decoded.bit_depth != hal::BitDepth::unknown) {
+    out.bit_depth = decoded.bit_depth;
+  }
+
+  if (out.range == hal::ColorRange::unspecified) {
+    out.range = hal::ColorRange::limited;
+  }
+  if (out.matrix == hal::MatrixCoefficients::unspecified) {
+    out.matrix = (width >= 1280U || height >= 720U) ? hal::MatrixCoefficients::bt709
+                                                    : hal::MatrixCoefficients::bt601;
+  }
+  if (out.primaries == hal::ColorPrimaries::unspecified) {
+    if (out.matrix == hal::MatrixCoefficients::bt601) {
+      out.primaries = hal::ColorPrimaries::bt601;
+    } else if (out.matrix == hal::MatrixCoefficients::bt2020_ncl) {
+      out.primaries = hal::ColorPrimaries::bt2020;
+    } else {
+      out.primaries = hal::ColorPrimaries::bt709;
+    }
+  }
+  if (out.transfer == hal::TransferFunction::unspecified) {
+    out.transfer = hal::TransferFunction::sdr;
+  }
+  if (out.bit_depth == hal::BitDepth::unknown) {
+    out.bit_depth = hal::BitDepth::bit8;
+  }
+  return out;
+}
 
 std::vector<std::unique_ptr<hal::IImageDecoder>> create_image_decoders(
     const core::BackendRegistry& registry) {
@@ -190,6 +239,7 @@ hal::DecoderConfig decoder_config(const TrackRuntime& state, std::uint32_t fps) 
   config.height = state.height;
   config.fps_numerator = fps;
   config.fps_denominator = 1;
+  config.output_color = state.source_color;
   config.parameter_sets.reserve(state.parameter_sets.size());
   for (const std::vector<std::uint8_t>& set : state.parameter_sets) {
     config.parameter_sets.emplace_back(set);
@@ -539,7 +589,7 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
                                 const SourceEntry& entry) {
   ffmpeg::ReaderOptions options;
   options.subscribed_kinds = 1U << static_cast<unsigned>(StreamKind::video);
-  auto reader = std::make_unique<ffmpeg::MultiStreamReader>(options);
+  auto reader = std::make_unique<ffmpeg::MediaStreamReader>(options);
   core::Expected<ffmpeg::ContainerInfo> opened = reader->open(entry.path);
   if (!opened) {
     return opened.error();
@@ -564,6 +614,8 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
   runtime.sar_num = video->video.sar_num;
   runtime.sar_den = video->video.sar_den;
   runtime.codec_name = video->video.codec_name;
+  // 先以容器色彩元数据配置解码器（保留 unspecified 以便首帧 VUI 补全）。
+  runtime.source_color = video->video.color;
   runtime.parameter_sets.clear();
   runtime.parameter_sets.reserve(video->video.parameter_sets.size());
   for (const std::span<const std::uint8_t> set : video->video.parameter_sets) {
@@ -643,6 +695,9 @@ Status VideoFlow::prepare_track(TrackRuntime& runtime, core::TrackId track, core
     runtime.decoded_width = first_frame->width;
     runtime.decoded_height = first_frame->height;
     runtime.pixel_layout = *mapped;
+    runtime.source_color =
+        resolve_source_color(video->video.color, first_frame->color, first_frame->width,
+                             first_frame->height);
     probed = true;
     break;
   }
@@ -743,7 +798,7 @@ core::VideoStage* VideoFlow::create_chain(core::VideoFlowBuilder& builder, core:
 
   pipeline::ColorConvertConfig color_config;
   color_config.input = pipeline::VideoFrameFormat{state.pixel_layout, state.decoded_width,
-                                                  state.decoded_height, kSourceColor};
+                                                  state.decoded_height, state.source_color};
   // 直接输出 BGRA8 与桌面合成/上屏原生布局一致，消除合成阶段每像素 R/B 交换开销。
   color_config.output = pipeline::VideoFrameFormat{pipeline::PixelLayout::bgra8,
                                                    state.decoded_width, state.decoded_height,

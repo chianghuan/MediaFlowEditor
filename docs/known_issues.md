@@ -39,7 +39,7 @@
   3. `do_seek()` / `do_rebuild()` 同样丢弃排空等待的返回值，超时后继续 `sync_epoch()` 或 `graph_->compile()`，会与旧协程并发读写 FFmpeg 上下文或就地销毁 Stage。
 - **方案讨论**：
   1. **统一在途计数（RAII `InFlightGuard`）**：把 `run_token`、`run_refresh`、`run_audio_block` 全部纳入同一个 RAII 在途守卫计数，彻底消灭未计数的“幽灵协程”。
-  2. **全链路主动打断**：在停播/析构/Seek 排空前，依次执行停音频设备、停泵、`transport_.stop(admission_)`（递增 epoch + 触发 `CancelView`）、`PreviewSinkStage::abort()`，并新增 `PlayerGraph::abort_in_flight()` → `VideoFlow::abort_in_flight()`（打断所有轨的 `MultiStreamReader::abort_io()` 与 `DemuxStage`/预取器）与 `AudioFlow::abort_in_flight()`（打断音频 `MultiStreamReader::abort_io()`），让绝大多数卡在 IO/等待的协程在毫秒级退栈。
+  2. **全链路主动打断**：在停播/析构/Seek 排空前，依次执行停音频设备、停泵、`transport_.stop(admission_)`（递增 epoch + 触发 `CancelView`）、`PreviewSinkStage::abort()`，并新增 `PlayerGraph::abort_in_flight()` → `VideoFlow::abort_in_flight()`（打断所有轨的 `MediaStreamReader::abort_io()` 与 `DemuxStage`/预取器）与 `AudioFlow::abort_in_flight()`（打断音频 `MediaStreamReader::abort_io()`），让绝大多数卡在 IO/等待的协程在毫秒级退栈。
   3. **运行期严格判超时**：`do_seek()` / `do_rebuild()` / `do_stop()` / `do_play()` 复卷路径检查排空返回值，超时直接返回 `ErrorCode::timeout`，绝不带病操作底层 Reader 或销毁重建图。
   4. **所有权保活 + 极端卡死后台托管兜底（Reaper）**：
      - 将图与播放会话核心状态（`PlayerSession`：`graph_`、`media_clock_`、`audio_clock_`、在途计数与信号、以及对 `EditorRuntime` / `VideoSurface` / `IAudioOutput` 的保活引用）封装为 `std::shared_ptr<PlayerSession>`。

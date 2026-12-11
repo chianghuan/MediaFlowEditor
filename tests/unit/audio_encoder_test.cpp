@@ -17,7 +17,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/ffmpeg/audio_encoder.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/muxer.hpp"
 #include "mediaflow/ffmpeg/soft_audio_decoder.hpp"
 #include "mediaflow/hal/muxer.hpp"
@@ -37,7 +37,7 @@ using mediaflow::ffmpeg::AudioEncoderConfig;
 using mediaflow::ffmpeg::AudioEncoderOptions;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftAudioDecoder;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::MuxStage;
 using mediaflow::ffmpeg::SoftAudioDecoderConfig;
 using mediaflow::ffmpeg::StreamKind;
@@ -220,7 +220,7 @@ TEST(AudioEncoder, StreamParamsRoundTripThroughMux) {
   ASSERT_TRUE(mux.write_trailer().ok());
   mux.close();
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto reopened = reader.open(output.path().string());
   ASSERT_TRUE(reopened.has_value());
   ASSERT_TRUE(reopened.value().audio_stream_index.has_value());

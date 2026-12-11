@@ -16,7 +16,7 @@
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/runtime/buffer_pool.hpp"
 #include "mediaflow/core/runtime/clock_source.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/muxer.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 #include "mediaflow/hal/renderer.hpp"
@@ -38,7 +38,7 @@ using mediaflow::ffmpeg::ContainerInfo;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftVideoDecoder;
 using mediaflow::ffmpeg::FFmpegSoftVideoEncoder;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::MuxStage;
 using mediaflow::ffmpeg::StreamKind;
 using mediaflow::hal::BitDepth;
@@ -186,7 +186,7 @@ std::size_t find_mp4_atom_offset(const std::filesystem::path& path, const char f
 std::size_t decode_mp4_frame_count(const std::filesystem::path& path,
                                    std::uint32_t& out_width, std::uint32_t& out_height,
                                    bool& pts_strictly_increasing) {
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   Expected<ContainerInfo> info = reader.open(path.string());
   if (!info) {
     return 0;

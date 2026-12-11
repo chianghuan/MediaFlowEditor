@@ -17,7 +17,7 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/runtime/audio_mix_stage.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/sample_converter.hpp"
 #include "mediaflow/ffmpeg/soft_audio_decoder.hpp"
 
@@ -155,7 +155,7 @@ struct DecodedPcmWindow {
 
 }  // namespace
 
-// 单条音频轨的端到端阶段：独占独立的音频 MultiStreamReader + SoftAudioDecoder + SampleConverter。
+// 单条音频轨的端到端阶段：独占独立的音频 MediaStreamReader + SoftAudioDecoder + SampleConverter。
 // 支持同轨多素材自动切源、正放流式解码、变速重采样以及 2 秒有界滑窗倒放。
 class AudioTrackStage final : public core::AudioStage {
  public:
@@ -260,7 +260,7 @@ class AudioTrackStage final : public core::AudioStage {
 
     ffmpeg::ReaderOptions options;
     options.subscribed_kinds = 1U << static_cast<unsigned>(StreamKind::audio);
-    auto next_reader = std::make_unique<ffmpeg::MultiStreamReader>(options);
+    auto next_reader = std::make_unique<ffmpeg::MediaStreamReader>(options);
     Expected<ffmpeg::ContainerInfo> opened = next_reader->open(it->second.path);
     if (!opened) {
       return opened.error();
@@ -535,7 +535,7 @@ class AudioTrackStage final : public core::AudioStage {
   const SourceTable& sources_;
 
   std::mutex reader_mutex_;
-  std::unique_ptr<ffmpeg::MultiStreamReader> reader_;
+  std::unique_ptr<ffmpeg::MediaStreamReader> reader_;
   core::SourceId active_source_ = 0;
   bool source_has_no_audio_ = false;
   std::uint32_t source_sample_rate_ = 0;

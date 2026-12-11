@@ -169,6 +169,7 @@ AVColorSpace color_space(hal::MatrixCoefficients matrix) noexcept {
     case hal::MatrixCoefficients::smpte2085:
       return AVCOL_SPC_SMPTE2085;
     case hal::MatrixCoefficients::identity:
+    case hal::MatrixCoefficients::unspecified:
       // identity 表示 RGB 直通，但默认构造也是 identity；未显式声明色彩时
       // 标成 UNSPECIFIED，避免把普通 YUV 误标为 RGB。
       return AVCOL_SPC_UNSPECIFIED;

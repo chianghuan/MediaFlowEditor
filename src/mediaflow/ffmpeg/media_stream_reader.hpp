@@ -28,6 +28,7 @@
 #include "mediaflow/core/runtime/keyframe_index.hpp"
 #include "mediaflow/core/trace/trace.hpp"
 #include "mediaflow/ffmpeg/encoded_packet.hpp"
+#include "mediaflow/hal/media_info.hpp"
 
 namespace mediaflow::ffmpeg {
 
@@ -39,6 +40,10 @@ struct VideoStreamInfo {
   std::uint32_t sar_num = 1;
   std::uint32_t sar_den = 1;
   std::string codec_name;  // "h264" / "hevc"
+  // 容器头声明的色彩描述（未标注字段为 unspecified，由播放/编辑链按标准兜底）。
+  hal::ColorInfo color{hal::ColorPrimaries::unspecified, hal::TransferFunction::unspecified,
+                       hal::MatrixCoefficients::unspecified, hal::ColorRange::unspecified,
+                       hal::BitDepth::unknown};
   // 参数集视图，指向读取器内部存储；顺序见 ParameterSetStore。
   std::vector<std::span<const std::uint8_t>> parameter_sets;
 };
@@ -112,13 +117,13 @@ enum class SeekOutcome : std::uint8_t {
   continued,
 };
 
-class MultiStreamReader {
+class MediaStreamReader {
  public:
-  explicit MultiStreamReader(ReaderOptions options = {});
-  ~MultiStreamReader();
+  explicit MediaStreamReader(ReaderOptions options = {});
+  ~MediaStreamReader();
 
-  MultiStreamReader(const MultiStreamReader&) = delete;
-  MultiStreamReader& operator=(const MultiStreamReader&) = delete;
+  MediaStreamReader(const MediaStreamReader&) = delete;
+  MediaStreamReader& operator=(const MediaStreamReader&) = delete;
 
   // 打开文件并读取流信息；失败返回 container_open_failed。
   core::Expected<ContainerInfo> open(const std::string& path);

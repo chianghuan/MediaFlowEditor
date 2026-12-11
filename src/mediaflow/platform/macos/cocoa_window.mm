@@ -586,7 +586,12 @@ void DesktopWindowImpl::draw_frame_and_overlay(NSRect bounds, NSRect dirty_rect)
       NSRectFill(dirty_rect);
     } else {
       if (color_space == nullptr) {
-        color_space = CGColorSpaceCreateDeviceRGB();
+        // 工作空间为标准 sRGB / BT.709，显式声明 kCGColorSpaceSRGB 让 macOS WindowServer
+        // 按当前显示器（Display P3 / 外接 sRGB 屏）的 ICC 正确做色域映射，避免 DeviceRGB 过饱和。
+        color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (color_space == nullptr) {
+          color_space = CGColorSpaceCreateDeviceRGB();
+        }
       }
       if (cached_image == nullptr || cached_sequence != sequence) {
         if (cached_image != nullptr) {

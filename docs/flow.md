@@ -108,14 +108,14 @@ graph LR
 - 箭头从左到右表示**逻辑数据/阶段关系**；实际执行仍然是汇点向上游拉取（`PreviewSinkStage` 拉 `CompositorStage`，合成器通过 `join_tracks()` 并行拉各轨道链）。
 - 当前视频播放链（[video_flow.cpp](../src/mediaflow/editor/video_flow.cpp)）暂运行在 CPU 侧，顺序为 `VideoDecode → ColorConvert(YUV→RGBA8) → Upload → Compositor → PreviewSink`；未来引入 **Filament** 跨平台 GPU/GL 渲染后将统一调整为 GPU Shader 零拷贝链路，并接入 `TransformStage` / `VideoEffectStage` / `TransitionStage`（见 [known_issues.md](known_issues.md) `ISSUE-05`）。
 - 播放与导出分别编译：播放视频 Flow 的汇点是 `PreviewSinkStage`，导出视频 Flow 的汇点是 `VideoEncodeStage`；两者不会在同一 `Flow` 里同时作为输出。
-- 音频采用独立 `AudioFlow`（运行在专属 `audio_pool` 线程池），与视频复用类型化 DAG 骨架；每条视频轨与每条音频轨各自独占独立 `MultiStreamReader`，不再经共享 `SourceGate` 争抢游标。详见 [音视频双图架构](audio_video_flow.md)。
+- 音频采用独立 `AudioFlow`（运行在专属 `audio_pool` 线程池），与视频复用类型化 DAG 骨架；每条视频轨与每条音频轨各自独占独立 `MediaStreamReader`，不再经共享 `SourceGate` 争抢游标。详见 [音视频双图架构](audio_video_flow.md)。
 - 链内节点顺序由 `TrackChainFactory` / `CompositorFactory` / `SinkFactory` 决定，不由 `BasicFlowCompiler` 硬编码。
 
 ### 2.2 音视频双图架构（已落地）
 
 公共 `BasicStage<TokenT, Result>`、`BasicFlow<TokenT, Result>`、Builder 与 Compiler 复用 DAG、调度、取消、指标和增量编译；`VideoToken/VideoResult` 与 `AudioRequest/AudioResult` 分别表达帧和样本区间，不使用统一 variant，也不复制两套 DAG。
 
-`PlayerGraph` 是一次 player 会话的组合与协调根，持有 `VideoFlow`、`AudioFlow` 和 `FlowEpochBarrier`；每条视频轨与音频轨各自持有独立 `MultiStreamReader`；播放期由统一自适应主时钟 `PlaybackClock`（`WallMediaClock` + `AudioMediaClock`）驱动音画同步。音频倒放采用 2 秒有界正向滑窗（恒定内存 `< 2 MB`）。完整架构见 [音视频双图架构](audio_video_flow.md)。
+`PlayerGraph` 是一次 player 会话的组合与协调根，持有 `VideoFlow`、`AudioFlow` 和 `FlowEpochBarrier`；每条视频轨与音频轨各自持有独立 `MediaStreamReader`；播放期由统一自适应主时钟 `PlaybackClock`（`WallMediaClock` + `AudioMediaClock`）驱动音画同步。音频倒放采用 2 秒有界正向滑窗（恒定内存 `< 2 MB`）。完整架构见 [音视频双图架构](audio_video_flow.md)。
 
 ## 3. `Flow` 接口
 

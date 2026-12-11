@@ -201,8 +201,8 @@ TEST(SourceGate, MatchesIndependentReadersAcrossConsumers) {
   ASSERT_TRUE(acquired.has_value());
   editor::SourceRuntime& runtime = *acquired.value();
 
-  ffmpeg::MultiStreamReader reference_a;
-  ffmpeg::MultiStreamReader reference_b;
+  ffmpeg::MediaStreamReader reference_a;
+  ffmpeg::MediaStreamReader reference_b;
   ASSERT_TRUE(reference_a.open(media).has_value());
   ASSERT_TRUE(reference_b.open(media).has_value());
 

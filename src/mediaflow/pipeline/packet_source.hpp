@@ -6,7 +6,7 @@
 // 容器读取契约（design: IO 与解码并行 · 时间戳展开与不连续）。
 //
 // 约束：
-// 1. 本接口是「阻塞式」容器读取：具体实现由装配层用 ffmpeg::MultiStreamReader
+// 1. 本接口是「阻塞式」容器读取：具体实现由装配层用 ffmpeg::MediaStreamReader
 //    适配，不包含任何 libav 头。所有调用都必须固定在同一个 IO 执行器（strand）上，
 //    因为 FFmpeg 的 AVFormatContext 不是线程安全的。
 // 2. 输出包按解码顺序（dts），时间戳已由容器层展开为 0 起单调纳秒。

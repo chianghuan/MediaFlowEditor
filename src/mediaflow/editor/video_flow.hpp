@@ -5,7 +5,7 @@
 
 // 视频图装配单元：按轨道建解码链，末端合成并接预览汇点。
 //
-// 读取策略：每条视频轨独占独立的视频 MultiStreamReader（仅订阅 video 流，音频流在
+// 读取策略：每条视频轨独占独立的视频 MediaStreamReader（仅订阅 video 流，音频流在
 // 容器层 AVDISCARD_ALL 丢弃），彻底消除多轨及音视频之间的游标争抢与 seek 读放大。
 
 #include <cstdint>
@@ -25,7 +25,7 @@
 #include "mediaflow/pipeline/video_frame.hpp"
 
 namespace mediaflow::ffmpeg {
-class MultiStreamReader;
+class MediaStreamReader;
 }  // namespace mediaflow::ffmpeg
 
 namespace mediaflow::pipeline {
@@ -44,7 +44,7 @@ class TrackVideoPacketSource;
 struct TrackRuntime {
   core::SourceId source = 0;
   // 声明顺序：reader 先构造、后析构，保证 packets / demux 析构期间 reader 仍存活。
-  std::unique_ptr<ffmpeg::MultiStreamReader> reader;
+  std::unique_ptr<ffmpeg::MediaStreamReader> reader;
   std::unique_ptr<TrackVideoPacketSource> packets;
   std::unique_ptr<pipeline::DemuxStage> demux;
   // 指向当前已编译图中的 VideoDecodeStage（非拥有，编译/销毁时同步维护）。
@@ -63,10 +63,13 @@ struct TrackRuntime {
   std::string codec_name;
   // 探测阶段选定的解码器后端名（空串表示使用内建 FFmpeg 软解）。
   std::string decoder_backend;
-  // 探测得到的解码输出布局；decoded_width 为 0 表示尚未准备。
+  // 探测得到的解码输出布局与源色彩描述；decoded_width 为 0 表示尚未准备。
   std::uint32_t decoded_width = 0;
   std::uint32_t decoded_height = 0;
   pipeline::PixelLayout pixel_layout = pipeline::PixelLayout::rgba8;
+  hal::ColorInfo source_color{hal::ColorPrimaries::bt709, hal::TransferFunction::sdr,
+                              hal::MatrixCoefficients::bt709, hal::ColorRange::limited,
+                              hal::BitDepth::bit8};
 
   TrackRuntime();
   ~TrackRuntime();

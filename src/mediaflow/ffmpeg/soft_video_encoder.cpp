@@ -161,6 +161,8 @@ AVColorSpace to_av_colorspace(hal::MatrixCoefficients m) noexcept {
       return AVCOL_SPC_SMPTE2085;
     case hal::MatrixCoefficients::identity:
       return AVCOL_SPC_RGB;
+    case hal::MatrixCoefficients::unspecified:
+      return AVCOL_SPC_UNSPECIFIED;
   }
   return AVCOL_SPC_UNSPECIFIED;
 }
@@ -350,7 +352,8 @@ class FFmpegSoftVideoEncoder::Impl {
     if (color.transfer == hal::TransferFunction::unspecified) {
       color.transfer = hal::TransferFunction::sdr;
     }
-    if (color.matrix == hal::MatrixCoefficients::identity) {
+    if (color.matrix == hal::MatrixCoefficients::identity ||
+        color.matrix == hal::MatrixCoefficients::unspecified) {
       color.matrix = hal::MatrixCoefficients::bt709;
     }
     if (color.range == hal::ColorRange::unspecified) {

@@ -35,7 +35,7 @@ stateDiagram-v2
 | 场景 | 调用路径 | 资源行为 |
 | --- | --- | --- |
 | **桌面端并行导出** | `auto bg = editor.clone();`<br>`bg->attach_exporter(cfg);` | `clone()` 仅复制轻量拓扑（`PlayerContent`、`EffectParams` 快照、`BackendRegistry`），**零重资源**；`bg` 独立建立自己的解码与编码链，导完析构整套释放，原 `editor` 预览零干扰 |
-| **移动端互斥导出** | `editor.retarget_to_exporter(cfg);`<br>导完/取消 → `editor.retarget_to_player(surface, audio);` | **原位复用**各轨已打开的 `MultiStreamReader`、`IVideoDecoder`（硬解会话）/`SoftAudioDecoder` 与 GPU 特效组件；切离预览时解绑外部 `Surface`/`IAudioOutput`，离开导出时立即销毁 `Encoder`/`Muxer` |
+| **移动端互斥导出** | `editor.retarget_to_exporter(cfg);`<br>导完/取消 → `editor.retarget_to_player(surface, audio);` | **原位复用**各轨已打开的 `MediaStreamReader`、`IVideoDecoder`（硬解会话）/`SoftAudioDecoder` 与 GPU 特效组件；切离预览时解绑外部 `Surface`/`IAudioOutput`，离开导出时立即销毁 `Encoder`/`Muxer` |
 | **CLI 离线导出** | `create()` → `load(json)` → `attach_exporter(cfg)` → `exporter().start()` → `wait()` | 全程无窗口、无音频设备，单份离线图跑完即毁 |
 
 ### 2.2 控制面门面（`player()` / `exporter()`）跨 `retarget` 生命周期契约
@@ -61,7 +61,7 @@ stateDiagram-v2
 ### 3.1 为什么 `retarget` 必须保留 `Reader` 与 `Decoder`，而释放 `Encoder` 与 `Muxer`？
 
 - **解码侧重资源代价高且跨形态完全同构**：
-  - `MultiStreamReader`（容器上下文 + 流信息）与 `IVideoDecoder`（如 iOS `VTDecompressionSession`、Android `MediaCodec` 跨进程会话）的销毁与重新申请动辄数十至数百毫秒；在移动端取消导出切回编辑时，重建硬解会造成明显冻结，且在系统媒体守护进程异步回收旧会话的窗口期立刻申请新会话容易触发瞬时配额耗尽。
+  - `MediaStreamReader`（容器上下文 + 流信息）与 `IVideoDecoder`（如 iOS `VTDecompressionSession`、Android `MediaCodec` 跨进程会话）的销毁与重新申请动辄数十至数百毫秒；在移动端取消导出切回编辑时，重建硬解会造成明显冻结，且在系统媒体守护进程异步回收旧会话的窗口期立刻申请新会话容易触发瞬时配额耗尽。
   - 同一个 `Editor` 在预览与导出解的是**同一批轨道与素材**，且解码阶段始终按源素材原生分辨率输出，与目标画布尺寸或输出帧率无关。切换形态时只需经 `FlowEpochBarrier` 递增 `epoch`，触发 `decoder->flush()`、`reorder_.clear()` 与 `reader->seek(target)`（与常规 `seek()` 完全同路径，毫秒级清零内部缓冲），即可零污染复用。
 - **编码与封装资源仅属导出态**：
   - 预览不需要编码器与封装器；进入导出时申请编码器的几十毫秒完全淹没在整体导出耗时中，用户体验无感；
@@ -92,8 +92,8 @@ stateDiagram-v2
 | 资源项 | `Preview → Export` | `Export → Preview` | `release_resources()` / 析构 |
 | --- | --- | --- | --- |
 | 线程池（`pool` / `audio_pool`）、`BackendRegistry` | **保留复用** | **保留复用** | 析构释放（共享时按引用计数） |
-| 各视频轨 `MultiStreamReader` + `DemuxStage` + `IVideoDecoder`（硬解会话）+ `ColorConvertStage` + `UploadStage` | **保留复用**（`epoch++` → `flush` + `seek`） | **保留复用**（`epoch++` → `flush` + `seek`） | **彻底销毁** |
-| 各音频轨 `MultiStreamReader` + `SoftAudioDecoder` + `AudioMixStage` | **保留复用**（`epoch++` → `seek`） | **保留复用**（`epoch++` → `seek`） | **彻底销毁** |
+| 各视频轨 `MediaStreamReader` + `DemuxStage` + `IVideoDecoder`（硬解会话）+ `ColorConvertStage` + `UploadStage` | **保留复用**（`epoch++` → `flush` + `seek`） | **保留复用**（`epoch++` → `flush` + `seek`） | **彻底销毁** |
+| 各音频轨 `MediaStreamReader` + `SoftAudioDecoder` + `AudioMixStage` | **保留复用**（`epoch++` → `seek`） | **保留复用**（`epoch++` → `seek`） | **彻底销毁** |
 | **GPU 特效/合成组件（现 `CompositorStage` / 未来 `EffectEngine`：GPU Context、专属渲染线程、Shader、LUT、贴纸、人脸挂件模型、固定 `canvas` 纹理池）** | **保留复用**（FBO 尺寸不变，仅重置时序特效状态） | **保留复用**（FBO 尺寸不变，仅重置时序特效状态） | **彻底销毁** |
 | 外部 `VideoSurface*` / `IAudioOutput*` | **立即解绑**（调 `on_flow_destroy()`、`audio->close()`，记录 `PreviewBookmark`） | **重新绑定**宿主传入的当前有效实例，恢复 `PreviewBookmark` | 未绑定 / 解绑 |
 | `PreviewSinkStage` / `PlaybackClock` / `SpscAudioRingBuffer` | **销毁** | **按需创建** | **彻底销毁** |
@@ -548,7 +548,7 @@ class MediaFlowEditor {
 1. **Step 1 — 视频编码 HAL 扩展与 FFmpeg 软编后端落地**
    - 同步扩展 `hal::VideoEncoderConfig`（码控模式 CRF/CQ/VBR/CBR、64 位码率、Profile、速度预设、GOP 间隔/All-Intra、B 帧上限、色彩 VUI）与 `hal::MuxOptions`（`fast_start`、容器元数据、`colr` box）；
    - 实现 `ffmpeg::FFmpegSoftVideoEncoder : public hal::IVideoEncoder`（支持 H.264 / HEVC，自动协商 `libx264`/`libx265` 或内置编码器，处理 `BGRA8 → YUV420P` 转换、多包排空与 `stream_params()` SPS/PPS 提取）；
-   - 单测覆盖：校验不同码控档位（如 High vs Low 码率/体积显著差异、All-Intra 每帧关键帧、无 B 帧模式、`fast_start` `moov` 前置），并经 `MultiStreamReader` + `FFmpegSoftVideoDecoder` 回读校验总帧数、分辨率、色彩元数据与单调 PTS。
+   - 单测覆盖：校验不同码控档位（如 High vs Low 码率/体积显著差异、All-Intra 每帧关键帧、无 B 帧模式、`fast_start` `moov` 前置），并经 `MediaStreamReader` + `FFmpegSoftVideoDecoder` 回读校验总帧数、分辨率、色彩元数据与单调 PTS。
 2. **Step 2 — 既有双图上移至 `MediaFlowEditor` 与特效/渲染组件所有权解耦**
    - 不引入新抽象层：将现有的双图组合（原 [player_graph.hpp](../src/mediaflow/editor/player_graph.hpp) 中的 `VideoFlow` + `AudioFlow` + `FlowEpochBarrier`）从 `MediaFlowPlayer` 内部上移归 `MediaFlowEditor` 直接持有；
    - 解除 `VideoSurface::renderer()` 的所有权倒挂：将特效/合成渲染器（当前为 CPU `DesktopRenderer`，未来对接 GPU `EffectEngine`）一并归 `MediaFlowEditor` 常驻持有，并将 `UploadStage` / `CompositorStage` 绑定到渲染组件的专属 `IGpuContext::executor()`；

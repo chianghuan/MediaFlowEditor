@@ -22,7 +22,7 @@
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/player.hpp"
 #include "mediaflow/editor/surface.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/hal/video_decoder.hpp"
 #include "mediaflow/platform/apple/apple_backends.hpp"
 #include "mediaflow/platform/apple/videotoolbox_decoder.hpp"
@@ -48,7 +48,7 @@ using mediaflow::editor::SurfaceInfo;
 using mediaflow::editor::VideoSurface;
 using mediaflow::ffmpeg::BitstreamFormat;
 using mediaflow::ffmpeg::EncodedPacket;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::StreamInfo;
 using mediaflow::ffmpeg::StreamKind;
 using mediaflow::hal::DecodedPixelFormat;
@@ -162,7 +162,7 @@ TEST(VideoToolboxDecoder, DecodesRealH264WithEosDrainMonotonicPtsAndFlush) {
   const std::filesystem::path media = find_test_file("tests/data/media/clip-a.mp4");
   ASSERT_FALSE(media.empty());
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media.string());
   ASSERT_TRUE(opened.has_value());
   ASSERT_TRUE(opened.value().video_stream_index.has_value());
@@ -264,7 +264,7 @@ TEST(VideoToolboxDecoder, Reorders1080pBFrameStreamInStrictPresentationOrder) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media.string());
   ASSERT_TRUE(opened.has_value());
   ASSERT_TRUE(opened.value().video_stream_index.has_value());
@@ -328,7 +328,7 @@ TEST(VideoToolboxDecoder, AnnexbAndAvccProduceSameFrameCountAndPts) {
   const std::filesystem::path media = find_test_file("tests/data/media/clip-a.mp4");
   ASSERT_FALSE(media.empty());
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media.string());
   ASSERT_TRUE(opened.has_value());
   const StreamInfo* video = nullptr;

@@ -19,7 +19,7 @@
 #include "mediaflow/draft/draft_asset.hpp"
 #include "mediaflow/editor/editor.hpp"
 #include "mediaflow/editor/surface.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 #include "mediaflow/platform/common/cpu_renderer.hpp"
 #include "support/test_framework.hpp"
@@ -53,7 +53,7 @@ using mediaflow::editor::resolve_export_size;
 using mediaflow::ffmpeg::ContainerInfo;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftVideoDecoder;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::StreamKind;
 
 class SimpleOpener final : public AssetOpener {
@@ -129,7 +129,7 @@ struct DecodedSummary {
 
 DecodedSummary inspect_mp4(const std::filesystem::path& mp4) {
   DecodedSummary summary;
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   Expected<ContainerInfo> opened = reader.open(mp4.string());
   if (!opened) {
     return summary;

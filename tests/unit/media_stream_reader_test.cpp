@@ -15,7 +15,7 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/trace/trace.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "support/test_framework.hpp"
 
 namespace {
@@ -28,7 +28,7 @@ using mediaflow::core::TraceContext;
 using mediaflow::ffmpeg::BitstreamFormat;
 using mediaflow::ffmpeg::ContainerInfo;
 using mediaflow::ffmpeg::EncodedPacket;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::ReaderOptions;
 using mediaflow::ffmpeg::SeekMode;
 using mediaflow::ffmpeg::SeekOptions;
@@ -76,7 +76,7 @@ struct DrainResult {
   bool eof = false;
 };
 
-DrainResult drain(MultiStreamReader& reader, StreamKind kind, std::size_t limit = 200000) {
+DrainResult drain(MediaStreamReader& reader, StreamKind kind, std::size_t limit = 200000) {
   DrainResult result;
   for (std::size_t i = 0; i < limit; ++i) {
     auto next = mediaflow::core::sync_wait(reader.next_packet(kind));
@@ -107,7 +107,7 @@ struct ConsumedPrefix {
 };
 
 // 交替消费若干视频/音频包，模拟普通播控的推进方式。
-ConsumedPrefix consume_prefix(MultiStreamReader& reader, int pairs) {
+ConsumedPrefix consume_prefix(MediaStreamReader& reader, int pairs) {
   ConsumedPrefix consumed;
   for (int i = 0; i < pairs; ++i) {
     auto video = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
@@ -130,8 +130,8 @@ std::chrono::nanoseconds latest_delivered(const ConsumedPrefix& consumed) {
 
 }  // namespace
 
-TEST(MultiStreamReader, ReadBeforeOpenFailsWithContainerCodes) {
-  MultiStreamReader reader;
+TEST(MediaStreamReader, ReadBeforeOpenFailsWithContainerCodes) {
+  MediaStreamReader reader;
   auto next = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
   ASSERT_FALSE(next.has_value());
   EXPECT_EQ(next.error(), ErrorCode::container_read_failed);
@@ -148,12 +148,12 @@ TEST(MultiStreamReader, ReadBeforeOpenFailsWithContainerCodes) {
   EXPECT_TRUE(reader.flush().ok());
 }
 
-TEST(MultiStreamReader, OpenMissingFileReportsContainerOpenFailedWithReason) {
+TEST(MediaStreamReader, OpenMissingFileReportsContainerOpenFailedWithReason) {
   RecordingLogger logger;
   ReaderOptions options;
   options.tracer.set_logger(&logger, LogLevel::debug);
 
-  MultiStreamReader reader(options);
+  MediaStreamReader reader(options);
   const auto opened = reader.open("mediaflow-no-such-file.mp4");
   ASSERT_FALSE(opened.has_value());
   EXPECT_EQ(opened.error(), ErrorCode::container_open_failed);
@@ -165,7 +165,7 @@ TEST(MultiStreamReader, OpenMissingFileReportsContainerOpenFailedWithReason) {
   EXPECT_FALSE(reader.info().video_stream_index.has_value());
 }
 
-TEST(MultiStreamReader, MalformedFileMapsToOpenFailedWithReason) {
+TEST(MediaStreamReader, MalformedFileMapsToOpenFailedWithReason) {
   RecordingLogger logger;
   ReaderOptions options;
   options.tracer.set_logger(&logger, LogLevel::debug);
@@ -183,7 +183,7 @@ TEST(MultiStreamReader, MalformedFileMapsToOpenFailedWithReason) {
               static_cast<std::streamsize>(bytes.size()));
   }
 
-  MultiStreamReader reader(options);
+  MediaStreamReader reader(options);
   const auto opened = reader.open(garbage.string());
   std::error_code ignored;
   std::filesystem::remove(garbage, ignored);
@@ -193,13 +193,13 @@ TEST(MultiStreamReader, MalformedFileMapsToOpenFailedWithReason) {
   EXPECT_TRUE(logger.contains("avformat_"));
 }
 
-TEST(MultiStreamReader, OpenReportsVideoAndAudioMetadata) {
+TEST(MediaStreamReader, OpenReportsVideoAndAudioMetadata) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(path);
   ASSERT_TRUE(opened.has_value());
   const ContainerInfo& info = opened.value();
@@ -236,13 +236,13 @@ TEST(MultiStreamReader, OpenReportsVideoAndAudioMetadata) {
   EXPECT_TRUE(audio->audio.frame_duration.count() > 0);
 }
 
-TEST(MultiStreamReader, VideoPacketsDeclareActualBitstreamFormat) {
+TEST(MediaStreamReader, VideoPacketsDeclareActualBitstreamFormat) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
   const DrainResult video = drain(reader, StreamKind::video);
   ASSERT_TRUE(video.eof);
@@ -261,13 +261,13 @@ TEST(MultiStreamReader, VideoPacketsDeclareActualBitstreamFormat) {
   }
 }
 
-TEST(MultiStreamReader, PacketsAreSplitByStreamAndKeepFileOrder) {
+TEST(MediaStreamReader, PacketsAreSplitByStreamAndKeepFileOrder) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(path);
   ASSERT_TRUE(opened.has_value());
   const ContainerInfo& info = opened.value();
@@ -315,14 +315,14 @@ TEST(MultiStreamReader, PacketsAreSplitByStreamAndKeepFileOrder) {
   EXPECT_EQ(stats.packets_skipped, static_cast<std::uint64_t>(0));
 }
 
-TEST(MultiStreamReader, SmallBudgetBackpressuresInsteadOfGrowingQueues) {
+TEST(MediaStreamReader, SmallBudgetBackpressuresInsteadOfGrowingQueues) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
   // 参考读数：默认预算下按文件顺序全部读出。
-  MultiStreamReader reference;
+  MediaStreamReader reference;
   ASSERT_TRUE(reference.open(path).has_value());
   // 背压用例需要另一条已订阅但未被消费的流；纯视频素材不适用。
   if (find_stream(reference.info(), StreamKind::audio) == nullptr) {
@@ -336,7 +336,7 @@ TEST(MultiStreamReader, SmallBudgetBackpressuresInsteadOfGrowingQueues) {
   // 极小预算：先持续消费视频，音频积压触达硬上限后视频读取必须返回 not_ready。
   ReaderOptions options;
   options.memory_budget = 1;
-  MultiStreamReader reader(options);
+  MediaStreamReader reader(options);
   ASSERT_TRUE(reader.open(path).has_value());
 
   std::vector<EncodedPacket> video;
@@ -400,13 +400,13 @@ TEST(MultiStreamReader, SmallBudgetBackpressuresInsteadOfGrowingQueues) {
   EXPECT_EQ(audio.size(), reference_audio.packets.size());
 }
 
-TEST(MultiStreamReader, SeekRewindsBothStreamsAndBumpsEpoch) {
+TEST(MediaStreamReader, SeekRewindsBothStreamsAndBumpsEpoch) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(path);
   ASSERT_TRUE(opened.has_value());
   const ContainerInfo& info = opened.value();
@@ -445,13 +445,13 @@ TEST(MultiStreamReader, SeekRewindsBothStreamsAndBumpsEpoch) {
   EXPECT_TRUE(first_audio.value().pts < full_audio.packets.back().pts);
 }
 
-TEST(MultiStreamReader, FlushDropsQueuedPacketsWithoutRewinding) {
+TEST(MediaStreamReader, FlushDropsQueuedPacketsWithoutRewinding) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
 
   std::vector<EncodedPacket> consumed;
@@ -480,13 +480,13 @@ TEST(MultiStreamReader, FlushDropsQueuedPacketsWithoutRewinding) {
   }
 }
 
-TEST(MultiStreamReader, MissingKindReportsEofAndCloseResetsState) {
+TEST(MediaStreamReader, MissingKindReportsEofAndCloseResetsState) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
 
   // 首个矩阵不含字幕流：直接判定为读完，而不是读失败。
@@ -503,13 +503,13 @@ TEST(MultiStreamReader, MissingKindReportsEofAndCloseResetsState) {
   EXPECT_EQ(after_close.error(), ErrorCode::container_read_failed);
 }
 
-TEST(MultiStreamReader, ForwardSeekContinuesWithoutEpochBump) {
+TEST(MediaStreamReader, ForwardSeekContinuesWithoutEpochBump) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
 
   const ConsumedPrefix consumed = consume_prefix(reader, 5);
@@ -532,13 +532,13 @@ TEST(MultiStreamReader, ForwardSeekContinuesWithoutEpochBump) {
   EXPECT_TRUE(next.value().pts >= consumed.latest_video);
 }
 
-TEST(MultiStreamReader, ForwardSeekBeyondSpanRepositions) {
+TEST(MediaStreamReader, ForwardSeekBeyondSpanRepositions) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
 
   const ConsumedPrefix consumed = consume_prefix(reader, 5);
@@ -560,13 +560,13 @@ TEST(MultiStreamReader, ForwardSeekBeyondSpanRepositions) {
   EXPECT_TRUE(next.value().pts <= target);
 }
 
-TEST(MultiStreamReader, BackwardSeekAlwaysRepositions) {
+TEST(MediaStreamReader, BackwardSeekAlwaysRepositions) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
 
   const ConsumedPrefix consumed = consume_prefix(reader, 5);
@@ -583,13 +583,13 @@ TEST(MultiStreamReader, BackwardSeekAlwaysRepositions) {
   EXPECT_TRUE(reader.epoch() > epoch_before);
 }
 
-TEST(MultiStreamReader, RepositionModeSkipsForwardOptimization) {
+TEST(MediaStreamReader, RepositionModeSkipsForwardOptimization) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(path).has_value());
 
   const ConsumedPrefix consumed = consume_prefix(reader, 5);
@@ -604,13 +604,13 @@ TEST(MultiStreamReader, RepositionModeSkipsForwardOptimization) {
   EXPECT_TRUE(reader.epoch() > epoch_before);
 }
 
-TEST(MultiStreamReader, ForwardSeekAtEofRepositions) {
+TEST(MediaStreamReader, ForwardSeekAtEofRepositions) {
   const char* path = require_media();
   if (path == nullptr) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(path);
   ASSERT_TRUE(opened.has_value());
   const std::chrono::nanoseconds duration = opened.value().duration;
@@ -630,13 +630,13 @@ TEST(MultiStreamReader, ForwardSeekAtEofRepositions) {
   ASSERT_TRUE(next.has_value());
 }
 
-TEST(MultiStreamReader, PopulatesVideoKeyframeIndexAndTracksSeekCount) {
+TEST(MediaStreamReader, PopulatesVideoKeyframeIndexAndTracksSeekCount) {
   const std::filesystem::path bbb =
       std::filesystem::path(MEDIAFLOW_SOURCE_DIR) / "tests" / "data" / "media-720p" /
       "BigBuckBunny-720p.mp4";
   ASSERT_TRUE(std::filesystem::exists(bbb));
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   ASSERT_TRUE(reader.open(bbb.string()).has_value());
   EXPECT_FALSE(reader.io_interrupted());
   EXPECT_EQ(reader.stats().seek_count, std::uint64_t{0});

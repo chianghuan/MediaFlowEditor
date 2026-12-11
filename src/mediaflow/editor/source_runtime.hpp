@@ -8,7 +8,7 @@
 // 约束：
 // 1. 同一播放会话内，同一 SourceId 只对应一个读取器和一条文件读取位置；
 //    多条轨道引用同一素材时复用同一个 SourceRuntime。
-// 2. 本头不暴露 libav 类型：生产实现由 ffmpeg::MultiStreamReader 适配注入，
+// 2. 本头不暴露 libav 类型：生产实现由 ffmpeg::MediaStreamReader 适配注入，
 //    测试可注入计数/可控读取器。
 // 3. 生命周期：Registry 必须先于所有消费者阶段销毁。VideoFlow::shutdown 先拆阶段
 //    并收束预读 IO，再关闭 Source。
@@ -26,7 +26,7 @@
 #include "mediaflow/core/runtime/request.hpp"
 #include "mediaflow/editor/source_gate.hpp"
 #include "mediaflow/ffmpeg/encoded_packet.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 
 namespace mediaflow::editor {
 
@@ -94,7 +94,7 @@ struct SourceOpenOptions {
   std::size_t memory_budget = 64U * 1024U * 1024U;
 };
 
-// 读取器工厂：空工厂使用 ffmpeg::MultiStreamReader 的生产适配实现。
+// 读取器工厂：空工厂使用 ffmpeg::MediaStreamReader 的生产适配实现。
 using SourceReaderFactory =
     std::function<std::unique_ptr<SourceReader>(const SourceOpenOptions& options)>;
 

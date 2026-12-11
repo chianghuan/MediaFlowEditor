@@ -15,7 +15,7 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/runtime/video_token.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
 #include "support/test_framework.hpp"
 
@@ -26,7 +26,7 @@ using mediaflow::core::VideoToken;
 using mediaflow::ffmpeg::BitstreamFormat;
 using mediaflow::ffmpeg::EncodedPacket;
 using mediaflow::ffmpeg::FFmpegSoftVideoDecoder;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::SoftDecoderOptions;
 using mediaflow::ffmpeg::StreamInfo;
 using mediaflow::ffmpeg::StreamKind;
@@ -158,7 +158,7 @@ DecodeRun decode_sequence(const std::vector<EncodedPacket>& packets, const Decod
 }
 
 // 读取前 limit 个视频包；未到上限就读完时返回实际数量。
-std::vector<EncodedPacket> read_video_packets(MultiStreamReader& reader, std::size_t limit) {
+std::vector<EncodedPacket> read_video_packets(MediaStreamReader& reader, std::size_t limit) {
   std::vector<EncodedPacket> packets;
   for (std::size_t i = 0; i < limit; ++i) {
     auto next = mediaflow::core::sync_wait(reader.next_packet(StreamKind::video));
@@ -292,7 +292,7 @@ TEST(SoftVideoDecoder, DecodesContainerToRawYuvFiles) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media);
   ASSERT_TRUE(opened.has_value());
   const auto& info = opened.value();
@@ -395,7 +395,7 @@ TEST(SoftVideoDecoder, AnnexbAndLengthPrefixedPathsProduceSameFrames) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media);
   ASSERT_TRUE(opened.has_value());
   const auto& info = opened.value();
@@ -442,7 +442,7 @@ TEST(SoftVideoDecoder, StreamInfoParameterSetsFeedDecoderConfigure) {
     return;
   }
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media);
   ASSERT_TRUE(opened.has_value());
   const auto& info = opened.value();
@@ -505,7 +505,7 @@ TEST(SoftVideoDecoder, SignalEndOfStreamDrainsAllFramesAndFlushResets) {
   }
   ASSERT_FALSE(media.empty());
 
-  MultiStreamReader reader;
+  MediaStreamReader reader;
   const auto opened = reader.open(media.string());
   ASSERT_TRUE(opened.has_value());
   const auto& info = opened.value();

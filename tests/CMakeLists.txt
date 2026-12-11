@@ -87,7 +87,7 @@ if(MEDIAFLOW_FFMPEG_FOUND)
   target_sources(mediaflow_unit_tests PRIVATE
     unit/audio_encoder_test.cpp
     unit/encoded_packet_test.cpp
-    unit/multi_stream_reader_test.cpp
+    unit/media_stream_reader_test.cpp
     unit/mux_test.cpp
     unit/parameter_sets_test.cpp
     unit/sample_converter_test.cpp

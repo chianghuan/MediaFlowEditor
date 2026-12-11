@@ -15,10 +15,10 @@ ffmpeg::ReaderOptions reader_options(const SourceOpenOptions& options) {
   return translated;
 }
 
-// 生产适配：把 ffmpeg::MultiStreamReader 收敛到 editor 的读取器契约。
-class MultiStreamReaderAdapter final : public SourceReader {
+// 生产适配：把 ffmpeg::MediaStreamReader 收敛到 editor 的读取器契约。
+class MediaStreamReaderAdapter final : public SourceReader {
  public:
-  explicit MultiStreamReaderAdapter(const SourceOpenOptions& options)
+  explicit MediaStreamReaderAdapter(const SourceOpenOptions& options)
       : reader_(reader_options(options)) {}
 
   core::Expected<ffmpeg::ContainerInfo> open(const std::string& path) override {
@@ -45,7 +45,7 @@ class MultiStreamReaderAdapter final : public SourceReader {
   void abort_reads(bool abort) noexcept override { reader_.set_abort(abort); }
 
  private:
-  ffmpeg::MultiStreamReader reader_;
+  ffmpeg::MediaStreamReader reader_;
 };
 
 }  // namespace
@@ -93,7 +93,7 @@ core::Expected<SourceRuntime*> SourceRuntimeRegistry::acquire(core::SourceId id,
   if (factory_) {
     reader = factory_(options);
   } else {
-    reader = std::make_unique<MultiStreamReaderAdapter>(options);
+    reader = std::make_unique<MediaStreamReaderAdapter>(options);
   }
   if (reader == nullptr) {
     return core::ErrorCode::backend_creation_failed;

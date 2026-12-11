@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR LicenseRef-MediaFlowEditor-Commercial
 
 #include "mediaflow/ffmpeg/soft_video_decoder.hpp"
+#include "mediaflow/ffmpeg/color_mapping.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -533,7 +534,16 @@ class FFmpegSoftVideoDecoder::Impl {
     decoded.frame = core::FrameRef(std::move(handle));
     decoded.pts = frame_pts();
     decoded.completion_fence = 0;  // 同步解码：立即完成
-    decoded.color = output_color_;
+    // 优先保留调用方显式指定的 output_color_，未指定字段由码流 VUI（AVFrame）补全。
+    const hal::ColorInfo frame_color = extract_av_color_info(
+        frame_->color_primaries, frame_->color_trc, frame_->colorspace, frame_->color_range,
+        static_cast<AVPixelFormat>(frame_->format));
+    hal::ColorInfo color = merge_unspecified_color(output_color_, frame_color);
+    if (color.bit_depth == hal::BitDepth::unknown) {
+      color.bit_depth =
+          layout_->format == YuvFormat::yuv420p10le ? hal::BitDepth::bit10 : hal::BitDepth::bit8;
+    }
+    decoded.color = color;
     decoded.width = layout_->width;
     decoded.height = layout_->height;
     switch (layout_->format) {

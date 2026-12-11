@@ -50,6 +50,7 @@ enum class MatrixCoefficients : std::uint8_t {
   bt601,
   bt2020_ncl,
   smpte2085,
+  unspecified,
 };
 
 // 量化范围。

@@ -23,7 +23,7 @@ add_library(mediaflow_ffmpeg STATIC
   display_orientation.cpp
   encoded_packet.cpp
   file_probe.cpp
-  multi_stream_reader.cpp
+  media_stream_reader.cpp
   muxer.cpp
   parameter_sets.cpp
   sample_converter.cpp

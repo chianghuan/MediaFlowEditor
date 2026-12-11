@@ -16,7 +16,7 @@
 
 #include "mediaflow/core/coroutine/sync_wait.hpp"
 #include "mediaflow/core/trace/trace.hpp"
-#include "mediaflow/ffmpeg/multi_stream_reader.hpp"
+#include "mediaflow/ffmpeg/media_stream_reader.hpp"
 #include "mediaflow/ffmpeg/muxer.hpp"
 #include "support/test_framework.hpp"
 
@@ -29,7 +29,7 @@ using mediaflow::core::TokenTracer;
 using mediaflow::core::TraceContext;
 using mediaflow::ffmpeg::BitstreamFormat;
 using mediaflow::ffmpeg::EncodedPacket;
-using mediaflow::ffmpeg::MultiStreamReader;
+using mediaflow::ffmpeg::MediaStreamReader;
 using mediaflow::ffmpeg::MuxStage;
 using mediaflow::ffmpeg::StreamKind;
 using mediaflow::hal::AudioStreamParams;
@@ -129,7 +129,7 @@ struct DrainResult {
   bool eof = false;
 };
 
-DrainResult drain(MultiStreamReader& reader, StreamKind kind, std::size_t limit = 200000) {
+DrainResult drain(MediaStreamReader& reader, StreamKind kind, std::size_t limit = 200000) {
   DrainResult result;
   for (std::size_t i = 0; i < limit; ++i) {
     auto next = mediaflow::core::sync_wait(reader.next_packet(kind));
@@ -279,7 +279,7 @@ TEST(MuxStage, RoundTripMp4PreservesStreamsAndPackets) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const mediaflow::ffmpeg::ContainerInfo& info = opened.value();
@@ -339,7 +339,7 @@ TEST(MuxStage, RoundTripMp4PreservesStreamsAndPackets) {
                 .error(),
             ErrorCode::invalid_argument);
 
-  MultiStreamReader result;
+  MediaStreamReader result;
   const auto reopened = result.open(output.path.string());
   ASSERT_TRUE(reopened.has_value());
   const DrainResult result_video = drain(result, StreamKind::video);
@@ -369,7 +369,7 @@ TEST(MuxStage, RoundTripMatroskaPreservesPacketCounts) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const mediaflow::ffmpeg::ContainerInfo& info = opened.value();
@@ -395,7 +395,7 @@ TEST(MuxStage, RoundTripMatroskaPreservesPacketCounts) {
   }
   ASSERT_TRUE(mux.write_trailer().ok());
 
-  MultiStreamReader result;
+  MediaStreamReader result;
   ASSERT_TRUE(result.open(output.path.string()).has_value());
   const DrainResult result_video = drain(result, StreamKind::video);
   ASSERT_TRUE(result_video.eof);
@@ -411,7 +411,7 @@ TEST(MuxStage, PerStreamOrderingRejectsOutOfOrderAndDuplicates) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const DrainResult source_video = drain(source, StreamKind::video);
@@ -450,7 +450,7 @@ TEST(MuxStage, CrossStreamSameTimestampIsAccepted) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const DrainResult source_video = drain(source, StreamKind::video);
@@ -501,7 +501,7 @@ TEST(MuxStage, InterleaveModesProduceSamePacketCounts) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const DrainResult source_video = drain(source, StreamKind::video);
@@ -585,7 +585,7 @@ TEST(MuxStage, InterleaveModesProduceSamePacketCounts) {
       return result;
     }
 
-    MultiStreamReader reader;
+    MediaStreamReader reader;
     if (!reader.open(output.path.string()).has_value()) {
       return result;
     }
@@ -612,7 +612,7 @@ TEST(MuxStage, TrailerFlushMakesFileReadableBeforeClose) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const DrainResult source_video = drain(source, StreamKind::video);
@@ -640,7 +640,7 @@ TEST(MuxStage, TrailerFlushMakesFileReadableBeforeClose) {
 
   // 不调用 close：文件尾已落盘，另一个读取器应能完整读回。
   {
-    MultiStreamReader result;
+    MediaStreamReader result;
     ASSERT_TRUE(result.open(output.path.string()).has_value());
     const DrainResult result_video = drain(result, StreamKind::video);
     ASSERT_TRUE(result_video.eof);
@@ -656,7 +656,7 @@ TEST(MuxStage, MixedBitstreamFormatsAreRejected) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const DrainResult source_video = drain(source, StreamKind::video);
@@ -693,7 +693,7 @@ TEST(MuxStage, RejectsMalformedLengthPrefixedVideo) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const DrainResult source_video = drain(source, StreamKind::video);
@@ -732,7 +732,7 @@ TEST(MuxStage, RejectsMalformedLengthPrefixedVideo) {
   ASSERT_TRUE(mux.submit_packet(good).ok());
   ASSERT_TRUE(mux.write_trailer().ok());
 
-  MultiStreamReader result;
+  MediaStreamReader result;
   ASSERT_TRUE(result.open(output.path.string()).has_value());
   EXPECT_EQ(drain(result, StreamKind::video).packets.size(), 1U);
 }
@@ -743,7 +743,7 @@ TEST(MuxStage, ReaderToMuxToReaderPreservesPacketTimeline) {
     return;
   }
 
-  MultiStreamReader source;
+  MediaStreamReader source;
   const auto opened = source.open(path);
   ASSERT_TRUE(opened.has_value());
   const mediaflow::ffmpeg::ContainerInfo& info = opened.value();
@@ -813,7 +813,7 @@ TEST(MuxStage, ReaderToMuxToReaderPreservesPacketTimeline) {
   }
   ASSERT_TRUE(mux.write_trailer().ok());
 
-  MultiStreamReader result;
+  MediaStreamReader result;
   ASSERT_TRUE(result.open(output.path.string()).has_value());
   const DrainResult result_video = drain(result, StreamKind::video);
   ASSERT_TRUE(result_video.eof);

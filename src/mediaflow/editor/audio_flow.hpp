@@ -6,7 +6,7 @@
 // 音频图装配单元：按音频轨道建解码与重采样链，末端混音并接入实时 SPSC 环缓或离线导出汇点。
 //
 // 读取策略：
-// - 每条音频轨独占独立的音频 MultiStreamReader（仅订阅 audio 流，视频流 AVDISCARD_ALL 丢弃），
+// - 每条音频轨独占独立的音频 MediaStreamReader（仅订阅 audio 流，视频流 AVDISCARD_ALL 丢弃），
 //   彻底避免与 VideoFlow 争抢容器游标或被视频 IO/解码抖动拖入欠载；
 // - 倒放采用 2 秒有界正向解码滑窗（Chunked Reverse Window），支持任意时长音频流畅倒放
 //   且内存恒定 < 2MB，不依赖全量 PCM 缓存。

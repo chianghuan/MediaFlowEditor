@@ -118,8 +118,8 @@ graph TD
   RB --> DEV[IAudioOutput 实时设备回调]
   DEV -. 消费帧数 + device_latency .-> PC
 
-  VF -->|每视频轨独占| VR[视频 MultiStreamReader<br/>音频流 AVDISCARD_ALL]
-  AF -->|每音频轨独占| AR[音频 MultiStreamReader<br/>视频流 AVDISCARD_ALL]
+  VF -->|每视频轨独占| VR[视频 MediaStreamReader<br/>音频流 AVDISCARD_ALL]
+  AF -->|每音频轨独占| AR[音频 MediaStreamReader<br/>视频流 AVDISCARD_ALL]
 
   EB -. quiesce / position / reset / resume .-> VF
   EB -. quiesce / position / reset / resume .-> AF
@@ -141,12 +141,12 @@ AudioTrackStage(独占音频 Reader + SoftAudioDecoder + SampleConverter) → Au
 
 ## 5. 独立 Reader 策略（已取代共享 SourceGate）
 
-早期设计曾尝试用 `SourceRuntimeRegistry` + `SourceGate` 让多条轨道和音视频共享同一个 `MultiStreamReader`。实测发现，多轨画中画、不同起点/倒放区间以及音视频并行预读会频繁争抢同一容器游标并引发大量物理 seek 放大。
+早期设计曾尝试用 `SourceRuntimeRegistry` + `SourceGate` 让多条轨道和音视频共享同一个 `MediaStreamReader`。实测发现，多轨画中画、不同起点/倒放区间以及音视频并行预读会频繁争抢同一容器游标并引发大量物理 seek 放大。
 
-当前实现已改为**每条轨道独占独立 `MultiStreamReader`**：
+当前实现已改为**每条轨道独占独立 `MediaStreamReader`**：
 
-- **视频轨**：`VideoFlow` 的每条 `TrackRuntime` 持有专属视频 `MultiStreamReader`（`subscribed_kinds = video`，容器层对音频流置 `AVDISCARD_ALL`）与 `TrackVideoPacketSource`；
-- **音频轨**：`AudioFlow` 的每条 `AudioTrackStage` 持有专属音频 `MultiStreamReader`（`subscribed_kinds = audio`，容器层对视频流置 `AVDISCARD_ALL`），且支持同轨多素材自动切源，对纯视频无音轨素材合法输出等长静音；
+- **视频轨**：`VideoFlow` 的每条 `TrackRuntime` 持有专属视频 `MediaStreamReader`（`subscribed_kinds = video`，容器层对音频流置 `AVDISCARD_ALL`）与 `TrackVideoPacketSource`；
+- **音频轨**：`AudioFlow` 的每条 `AudioTrackStage` 持有专属音频 `MediaStreamReader`（`subscribed_kinds = audio`，容器层对视频流置 `AVDISCARD_ALL`），且支持同轨多素材自动切源，对纯视频无音轨素材合法输出等长静音；
 - **线程池物理隔离**：`EditorRuntime` 为音频单独分配 `audio_pool`（`"mf-audio"`），与重算力视频软解/倒放/色转物理隔离，避免音频预渲染被视频饿死；
 - **预取双重校验**：`PacketPrefetcher` 在入口和完成时均校验 `stopped / aborted / seeking / generation / epoch`，彻底避免旧事务污染缓存或析构后访问 `source`。
 
@@ -159,7 +159,7 @@ AudioTrackStage(独占音频 Reader + SoftAudioDecoder + SampleConverter) → Au
 Seek、Stop 或重建触发时，播放器按以下顺序推进：
 
 1. **停设备与停泵**：停止音频硬件回调，停止视频 `TokenPump`；
-2. **发布新代次并全链路主动打断**：`transport_.stop/seek` 递增 `epoch` 使旧 `CancelView` 失效；触发 `PreviewSinkStage` 唤醒与 `PlayerGraph::abort_in_flight()`（同时打断所有视频/音频 `MultiStreamReader::set_abort(true)` 与 `PacketPrefetcher::abort()`）；
+2. **发布新代次并全链路主动打断**：`transport_.stop/seek` 递增 `epoch` 使旧 `CancelView` 失效；触发 `PreviewSinkStage` 唤醒与 `PlayerGraph::abort_in_flight()`（同时打断所有视频/音频 `MediaStreamReader::set_abort(true)` 与 `PacketPrefetcher::abort()`）；
 3. **排空在途协程**：通过统一 RAII `InFlightGuard`（覆盖 `run_token`、`run_refresh`、`run_audio_block`）等待所有在途协程归零；运行期 Seek/Rebuild 排空超时直接返回 `ErrorCode::timeout`，绝不带病操作底层 Reader 或改图；停机拆除遇到极端驱动卡死超时时，转交独立后台回收线程等待归零后再安全拆除；
 4. **`FlowEpochBarrier` 四阶段复位**：`quiesce` → `position_sources`（各轨独立定位独占 Reader）→ `reset_local`（重置预取器、音频窗与环缓）→ `resume`（解除所有轨打断状态）；
 5. **重新预热并恢复**：同步预填 160ms（8 块 × 20ms）音频环缓、重锚 `PlaybackClock`、启动音频设备与视频空槽泵。
