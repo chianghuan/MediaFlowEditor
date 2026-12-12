@@ -142,7 +142,7 @@ stateDiagram-v2
 
 为彻底消除同轨异源切换时的分辨率/像素格式冲突，解码节点不再把裸像素直接塞给固定配置的下游阶段，而是由 `RenderGraphEvaluator` 将解码帧包装为随帧流动的 `DynamicDecodedPacket`（携带本帧真实的 `width / height / PixelLayout / TextureKind / ColorInfo / rotation_cw / flip_horizontal / SAR`）：
 
-- **GPU 零回读预览路径（Vulkan / Metal）**：当存在硬件颜色处理器（`renderer_.color_processor() != nullptr`）且为预览模式时，`ColorNormalizeOp`、`TransitionOp` 与 `CompositorOp` 全程在 GPU 纹理上执行，`PreviewSink` 直接上屏呈现，零 CPU 回读。
+- **GPU 零回读预览路径（Vulkan / Metal）**：当存在硬件色彩转换渲染器（`renderer_.color_convert_renderer() != nullptr`）且为预览模式时，`ColorNormalizeOp`、`TransitionOp` 与 `CompositorOp` 全程在 GPU 纹理上执行，`PreviewSink` 直接上屏呈现，零 CPU 回读。
 - **全格式兼容与方向回退**：当输入为 `YUV422P` / `YUV444P`、或存在旋转/镜像/非正方形 SAR 时，自动无缝回落到 CPU SIMD/标量色彩转换与几何变换再提交渲染，对上层完全透明。
 
 ---

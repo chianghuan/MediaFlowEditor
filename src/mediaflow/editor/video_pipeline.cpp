@@ -101,7 +101,7 @@ core::Task<core::VideoResult> VideoPipeline::execute(const core::VideoToken& tok
 
   const core::RenderPlan plan = build_plan_for_token(token);
   core::Executor& fg_exec =
-      (renderer_.color_processor() != nullptr && preview_presenter_ != nullptr)
+      (renderer_.color_convert_renderer() != nullptr && preview_presenter_ != nullptr)
           ? static_cast<core::Executor&>(renderer_.context().executor())
           : static_cast<core::Executor&>(runtime_.render);
 

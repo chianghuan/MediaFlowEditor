@@ -24,7 +24,7 @@ using mediaflow::hal::ColorInfo;
 using mediaflow::hal::ColorPrimaries;
 using mediaflow::hal::ColorRange;
 using mediaflow::hal::ExternalTexture;
-using mediaflow::hal::GpuColorConvertRequest;
+using mediaflow::hal::ColorConvertRequest;
 using mediaflow::hal::GpuTexture;
 using mediaflow::hal::MatrixCoefficients;
 using mediaflow::hal::PixelFormat;
@@ -47,7 +47,7 @@ std::vector<std::uint8_t> readback_texture(VulkanRenderer& renderer, const Frame
   RendererConfig cfg;
   cfg.output = TextureDescriptor{TextureKind::cpu_buffer, PixelFormat::bgra8, w, h};
   cfg.output_color = working_color();
-  if (!renderer.configure(cfg).ok()) {
+  if (!renderer.compositor_renderer()->configure(cfg).ok()) {
     return {};
   }
   std::array<RenderLayer, 1> layers;
@@ -56,7 +56,7 @@ std::vector<std::uint8_t> readback_texture(VulkanRenderer& renderer, const Frame
   layers[0].blend = BlendMode::source_over;
   RenderRequest req;
   req.layers = layers;
-  auto res = mediaflow::core::sync_wait(renderer.render(req, VideoToken{}));
+  auto res = mediaflow::core::sync_wait(renderer.compositor_renderer()->render(req, VideoToken{}));
   if (!res) {
     return {};
   }
@@ -94,13 +94,13 @@ TEST(VulkanRenderer, ConvertsNv12AndYuv420pLimitedAndFullRangeToBgra8) {
   auto imported = renderer.context().import_texture(ext);
   ASSERT_TRUE(imported.has_value());
 
-  GpuColorConvertRequest creq;
+  ColorConvertRequest creq;
   creq.input = imported.value().frame;
   creq.output_width = w;
   creq.output_height = h;
   creq.output_format = PixelFormat::bgra8;
   creq.output_color = working_color();
-  auto converted = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  auto converted = mediaflow::core::sync_wait(renderer.render(creq, VideoToken{}));
   ASSERT_TRUE(converted.has_value());
 
   const auto px = readback_texture(renderer, converted.value().frame, w, h);
@@ -119,7 +119,7 @@ TEST(VulkanRenderer, ConvertsNv12AndYuv420pLimitedAndFullRangeToBgra8) {
   auto imp2 = renderer.context().import_texture(ext);
   ASSERT_TRUE(imp2.has_value());
   creq.input = imp2.value().frame;
-  auto conv2 = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  auto conv2 = mediaflow::core::sync_wait(renderer.render(creq, VideoToken{}));
   ASSERT_TRUE(conv2.has_value());
 
   const auto px2 = readback_texture(renderer, conv2.value().frame, w, h);
@@ -152,13 +152,13 @@ TEST(VulkanRenderer, ConvertsDisplayP3PrimariesToBt709PreservingGray) {
   auto imported = renderer.context().import_texture(ext);
   ASSERT_TRUE(imported.has_value());
 
-  GpuColorConvertRequest creq;
+  ColorConvertRequest creq;
   creq.input = imported.value().frame;
   creq.output_width = 2;
   creq.output_height = 1;
   creq.output_format = PixelFormat::bgra8;
   creq.output_color = working_color();
-  auto converted = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  auto converted = mediaflow::core::sync_wait(renderer.render(creq, VideoToken{}));
   ASSERT_TRUE(converted.has_value());
 
   const auto px = readback_texture(renderer, converted.value().frame, 2, 1);
@@ -193,14 +193,14 @@ TEST(VulkanRenderer, AppliesOrientationRotationAndFlipInSinglePass) {
   ASSERT_TRUE(imported.has_value());
 
   // 顺时针 90°：原左上红(0,0) → 现右上(1,0)；原左下蓝(0,1) → 现左上(0,0)
-  GpuColorConvertRequest creq;
+  ColorConvertRequest creq;
   creq.input = imported.value().frame;
   creq.output_width = 2;
   creq.output_height = 2;
   creq.output_format = PixelFormat::bgra8;
   creq.output_color = working_color();
   creq.rotation_cw = 90;
-  auto converted = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  auto converted = mediaflow::core::sync_wait(renderer.render(creq, VideoToken{}));
   ASSERT_TRUE(converted.has_value());
 
   const auto px = readback_texture(renderer, converted.value().frame, 2, 2);
@@ -215,7 +215,7 @@ TEST(VulkanRenderer, AppliesOrientationRotationAndFlipInSinglePass) {
   // 水平翻转（0°）：原左上红(0,0) ↔ 原右上绿(1,0)
   creq.rotation_cw = 0;
   creq.flip_horizontal = true;
-  auto flipped = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  auto flipped = mediaflow::core::sync_wait(renderer.render(creq, VideoToken{}));
   ASSERT_TRUE(flipped.has_value());
   const auto px_flip = readback_texture(renderer, flipped.value().frame, 2, 2);
   ASSERT_EQ(px_flip.size(), static_cast<std::size_t>(16));
@@ -257,7 +257,7 @@ TEST(VulkanRenderer, ComposesMultipleLayersWithTransformOpacityAndBlendModes) {
   RendererConfig cfg;
   cfg.output = TextureDescriptor{TextureKind::cpu_buffer, PixelFormat::bgra8, 4, 4};
   cfg.output_color = working_color();
-  ASSERT_TRUE(renderer.configure(cfg).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(cfg).ok());
 
   // 1) source_over, opacity = 0.5 → R = 100*0.5 + 200*0.5 = 150, G/B = 50
   std::array<RenderLayer, 2> layers;
@@ -267,7 +267,7 @@ TEST(VulkanRenderer, ComposesMultipleLayersWithTransformOpacityAndBlendModes) {
   layers[1].blend = BlendMode::source_over;
   RenderRequest req;
   req.layers = layers;
-  auto r1 = mediaflow::core::sync_wait(renderer.render(req, VideoToken{}));
+  auto r1 = mediaflow::core::sync_wait(renderer.compositor_renderer()->render(req, VideoToken{}));
   ASSERT_TRUE(r1.has_value());
   const auto* p1 =
       static_cast<const std::uint8_t*>(r1.value().frame.as<GpuTexture>()->native_texture);
@@ -277,7 +277,7 @@ TEST(VulkanRenderer, ComposesMultipleLayersWithTransformOpacityAndBlendModes) {
 
   // 2) add, opacity = 0.5 → R = 100 + 100 = 200, G/B = 100
   layers[1].blend = BlendMode::add;
-  auto r2 = mediaflow::core::sync_wait(renderer.render(req, VideoToken{}));
+  auto r2 = mediaflow::core::sync_wait(renderer.compositor_renderer()->render(req, VideoToken{}));
   ASSERT_TRUE(r2.has_value());
   const auto* p2 =
       static_cast<const std::uint8_t*>(r2.value().frame.as<GpuTexture>()->native_texture);
@@ -287,7 +287,7 @@ TEST(VulkanRenderer, ComposesMultipleLayersWithTransformOpacityAndBlendModes) {
   // 3) multiply, opacity = 1.0 → R = 100 * (200/255) ≈ 78, G/B = 0
   layers[1].opacity = 1.0F;
   layers[1].blend = BlendMode::multiply;
-  auto r3 = mediaflow::core::sync_wait(renderer.render(req, VideoToken{}));
+  auto r3 = mediaflow::core::sync_wait(renderer.compositor_renderer()->render(req, VideoToken{}));
   ASSERT_TRUE(r3.has_value());
   const auto* p3 =
       static_cast<const std::uint8_t*>(r3.value().frame.as<GpuTexture>()->native_texture);
@@ -304,7 +304,7 @@ TEST(VulkanRenderer, RespectsCancelledTokenAndResetsPoolsSafely) {
   RendererConfig cfg;
   cfg.output = TextureDescriptor{TextureKind::cpu_buffer, PixelFormat::bgra8, 4, 4};
   cfg.output_color = working_color();
-  ASSERT_TRUE(renderer.configure(cfg).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(cfg).ok());
 
   std::atomic<std::uint64_t> current_epoch{2};
   std::atomic<std::uint64_t> floor_epoch{2};
@@ -313,7 +313,7 @@ TEST(VulkanRenderer, RespectsCancelledTokenAndResetsPoolsSafely) {
   stale_token.context.cancel = mediaflow::core::CancelView(&current_epoch, &floor_epoch);
 
   RenderRequest req;
-  auto res = mediaflow::core::sync_wait(renderer.render(req, stale_token));
+  auto res = mediaflow::core::sync_wait(renderer.compositor_renderer()->render(req, stale_token));
   EXPECT_FALSE(res.has_value());
   EXPECT_EQ(res.error(), mediaflow::core::ErrorCode::cancelled);
 
@@ -348,13 +348,13 @@ TEST(VulkanRenderer, ImportAndGpuColorConvertNv12WorksEndToEnd) {
   auto imported = renderer.context().import_texture(ext);
   ASSERT_TRUE(imported.has_value());
 
-  GpuColorConvertRequest creq;
+  ColorConvertRequest creq;
   creq.input = imported.value().frame;
   creq.output_width = kW;
   creq.output_height = kH;
   creq.output_format = PixelFormat::bgra8;
   creq.output_color = working_color();
-  auto converted = mediaflow::core::sync_wait(renderer.convert(creq, VideoToken{}));
+  auto converted = mediaflow::core::sync_wait(renderer.render(creq, VideoToken{}));
   ASSERT_TRUE(converted.has_value());
   ASSERT_TRUE(converted.value().frame.valid());
 

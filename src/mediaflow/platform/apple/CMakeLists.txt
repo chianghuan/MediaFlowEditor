@@ -7,6 +7,8 @@ add_library(mediaflow_platform_apple STATIC
   imageio_image_encoder.cpp
   metal_gpu_context.mm
   metal_renderer.mm
+  metal_color_convert_renderer.mm
+  metal_compositor_renderer.mm
   apple_backends.cpp
 )
 
@@ -18,8 +20,12 @@ set_target_properties(mediaflow_platform_apple PROPERTIES
   OBJCXX_EXTENSIONS OFF
 )
 
-set_source_files_properties(metal_gpu_context.mm metal_renderer.mm PROPERTIES
-  COMPILE_OPTIONS "-fobjc-arc"
+set_source_files_properties(
+  metal_gpu_context.mm
+  metal_renderer.mm
+  metal_color_convert_renderer.mm
+  metal_compositor_renderer.mm
+  PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
 )
 
 target_include_directories(mediaflow_platform_apple PUBLIC ${PROJECT_SOURCE_DIR}/src)

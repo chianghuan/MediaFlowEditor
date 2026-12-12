@@ -150,13 +150,14 @@ TEST(MockBackends, CreateRendererAndAudioDeviceThroughFactory) {
   RendererConfig renderer_config;
   renderer_config.output =
       TextureDescriptor{TextureKind::native_texture, PixelFormat::rgba8, 320, 180};
-  ASSERT_TRUE(renderer.configure(renderer_config).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(renderer_config).ok());
 
   std::vector<RenderLayer> layers(1);
   RenderRequest request;
   request.layers = layers;
   request.pts = std::chrono::milliseconds(33);
-  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer.render(request, make_token()));
+  Expected<RenderResult> result =
+      mediaflow::core::sync_wait(renderer.compositor_renderer()->render(request, make_token()));
   ASSERT_TRUE(result.has_value());
   EXPECT_TRUE(result.value().frame.valid());
 

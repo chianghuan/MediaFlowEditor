@@ -570,19 +570,19 @@ struct VulkanSwapchain::Impl {
     }
 
     const VkDeviceSize bytes = static_cast<VkDeviceSize>(overlay->width) * overlay->height * 4U;
-    if (!ctx_impl->ensure_staging_buffer(bytes)) {
+    auto* slot = ctx_impl->acquire_upload_slot_locked(bytes);
+    if (slot == nullptr) {
       return;
     }
-    std::memcpy(ctx_impl->staging_mapped, overlay->bgra, static_cast<std::size_t>(bytes));
+    std::memcpy(slot->mapped, overlay->bgra, static_cast<std::size_t>(bytes));
 
-    vkResetCommandBuffer(ctx_impl->upload_cmd, 0);
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(ctx_impl->upload_cmd, &bi) != VK_SUCCESS) {
+    if (vkBeginCommandBuffer(slot->cmd, &bi) != VK_SUCCESS) {
       return;
     }
-    vk_cmd_transition_image(ctx_impl->upload_cmd, overlay_plane.image, VK_IMAGE_LAYOUT_UNDEFINED,
+    vk_cmd_transition_image(slot->cmd, overlay_plane.image, VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
 
@@ -590,27 +590,26 @@ struct VulkanSwapchain::Impl {
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     region.imageSubresource.layerCount = 1;
     region.imageExtent = {overlay->width, overlay->height, 1};
-    vkCmdCopyBufferToImage(ctx_impl->upload_cmd, ctx_impl->staging_buffer, overlay_plane.image,
+    vkCmdCopyBufferToImage(slot->cmd, slot->buffer, overlay_plane.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-    vk_cmd_transition_image(ctx_impl->upload_cmd, overlay_plane.image,
+    vk_cmd_transition_image(slot->cmd, overlay_plane.image,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     overlay_plane.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-    if (vkEndCommandBuffer(ctx_impl->upload_cmd) != VK_SUCCESS) {
+    if (vkEndCommandBuffer(slot->cmd) != VK_SUCCESS) {
       return;
     }
-    vkResetFences(ctx_impl->device, 1, &ctx_impl->upload_fence);
-    VkSubmitInfo submit{};
-    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers = &ctx_impl->upload_cmd;
-    if (vkQueueSubmit(ctx_impl->graphics_queue, 1, &submit, ctx_impl->upload_fence) == VK_SUCCESS &&
-        vkWaitForFences(ctx_impl->device, 1, &ctx_impl->upload_fence, VK_TRUE, UINT64_MAX) ==
-            VK_SUCCESS) {
+
+    // 叠加层是一张静态图：上传后立即同步等待，后续呈现直接采样。
+    vkResetFences(ctx_impl->device, 1, &slot->fence);
+    const std::uint64_t wait_seq = ctx_impl->last_timeline_seq_locked();
+    if (ctx_impl->submit_locked(slot->cmd, slot->fence, wait_seq,
+                                ctx_impl->next_timeline_seq_locked()) &&
+        vkWaitForFences(ctx_impl->device, 1, &slot->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
       overlay_generation = overlay->generation;
       has_overlay_uploaded = true;
     }

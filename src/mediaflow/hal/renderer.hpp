@@ -115,6 +115,11 @@ class IGpuContext {
 
   // 导入外部平台纹理；不支持的路径返回错误码，由调用方降级。
   virtual core::Expected<ImportedTexture> import_texture(const ExternalTexture& external) = 0;
+
+  // 等待某帧的上游 GPU 工作完成（CPU 侧阻塞），供呈现/回读等必须读到最终像素的路径调用。
+  // 异步后端（Vulkan / Metal）实现为等待 timeline 到达 sync.seq；
+  // 同步后端（CPU / Mock）载荷天然就绪，默认实现直接返回 true。
+  virtual bool wait_cpu(core::FrameSync /*sync*/) { return true; }
 };
 
 // 渲染能力描述（图编译期经能力工厂查询）。
@@ -167,10 +172,10 @@ struct RenderResult {
   std::chrono::nanoseconds render_latency{0}; // 从提交到输出就绪
 };
 
-// 单轨 GPU 色彩转换与展示朝向归一化请求。
+// 单轨色彩转换与展示朝向归一化请求。
 // 将上传后的原始纹理（NV12 / YUV420P / BGRA8 / RGBA8）经硬件双线性色度上采样、
 // Range/Matrix、线性光 Primaries 3×3 以及可选 SAR/翻转/旋转归一化为统一工作空间纹理。
-struct GpuColorConvertRequest {
+struct ColorConvertRequest {
   core::FrameRef input;  // payload 为 GpuTexture
   std::uint32_t output_width = 0;
   std::uint32_t output_height = 0;
@@ -180,34 +185,35 @@ struct GpuColorConvertRequest {
   bool flip_horizontal = false;
 };
 
-// 单轨 GPU 色彩与朝向处理器（由支持 GPU 加速的 IRenderer 可选暴露）。
+// 单轨色彩转换渲染器（由支持 GPU 加速的 IRenderer 可选暴露）。
+// 与 ICompositorRenderer 同族：两者都是"某种渲染能力"，动作统一为 render()。
 // 约束：与所属 IRenderer 共享同一 IGpuContext 与执行器亲和。
-class IGpuColorProcessor {
+class IColorConvertRenderer {
  public:
-  IGpuColorProcessor() = default;
-  IGpuColorProcessor(const IGpuColorProcessor&) = delete;
-  IGpuColorProcessor& operator=(const IGpuColorProcessor&) = delete;
-  virtual ~IGpuColorProcessor() = default;
+  IColorConvertRenderer() = default;
+  IColorConvertRenderer(const IColorConvertRenderer&) = delete;
+  IColorConvertRenderer& operator=(const IColorConvertRenderer&) = delete;
+  virtual ~IColorConvertRenderer() = default;
 
   virtual bool supports_input(PixelFormat format) const noexcept = 0;
 
-  virtual core::Task<core::Expected<RenderResult>> convert(
-      const GpuColorConvertRequest& request, const core::VideoToken& token) = 0;
+  virtual core::Task<core::Expected<RenderResult>> render(const ColorConvertRequest& request,
+                                                          const core::VideoToken& token) = 0;
 };
 
-// 渲染 / 合成接口（平台后端必须实现）。
+// 多轨合成渲染接口（具备合成能力的后端必须实现）。
 //
 // 生命周期：
 //   1. 构造 → query_capabilities() → configure(config)
 //   2. 循环：render(request, token) × N
 //   3. 分辨率/格式变化时重新 configure（输出池按新池键重建）
 //   4. 析构：后端清理上下文与池
-class IRenderer {
+class ICompositorRenderer {
  public:
-  IRenderer() = default;
-  IRenderer(const IRenderer&) = delete;
-  IRenderer& operator=(const IRenderer&) = delete;
-  virtual ~IRenderer() = default;
+  ICompositorRenderer() = default;
+  ICompositorRenderer(const ICompositorRenderer&) = delete;
+  ICompositorRenderer& operator=(const ICompositorRenderer&) = delete;
+  virtual ~ICompositorRenderer() = default;
 
   virtual RendererCapabilities query_capabilities() const noexcept = 0;
 
@@ -220,14 +226,29 @@ class IRenderer {
   virtual core::Task<core::Expected<RenderResult>> render(const RenderRequest& request,
                                                           const core::VideoToken& token) = 0;
 
-  // 当前渲染延迟估计；同步模块在播放期周期性读取。
+  // 当前合成延迟估计（最近一次 render 的提交到输出就绪耗时）。
   virtual std::chrono::nanoseconds latency() const noexcept = 0;
+};
+
+// 渲染器 HAL 入口：只负责按功能取用后端能力，本身不承载任何具体渲染语义。
+// - context()：各能力共用的 GPU 上下文（纹理池、导入、执行器亲和）；
+// - compositor_renderer()：多轨合成能力，所有渲染后端都必须提供；
+// - color_convert_renderer()：单轨色彩转换能力，可选（CPU / Mock 返回 nullptr）。
+class IRenderer {
+ public:
+  IRenderer() = default;
+  IRenderer(const IRenderer&) = delete;
+  IRenderer& operator=(const IRenderer&) = delete;
+  virtual ~IRenderer() = default;
 
   // 接口持有的 GPU 上下文（纹理池、导入、执行器亲和）。
   virtual IGpuContext& context() noexcept = 0;
 
-  // 可选的单轨 GPU 色彩转换处理器；CPU / Mock 渲染器返回 nullptr。
-  virtual IGpuColorProcessor* color_processor() noexcept { return nullptr; }
+  // 多轨合成能力；所有渲染后端都必须提供。
+  virtual ICompositorRenderer* compositor_renderer() noexcept = 0;
+
+  // 单轨色彩转换能力；CPU / Mock 渲染器返回 nullptr。
+  virtual IColorConvertRenderer* color_convert_renderer() noexcept { return nullptr; }
 };
 
 }  // namespace mediaflow::hal

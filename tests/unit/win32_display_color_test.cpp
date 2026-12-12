@@ -129,11 +129,11 @@ TEST(Win32VulkanSurface, PresentsNativeTextureViaSwapchainAndCleansUpSafely) {
   rcfg.output = TextureDescriptor{TextureKind::native_texture, PixelFormat::bgra8, 160, 90};
   rcfg.output_color = ColorInfo{ColorPrimaries::bt709, TransferFunction::sdr,
                                 MatrixCoefficients::identity, ColorRange::full, BitDepth::bit8};
-  ASSERT_TRUE(surface.renderer().configure(rcfg).ok());
+  ASSERT_TRUE(surface.renderer().compositor_renderer()->configure(rcfg).ok());
 
   RenderRequest rreq;
   auto rendered = mediaflow::core::sync_wait(
-      surface.renderer().render(rreq, mediaflow::core::VideoToken{}));
+      surface.renderer().compositor_renderer()->render(rreq, mediaflow::core::VideoToken{}));
   ASSERT_TRUE(rendered.has_value());
 
   ASSERT_TRUE(surface.present(mediaflow::core::VideoToken{}, rendered.value().frame).ok());

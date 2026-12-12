@@ -92,7 +92,7 @@ bool contains_format(const mediaflow::hal::RendererCapabilities& caps, PixelForm
 TEST(Renderer, CapabilitiesExposeFormatsAndLimits) {
   auto renderer = make_renderer();
 
-  const auto caps = renderer->query_capabilities();
+  const auto caps = renderer->compositor_renderer()->query_capabilities();
   EXPECT_TRUE(caps.max_texture_width >= 1920);
   EXPECT_TRUE(caps.max_texture_height >= 1080);
   EXPECT_TRUE(caps.max_layer_count >= 2);
@@ -103,9 +103,9 @@ TEST(Renderer, CapabilitiesExposeFormatsAndLimits) {
 TEST(Renderer, ConfigureRejectsZeroDimensionAndUnknownFormat) {
   auto renderer = make_renderer();
 
-  EXPECT_EQ(renderer->configure(make_config(0, 1080)).error(), ErrorCode::invalid_argument);
-  EXPECT_EQ(renderer->configure(make_config(1920, 0)).error(), ErrorCode::invalid_argument);
-  EXPECT_EQ(renderer->configure(make_config(1920, 1080, PixelFormat::unknown)).error(),
+  EXPECT_EQ(renderer->compositor_renderer()->configure(make_config(0, 1080)).error(), ErrorCode::invalid_argument);
+  EXPECT_EQ(renderer->compositor_renderer()->configure(make_config(1920, 0)).error(), ErrorCode::invalid_argument);
+  EXPECT_EQ(renderer->compositor_renderer()->configure(make_config(1920, 1080, PixelFormat::unknown)).error(),
             ErrorCode::invalid_argument);
 }
 
@@ -118,14 +118,14 @@ TEST(Renderer, RenderBeforeConfigureRejected) {
   request.pts = std::chrono::milliseconds(33);
   request.epoch = 1;
 
-  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->render(request, make_token()));
+  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->compositor_renderer()->render(request, make_token()));
   EXPECT_FALSE(result.has_value());
   EXPECT_EQ(result.error(), ErrorCode::not_ready);
 }
 
 TEST(Renderer, MockProducesPlaceholderTextureWithMetadata) {
   auto renderer = make_renderer(std::chrono::milliseconds(5));
-  ASSERT_TRUE(renderer->configure(make_config(640, 360)).ok());
+  ASSERT_TRUE(renderer->compositor_renderer()->configure(make_config(640, 360)).ok());
 
   // 两层输入：mock 不读取像素，只验证请求形状可被接受。
   std::vector<RenderLayer> layers(2);
@@ -134,7 +134,7 @@ TEST(Renderer, MockProducesPlaceholderTextureWithMetadata) {
   request.pts = std::chrono::milliseconds(33);
   request.epoch = 7;
 
-  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->render(request, make_token()));
+  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->compositor_renderer()->render(request, make_token()));
   ASSERT_TRUE(result.has_value());
   EXPECT_TRUE(result.value().frame.valid());
   EXPECT_EQ(result.value().completion_fence, static_cast<std::uint64_t>(0));
@@ -151,13 +151,13 @@ TEST(Renderer, MockProducesPlaceholderTextureWithMetadata) {
 
 TEST(Renderer, LayerCountBeyondCapabilityRejected) {
   auto renderer = make_renderer();
-  ASSERT_TRUE(renderer->configure(make_config(640, 360)).ok());
+  ASSERT_TRUE(renderer->compositor_renderer()->configure(make_config(640, 360)).ok());
 
-  std::vector<RenderLayer> layers(renderer->query_capabilities().max_layer_count + 1);
+  std::vector<RenderLayer> layers(renderer->compositor_renderer()->query_capabilities().max_layer_count + 1);
   RenderRequest request;
   request.layers = layers;
 
-  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->render(request, make_token()));
+  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->compositor_renderer()->render(request, make_token()));
   EXPECT_FALSE(result.has_value());
   EXPECT_EQ(result.error(), ErrorCode::invalid_argument);
 }
@@ -229,7 +229,7 @@ TEST(Renderer, ExternalTextureImportWrapsHandleWithFence) {
 
 TEST(Renderer, CapabilitiesExposeHdrFormatsAndTransferFunctions) {
   auto renderer = make_renderer();
-  const auto caps = renderer->query_capabilities();
+  const auto caps = renderer->compositor_renderer()->query_capabilities();
 
   // 10bit RGB 必须出现在能力里，否则调用方无法判定能否走 HDR 合成。
   EXPECT_TRUE(contains_format(caps, PixelFormat::rgb10a2));
@@ -242,7 +242,7 @@ TEST(Renderer, HdrOutputTextureCarriesColorInfo) {
   auto renderer = make_renderer();
   RendererConfig config = make_config(3840, 2160, PixelFormat::rgb10a2);
   config.output_color = make_hdr_color();
-  ASSERT_TRUE(renderer->configure(config).ok());
+  ASSERT_TRUE(renderer->compositor_renderer()->configure(config).ok());
 
   std::vector<RenderLayer> layers(1);
   RenderRequest request;
@@ -250,7 +250,7 @@ TEST(Renderer, HdrOutputTextureCarriesColorInfo) {
   request.pts = std::chrono::milliseconds(33);
   request.epoch = 7;
 
-  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->render(request, make_token()));
+  Expected<RenderResult> result = mediaflow::core::sync_wait(renderer->compositor_renderer()->render(request, make_token()));
   ASSERT_TRUE(result.has_value());
 
   const auto* texture = result.value().frame.as<GpuTexture>();
@@ -265,14 +265,14 @@ TEST(Renderer, UnsupportedFormatAndTransferFunctionRejected) {
   auto renderer = make_renderer();
 
   // 已知格式但 mock 不产出：显式报错，调用方据此降级，而不是静默产出错误表面。
-  EXPECT_EQ(renderer->configure(make_config(1920, 1080, PixelFormat::rgba16f)).error(),
+  EXPECT_EQ(renderer->compositor_renderer()->configure(make_config(1920, 1080, PixelFormat::rgba16f)).error(),
             ErrorCode::unsupported_format);
-  EXPECT_EQ(renderer->configure(make_config(1920, 1080, PixelFormat::p010)).error(),
+  EXPECT_EQ(renderer->compositor_renderer()->configure(make_config(1920, 1080, PixelFormat::p010)).error(),
             ErrorCode::unsupported_format);
 
   RendererConfig srgb_config = make_config(1920, 1080);
   srgb_config.output_color.transfer = TransferFunction::srgb;
-  EXPECT_EQ(renderer->configure(srgb_config).error(), ErrorCode::unsupported_format);
+  EXPECT_EQ(renderer->compositor_renderer()->configure(srgb_config).error(), ErrorCode::unsupported_format);
 }
 
 TEST(Renderer, ImportedTextureKeepsSourceColorInfo) {

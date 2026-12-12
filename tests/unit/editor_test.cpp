@@ -80,7 +80,8 @@ class CpuTestContext final : public mediaflow::hal::IGpuContext {
   mediaflow::hal::IGpuContext& inner_;
 };
 
-class CpuTestRenderer final : public mediaflow::hal::IRenderer {
+class CpuTestRenderer final : public mediaflow::hal::IRenderer,
+                              public mediaflow::hal::ICompositorRenderer {
  public:
   mediaflow::hal::RendererCapabilities query_capabilities() const noexcept override {
     return mock_.query_capabilities();
@@ -121,6 +122,8 @@ class CpuTestRenderer final : public mediaflow::hal::IRenderer {
   std::chrono::nanoseconds latency() const noexcept override { return std::chrono::milliseconds(1); }
 
   mediaflow::hal::IGpuContext& context() noexcept override { return context_; }
+
+  mediaflow::hal::ICompositorRenderer* compositor_renderer() noexcept override { return this; }
 
  private:
   mediaflow::hal::MockRenderer mock_;
@@ -679,7 +682,8 @@ struct RenderBlockGate {
   }
 };
 
-class BlockingRenderer final : public mediaflow::hal::IRenderer {
+class BlockingRenderer final : public mediaflow::hal::IRenderer,
+                               public mediaflow::hal::ICompositorRenderer {
  public:
   explicit BlockingRenderer(std::shared_ptr<RenderBlockGate> gate) : gate_(std::move(gate)) {}
 
@@ -700,6 +704,7 @@ class BlockingRenderer final : public mediaflow::hal::IRenderer {
 
   std::chrono::nanoseconds latency() const noexcept override { return inner_.latency(); }
   mediaflow::hal::IGpuContext& context() noexcept override { return inner_.context(); }
+  mediaflow::hal::ICompositorRenderer* compositor_renderer() noexcept override { return this; }
 
  private:
   std::shared_ptr<RenderBlockGate> gate_;

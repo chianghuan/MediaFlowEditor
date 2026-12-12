@@ -4,6 +4,7 @@
 #include "mediaflow/platform/vulkan/vulkan_gpu_context.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -51,6 +52,21 @@ int device_type_score(VkPhysicalDeviceType type) noexcept {
     default:
       return 10;
   }
+}
+
+// timeline semaphore 为 Vulkan 1.2 核心特性：实例与设备都必须声明 1.2 才能启用。
+bool timeline_supported(VkPhysicalDevice dev, const VkPhysicalDeviceProperties& props,
+                        std::uint32_t instance_api_version) noexcept {
+  if (instance_api_version < VK_API_VERSION_1_2 || props.apiVersion < VK_API_VERSION_1_2) {
+    return false;
+  }
+  VkPhysicalDeviceVulkan12Features features12{};
+  features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  VkPhysicalDeviceFeatures2 features{};
+  features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+  features.pNext = &features12;
+  vkGetPhysicalDeviceFeatures2(dev, &features);
+  return features12.timelineSemaphore == VK_TRUE;
 }
 
 core::BufferTraits pool_texture_traits(VulkanGpuContext::Impl* ctx,
@@ -241,26 +257,33 @@ VulkanGpuContext::Impl::~Impl() {
   if (device != VK_NULL_HANDLE) {
     std::lock_guard<std::mutex> qlock(queue_mutex);
     vkDeviceWaitIdle(device);
-    if (staging_mapped != nullptr && staging_memory != VK_NULL_HANDLE) {
-      vkUnmapMemory(device, staging_memory);
-      staging_mapped = nullptr;
+    for (UploadSlot& slot : upload_slots) {
+      if (slot.mapped != nullptr && slot.memory != VK_NULL_HANDLE) {
+        vkUnmapMemory(device, slot.memory);
+        slot.mapped = nullptr;
+      }
+      if (slot.buffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device, slot.buffer, nullptr);
+        slot.buffer = VK_NULL_HANDLE;
+      }
+      if (slot.memory != VK_NULL_HANDLE) {
+        vkFreeMemory(device, slot.memory, nullptr);
+        slot.memory = VK_NULL_HANDLE;
+      }
+      if (slot.fence != VK_NULL_HANDLE) {
+        vkDestroyFence(device, slot.fence, nullptr);
+        slot.fence = VK_NULL_HANDLE;
+      }
+      if (slot.cmd_pool != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(device, slot.cmd_pool, nullptr);
+        slot.cmd_pool = VK_NULL_HANDLE;
+        slot.cmd = VK_NULL_HANDLE;
+      }
     }
-    if (staging_buffer != VK_NULL_HANDLE) {
-      vkDestroyBuffer(device, staging_buffer, nullptr);
-      staging_buffer = VK_NULL_HANDLE;
-    }
-    if (staging_memory != VK_NULL_HANDLE) {
-      vkFreeMemory(device, staging_memory, nullptr);
-      staging_memory = VK_NULL_HANDLE;
-    }
-    if (upload_fence != VK_NULL_HANDLE) {
-      vkDestroyFence(device, upload_fence, nullptr);
-      upload_fence = VK_NULL_HANDLE;
-    }
-    if (upload_cmd_pool != VK_NULL_HANDLE) {
-      vkDestroyCommandPool(device, upload_cmd_pool, nullptr);
-      upload_cmd_pool = VK_NULL_HANDLE;
-      upload_cmd = VK_NULL_HANDLE;
+    upload_slots.clear();
+    if (timeline_sem != VK_NULL_HANDLE) {
+      vkDestroySemaphore(device, timeline_sem, nullptr);
+      timeline_sem = VK_NULL_HANDLE;
     }
     vkDestroyDevice(device, nullptr);
     device = VK_NULL_HANDLE;
@@ -306,7 +329,6 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
   app_info.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
   app_info.pEngineName = "MediaFlow";
   app_info.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-  app_info.apiVersion = VK_API_VERSION_1_1;
 
   VkInstanceCreateInfo inst_info{};
   inst_info.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -315,14 +337,20 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
   inst_info.ppEnabledExtensionNames =
       enabled_inst_exts.empty() ? nullptr : enabled_inst_exts.data();
 
-  if (vkCreateInstance(&inst_info, nullptr, &instance) != VK_SUCCESS ||
-      instance == VK_NULL_HANDLE) {
-    // 若驱动仅支持 Vulkan 1.0，则降级重试 1.0。
-    app_info.apiVersion = VK_API_VERSION_1_0;
-    if (vkCreateInstance(&inst_info, nullptr, &instance) != VK_SUCCESS ||
-        instance == VK_NULL_HANDLE) {
-      return false;
+  // 优先 1.2（timeline semaphore 为设备特性，异步帧依赖需要它）；不支持时逐级降级。
+  constexpr std::array<std::uint32_t, 3> kApiVersions{VK_API_VERSION_1_2, VK_API_VERSION_1_1,
+                                                      VK_API_VERSION_1_0};
+  for (const std::uint32_t api_version : kApiVersions) {
+    app_info.apiVersion = api_version;
+    if (vkCreateInstance(&inst_info, nullptr, &instance) == VK_SUCCESS &&
+        instance != VK_NULL_HANDLE) {
+      instance_api_version = api_version;
+      break;
     }
+    instance = VK_NULL_HANDLE;
+  }
+  if (instance == VK_NULL_HANDLE) {
+    return false;
   }
 
   std::uint32_t dev_count = 0;
@@ -338,6 +366,7 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
   VkPhysicalDevice best_dev = VK_NULL_HANDLE;
   std::uint32_t best_family = UINT32_MAX;
   bool best_has_swapchain = false;
+  bool best_has_timeline = false;
 
   for (VkPhysicalDevice candidate : devices) {
     std::uint32_t qf_count = 0;
@@ -384,6 +413,7 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
       best_dev = candidate;
       best_family = gfx_idx;
       best_has_swapchain = swapchain_ok;
+      best_has_timeline = timeline_supported(candidate, props, instance_api_version);
     }
   }
 
@@ -394,6 +424,7 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
   physical_device = best_dev;
   graphics_queue_family = best_family;
   has_swapchain = best_has_swapchain;
+  has_timeline = best_has_timeline;
 
   const float priority = 1.0F;
   VkDeviceQueueCreateInfo queue_info{};
@@ -407,8 +438,13 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
     dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
   }
 
+  VkPhysicalDeviceVulkan12Features enabled12{};
+  enabled12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  enabled12.timelineSemaphore = VK_TRUE;
+
   VkDeviceCreateInfo dev_info{};
   dev_info.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  dev_info.pNext = has_timeline ? &enabled12 : nullptr;
   dev_info.queueCreateInfoCount = 1;
   dev_info.pQueueCreateInfos = &queue_info;
   dev_info.enabledExtensionCount = static_cast<std::uint32_t>(dev_exts.size());
@@ -420,30 +456,73 @@ bool VulkanGpuContext::Impl::init_instance_and_device(const VulkanContextOptions
   }
 
   vkGetDeviceQueue(device, graphics_queue_family, 0, &graphics_queue);
+  return create_timeline_semaphore();
+}
 
-  VkCommandPoolCreateInfo pool_info{};
-  pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-  pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-  pool_info.queueFamilyIndex = graphics_queue_family;
-  if (vkCreateCommandPool(device, &pool_info, nullptr, &upload_cmd_pool) != VK_SUCCESS) {
+bool VulkanGpuContext::Impl::create_timeline_semaphore() noexcept {
+  if (!has_timeline) {
+    return true;
+  }
+  VkSemaphoreTypeCreateInfo type_info{};
+  type_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+  type_info.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+  type_info.initialValue = 0;
+
+  VkSemaphoreCreateInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+  info.pNext = &type_info;
+  if (vkCreateSemaphore(device, &info, nullptr, &timeline_sem) != VK_SUCCESS) {
+    timeline_sem = VK_NULL_HANDLE;
+    has_timeline = false;
     return false;
   }
-
-  VkCommandBufferAllocateInfo alloc_info{};
-  alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-  alloc_info.commandPool = upload_cmd_pool;
-  alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-  alloc_info.commandBufferCount = 1;
-  if (vkAllocateCommandBuffers(device, &alloc_info, &upload_cmd) != VK_SUCCESS) {
-    return false;
-  }
-
-  VkFenceCreateInfo fence_info{};
-  fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-  if (vkCreateFence(device, &fence_info, nullptr, &upload_fence) != VK_SUCCESS) {
-    return false;
-  }
+  timeline_value = 0;
   return true;
+}
+
+std::uint64_t VulkanGpuContext::Impl::next_timeline_seq_locked() noexcept {
+  return ++timeline_value;
+}
+
+bool VulkanGpuContext::Impl::submit_locked(VkCommandBuffer cmd, VkFence fence,
+                                           std::uint64_t wait_seq, std::uint64_t signal_seq) noexcept {
+  VkTimelineSemaphoreSubmitInfo timeline_submit{};
+  VkSubmitInfo submit{};
+  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  submit.commandBufferCount = 1;
+  submit.pCommandBuffers = &cmd;
+
+  VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  std::uint64_t wait_value = wait_seq;
+  std::uint64_t signal_value = signal_seq;
+  if (timeline_sem != VK_NULL_HANDLE) {
+    timeline_submit.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    timeline_submit.signalSemaphoreValueCount = 1;
+    timeline_submit.pSignalSemaphoreValues = &signal_value;
+    submit.pNext = &timeline_submit;
+    submit.signalSemaphoreCount = 1;
+    submit.pSignalSemaphores = &timeline_sem;
+    if (wait_seq > 0) {
+      timeline_submit.waitSemaphoreValueCount = 1;
+      timeline_submit.pWaitSemaphoreValues = &wait_value;
+      submit.waitSemaphoreCount = 1;
+      submit.pWaitSemaphores = &timeline_sem;
+      submit.pWaitDstStageMask = &wait_stage;
+    }
+  }
+  return vkQueueSubmit(graphics_queue, 1, &submit, fence) == VK_SUCCESS;
+}
+
+bool VulkanGpuContext::Impl::wait_timeline(std::uint64_t seq) noexcept {
+  if (seq == 0 || timeline_sem == VK_NULL_HANDLE || device == VK_NULL_HANDLE) {
+    return true;
+  }
+  VkSemaphoreWaitInfo info{};
+  info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+  info.semaphoreCount = 1;
+  info.pSemaphores = &timeline_sem;
+  info.pValues = &seq;
+  return vkWaitSemaphores(device, &info, UINT64_MAX) == VK_SUCCESS;
 }
 
 std::uint32_t VulkanGpuContext::Impl::find_memory_type(
@@ -575,45 +654,94 @@ bool VulkanGpuContext::Impl::create_image_plane(VkFormat format, std::uint32_t w
   return true;
 }
 
-bool VulkanGpuContext::Impl::ensure_staging_buffer(VkDeviceSize required_bytes) noexcept {
-  if (staging_buffer != VK_NULL_HANDLE && staging_capacity >= required_bytes) {
+bool VulkanGpuContext::Impl::ensure_upload_slot(UploadSlot& slot,
+                                                VkDeviceSize required_bytes) noexcept {
+  if (slot.cmd_pool == VK_NULL_HANDLE) {
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_info.queueFamilyIndex = graphics_queue_family;
+    if (vkCreateCommandPool(device, &pool_info, nullptr, &slot.cmd_pool) != VK_SUCCESS) {
+      return false;
+    }
+
+    VkCommandBufferAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc_info.commandPool = slot.cmd_pool;
+    alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    alloc_info.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device, &alloc_info, &slot.cmd) != VK_SUCCESS) {
+      return false;
+    }
+
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(device, &fence_info, nullptr, &slot.fence) != VK_SUCCESS) {
+      return false;
+    }
+  }
+
+  if (slot.buffer != VK_NULL_HANDLE && slot.capacity >= required_bytes) {
     return true;
   }
-  if (staging_mapped != nullptr && staging_memory != VK_NULL_HANDLE) {
-    vkUnmapMemory(device, staging_memory);
-    staging_mapped = nullptr;
+  if (slot.mapped != nullptr && slot.memory != VK_NULL_HANDLE) {
+    vkUnmapMemory(device, slot.memory);
+    slot.mapped = nullptr;
   }
-  if (staging_buffer != VK_NULL_HANDLE) {
-    vkDestroyBuffer(device, staging_buffer, nullptr);
-    staging_buffer = VK_NULL_HANDLE;
+  if (slot.buffer != VK_NULL_HANDLE) {
+    vkDestroyBuffer(device, slot.buffer, nullptr);
+    slot.buffer = VK_NULL_HANDLE;
   }
-  if (staging_memory != VK_NULL_HANDLE) {
-    vkFreeMemory(device, staging_memory, nullptr);
-    staging_memory = VK_NULL_HANDLE;
+  if (slot.memory != VK_NULL_HANDLE) {
+    vkFreeMemory(device, slot.memory, nullptr);
+    slot.memory = VK_NULL_HANDLE;
   }
-  staging_capacity = 0;
+  slot.capacity = 0;
 
   const VkDeviceSize alloc_size = std::max<VkDeviceSize>(required_bytes, 4U * 1024U * 1024U);
   if (!create_buffer(alloc_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     staging_buffer, staging_memory)) {
+                     slot.buffer, slot.memory)) {
     return false;
   }
-  if (vkMapMemory(device, staging_memory, 0, alloc_size, 0, &staging_mapped) != VK_SUCCESS) {
-    vkDestroyBuffer(device, staging_buffer, nullptr);
-    vkFreeMemory(device, staging_memory, nullptr);
-    staging_buffer = VK_NULL_HANDLE;
-    staging_memory = VK_NULL_HANDLE;
+  if (vkMapMemory(device, slot.memory, 0, alloc_size, 0, &slot.mapped) != VK_SUCCESS) {
+    vkDestroyBuffer(device, slot.buffer, nullptr);
+    vkFreeMemory(device, slot.memory, nullptr);
+    slot.buffer = VK_NULL_HANDLE;
+    slot.memory = VK_NULL_HANDLE;
     return false;
   }
-  staging_capacity = alloc_size;
+  slot.capacity = alloc_size;
   return true;
+}
+
+VulkanGpuContext::Impl::UploadSlot* VulkanGpuContext::Impl::acquire_upload_slot_locked(
+    VkDeviceSize required_bytes) noexcept {
+  if (upload_slots.empty()) {
+    upload_slots.resize(3);
+  }
+  UploadSlot& slot = upload_slots[upload_cursor];
+  upload_cursor = (upload_cursor + 1U) % upload_slots.size();
+
+  // 槽位仍在被 GPU 读取时先等它完成：环深 3，正常情况下无需等待。
+  if (slot.in_flight) {
+    if (slot.fence == VK_NULL_HANDLE ||
+        vkWaitForFences(device, 1, &slot.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+      return nullptr;
+    }
+    slot.in_flight = false;
+  }
+  if (!ensure_upload_slot(slot, required_bytes)) {
+    return nullptr;
+  }
+  vkResetCommandBuffer(slot.cmd, 0);
+  return &slot;
 }
 
 bool VulkanGpuContext::Impl::upload_planes_locked(VulkanTextureStorage& storage,
                                                   const std::uint8_t* src, hal::PixelFormat fmt,
-                                                  std::uint32_t width,
-                                                  std::uint32_t height) noexcept {
+                                                  std::uint32_t width, std::uint32_t height,
+                                                  std::uint64_t* out_seq) noexcept {
   const std::uint32_t cw = (width + 1U) / 2U;
   const std::uint32_t ch = (height + 1U) / 2U;
   const std::size_t y_bytes = static_cast<std::size_t>(width) * height;
@@ -635,22 +763,22 @@ bool VulkanGpuContext::Impl::upload_planes_locked(VulkanTextureStorage& storage,
     total_bytes = static_cast<VkDeviceSize>(width) * height * 4U;
   }
 
-  if (!ensure_staging_buffer(total_bytes)) {
+  UploadSlot* slot = acquire_upload_slot_locked(total_bytes);
+  if (slot == nullptr) {
     return false;
   }
-  std::memcpy(staging_mapped, src, static_cast<std::size_t>(total_bytes));
+  std::memcpy(slot->mapped, src, static_cast<std::size_t>(total_bytes));
 
-  vkResetCommandBuffer(upload_cmd, 0);
   VkCommandBufferBeginInfo begin_info{};
   begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
   begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-  if (vkBeginCommandBuffer(upload_cmd, &begin_info) != VK_SUCCESS) {
+  if (vkBeginCommandBuffer(slot->cmd, &begin_info) != VK_SUCCESS) {
     return false;
   }
 
   for (std::size_t i = 0; i < storage.plane_count; ++i) {
     VulkanPlane& plane = storage.planes[i];
-    vk_cmd_transition_image(upload_cmd, plane.image, VK_IMAGE_LAYOUT_UNDEFINED,
+    vk_cmd_transition_image(slot->cmd, plane.image, VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
 
@@ -665,29 +793,41 @@ bool VulkanGpuContext::Impl::upload_planes_locked(VulkanTextureStorage& storage,
     region.imageExtent.width = plane.width;
     region.imageExtent.height = plane.height;
     region.imageExtent.depth = 1;
-    vkCmdCopyBufferToImage(upload_cmd, staging_buffer, plane.image,
+    vkCmdCopyBufferToImage(slot->cmd, slot->buffer, plane.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
-    vk_cmd_transition_image(upload_cmd, plane.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    vk_cmd_transition_image(slot->cmd, plane.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     plane.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   }
 
-  if (vkEndCommandBuffer(upload_cmd) != VK_SUCCESS) {
+  if (vkEndCommandBuffer(slot->cmd) != VK_SUCCESS) {
     return false;
   }
 
-  vkResetFences(device, 1, &upload_fence);
-  VkSubmitInfo submit{};
-  submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  submit.commandBufferCount = 1;
-  submit.pCommandBuffers = &upload_cmd;
-  if (vkQueueSubmit(graphics_queue, 1, &submit, upload_fence) != VK_SUCCESS) {
+  vkResetFences(device, 1, &slot->fence);
+  // 等上一次分配的序号：同队列提交只有执行顺序保证，内存依赖仍需 semaphore 显式建立。
+  const std::uint64_t wait_seq = last_timeline_seq_locked();
+  std::uint64_t seq = next_timeline_seq_locked();
+  if (!submit_locked(slot->cmd, slot->fence, wait_seq, seq)) {
     return false;
   }
-  return vkWaitForFences(device, 1, &upload_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+  if (timeline_sem == VK_NULL_HANDLE) {
+    // 无 timeline 能力的驱动退回同步上传：提交后立即等待，后续读取必然可见。
+    if (vkWaitForFences(device, 1, &slot->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+      return false;
+    }
+    seq = 0;
+  } else {
+    slot->in_flight = true;
+  }
+
+  if (out_seq != nullptr) {
+    *out_seq = seq;
+  }
+  return true;
 }
 
 core::FrameBufferPool& VulkanGpuContext::Impl::texture_pool(
@@ -819,20 +959,30 @@ core::Expected<hal::ImportedTexture> VulkanGpuContext::import_texture(
     return core::ErrorCode::render_failed;
   }
 
+  std::uint64_t upload_seq = 0;
   {
     std::lock_guard<std::mutex> qlock(impl_->queue_mutex);
     if (!impl_->upload_planes_locked(*storage,
                                      static_cast<const std::uint8_t*>(external.native_handle),
-                                     external.format, external.width, external.height)) {
+                                     external.format, external.width, external.height,
+                                     &upload_seq)) {
       return core::ErrorCode::render_failed;
     }
   }
 
   storage->texture.color = external.color;
-  storage->texture.completion_fence = 0;
+  storage->texture.completion_fence = upload_seq;
   storage->texture.kind = hal::TextureKind::native_texture;
   storage->texture.native_texture = storage;
-  return hal::ImportedTexture{core::FrameRef(std::move(handle)), 0};
+  core::FrameRef frame(std::move(handle), core::FrameSync{upload_seq});
+  return hal::ImportedTexture{std::move(frame), upload_seq};
+}
+
+bool VulkanGpuContext::wait_cpu(core::FrameSync sync) {
+  if (impl_ == nullptr) {
+    return true;
+  }
+  return impl_->wait_timeline(sync.seq);
 }
 
 void VulkanGpuContext::clear_pools() noexcept { impl_->clear_pools(); }

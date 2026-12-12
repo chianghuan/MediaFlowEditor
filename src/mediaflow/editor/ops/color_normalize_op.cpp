@@ -164,9 +164,9 @@ core::Task<core::NodeOutputs> eval_color_normalize(OpContext& ctx, const core::C
       pkt->rotation_cw != 0 || pkt->flip_horizontal || std::abs(pkt->sar_scale_x - 1.0) > 1e-4 ||
       std::abs(pkt->sar_scale_y - 1.0) > 1e-4;
 
-  hal::IGpuColorProcessor* gpu_cc = ctx.renderer.color_processor();
+  hal::IColorConvertRenderer* color_renderer = ctx.renderer.color_convert_renderer();
   const std::optional<hal::PixelFormat> gpu_fmt = hal_pixel_format_from_layout(pkt->layout);
-  if (gpu_cc != nullptr && gpu_fmt.has_value() && gpu_cc->supports_input(*gpu_fmt)) {
+  if (color_renderer != nullptr && gpu_fmt.has_value() && color_renderer->supports_input(*gpu_fmt)) {
     hal::ExternalTexture ext;
     ext.native_handle = pkt->raw_frame.payload();
     ext.kind = pkt->kind;
@@ -179,7 +179,7 @@ core::Task<core::NodeOutputs> eval_color_normalize(OpContext& ctx, const core::C
     if (!imported) {
       co_return core::NodeOutputs::failed(core::ExecError::execution_failed);
     }
-    hal::GpuColorConvertRequest req;
+    hal::ColorConvertRequest req;
     req.input = std::move(imported.value().frame);
     req.output_width = out_w;
     req.output_height = out_h;
@@ -187,7 +187,7 @@ core::Task<core::NodeOutputs> eval_color_normalize(OpContext& ctx, const core::C
     req.output_color = kWorkingColor;
     req.rotation_cw = pkt->rotation_cw;
     req.flip_horizontal = pkt->flip_horizontal;
-    auto converted = co_await gpu_cc->convert(req, token);
+    auto converted = co_await color_renderer->render(req, token);
     if (!converted) {
       co_return core::NodeOutputs::failed(core::ExecError::execution_failed);
     }
@@ -259,7 +259,7 @@ core::Task<core::NodeOutputs> eval_color_normalize(OpContext& ctx, const core::C
 
   // 若当前挂载了 GPU 渲染器但输入是 GPU 不直接支持的格式（如 yuv444p），
   // 将 CPU 归一化后的 BGRA8 帧上传为 GPU native_texture，保证后续合成全链路零回读。
-  if (gpu_cc != nullptr) {
+  if (color_renderer != nullptr) {
     const auto* cpu_tex = result_frame.as<CpuTextureStorage>();
     hal::ExternalTexture ext;
     ext.native_handle = cpu_tex->pixels.data();

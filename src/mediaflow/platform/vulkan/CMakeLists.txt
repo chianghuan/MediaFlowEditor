@@ -45,6 +45,8 @@ mediaflow_compile_vulkan_shader(present.frag                kSpvPresentFrag     
 add_library(mediaflow_platform_vulkan STATIC
   vulkan_gpu_context.cpp
   vulkan_renderer.cpp
+  vulkan_color_convert_renderer.cpp
+  vulkan_compositor_renderer.cpp
   vulkan_swapchain.cpp
   ${GENERATED_SHADER_HEADERS}
 )

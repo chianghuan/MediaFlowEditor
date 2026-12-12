@@ -85,6 +85,11 @@ core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
 
   // Metal 零回读上屏快路径：直接把合成输出的 MTLTexture 交给 CAMetalLayer（sRGB）。
   if (texture->kind == hal::TextureKind::native_texture && use_metal_) {
+    // 上游合成是异步提交：呈现前必须等到该帧的 GPU 工作完成，否则会读到未写完的画面。
+    const core::FrameSync sync = frame.sync();
+    if (!sync.ready() && !metal_renderer_.metal_context().wait_cpu(sync)) {
+      return core::ErrorCode::render_failed;
+    }
     const core::Status submitted = window_.present_metal_texture(
         texture->native_texture, metal_renderer_.metal_context().native_command_queue(), rect.x,
         rect.y, rect.width, rect.height);

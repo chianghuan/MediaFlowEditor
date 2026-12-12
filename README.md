@@ -17,7 +17,7 @@
 - **视频解码与合成**：
   - 支持 FFmpeg 软解与 Apple VideoToolbox 硬件解码（经 `BackendRegistry` 能力插拔与自动回落）；
   - 支持长 GOP 倒放有界内存子窗口回退、正向追帧早丢与 B 帧重排；
-  - 多轨合成经 `IRenderer` 统一合成（Vulkan / Metal GPU 全链路零回读，CPU 侧 AVX2 / NEON SIMD 像素内核兜底），支持 per-pixel Alpha 透明叠加与 `FillMode` 画面适配。
+  - 多轨合成经 `ICompositorRenderer` 统一合成（Vulkan / Metal GPU 全链路零回读，CPU 侧 AVX2 / NEON SIMD 像素内核兜底），支持 per-pixel Alpha 透明叠加与 `FillMode` 画面适配。
 - **静态图片与时间线抽帧截图（`MediaFlowGrabber`）**：
   - 视频轨支持 `"type": "image"` 静态图片片段，通过 `RenderPlan`（`ImageLoadOp`）单次解码并缓存纹理；已接入 Windows WIC、Apple ImageIO 原生后端与 FFmpeg 软解兜底；
   - `editor.grabber()` 作为第三个终身稳定控制门面（与 `player()` / `exporter()` 并列），支持单帧内存抓取（`BGRA8`）、指定尺寸导出（`0×0` 沿用画布，单边为 `0` 按画布比例 `aspect_fit` 推算，双边非 `0` 按 `FillMode` 缩放）、**PNG / JPEG / BMP / 原始 YUV420P** 编码落盘、批量抽帧与带 5×7 点阵时间码的 **Contact Sheet 网格拼图**；支持 `clone()` 并发与 `retarget_to_grabber()` / `retarget_to_player()` 原位切换并自动恢复原 `playhead`。
@@ -54,7 +54,7 @@
   - [`src/mediaflow/platform/ios/`](src/mediaflow/platform/ios/)、[`src/mediaflow/platform/android/`](src/mediaflow/platform/android/)、[`src/mediaflow/platform/linux/`](src/mediaflow/platform/linux/) 与 [`src/mediaflow/platform/ohos/`](src/mediaflow/platform/ohos/)：原生平台后端预留接入位。
   - [`apps/windows_preview/`](apps/windows_preview/) / [`apps/macos_preview/`](apps/macos_preview/)：Windows / macOS 开发预览程序。
 - **硬件抽象与 FFmpeg 隔离**：[`hal/`](src/mediaflow/hal/) 抽象解码器、渲染器、GPU 上下文与音频输出接口；FFmpeg 容器与软编解码全部封装在 [`src/mediaflow/ffmpeg/`](src/mediaflow/ffmpeg/) 内部。
-- **渲染与硬件加速演进**：`IRenderer` + `IGpuColorProcessor` 已落地 Windows Vulkan 与 macOS Metal 后端（色彩归一化、转场、合图全程 GPU 零回读），无 GPU 时自动回落到 [`platform/common/`](src/mediaflow/platform/common/) 的 CPU 渲染器与 SIMD 像素内核；后续规划详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)。
+- **渲染与硬件加速演进**：`IRenderer` 能力入口（`compositor_renderer()` / `color_convert_renderer()`）+ `ICompositorRenderer` / `IColorConvertRenderer` 已落地 Windows Vulkan 与 macOS Metal 后端（色彩归一化、转场、合图全程 GPU 零回读），无 GPU 时自动回落到 [`platform/common/`](src/mediaflow/platform/common/) 的 CPU 渲染器与 SIMD 像素内核；后续规划详见 [`docs/platform_acceleration.md`](docs/platform_acceleration.md)。
 
 ## 架构特点
 

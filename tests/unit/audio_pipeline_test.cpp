@@ -121,7 +121,8 @@ class CpuTestContext final : public mediaflow::hal::IGpuContext {
   mediaflow::hal::IGpuContext& inner_;
 };
 
-class CpuTestRenderer final : public mediaflow::hal::IRenderer {
+class CpuTestRenderer final : public mediaflow::hal::IRenderer,
+                              public mediaflow::hal::ICompositorRenderer {
  public:
   mediaflow::hal::RendererCapabilities query_capabilities() const noexcept override {
     return mock_.query_capabilities();
@@ -140,6 +141,7 @@ class CpuTestRenderer final : public mediaflow::hal::IRenderer {
   }
   std::chrono::nanoseconds latency() const noexcept override { return std::chrono::milliseconds(1); }
   mediaflow::hal::IGpuContext& context() noexcept override { return context_; }
+  mediaflow::hal::ICompositorRenderer* compositor_renderer() noexcept override { return this; }
 
  private:
   mediaflow::hal::MockRenderer mock_;

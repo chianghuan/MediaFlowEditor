@@ -74,20 +74,44 @@ struct VulkanGpuContext::Impl {
     std::function<void()> on_complete;
   };
 
+  // 上传槽：staging 缓冲 + 命令缓冲 + fence 三件套。异步上传后 GPU 仍可能在读
+  // staging 数据，因此按环复用，只在上一次提交完成后再覆盖同一槽。
+  struct UploadSlot {
+    VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize capacity = 0;
+    bool in_flight = false;
+  };
+
   explicit Impl(VulkanContextOptions opts);
   ~Impl();
 
   bool init_instance_and_device(const VulkanContextOptions& opts);
+  bool create_timeline_semaphore() noexcept;
   std::uint32_t find_memory_type(std::uint32_t type_filter,
                                  VkMemoryPropertyFlags properties) const noexcept;
-  bool ensure_staging_buffer(VkDeviceSize required_bytes) noexcept;
+  bool ensure_upload_slot(UploadSlot& slot, VkDeviceSize required_bytes) noexcept;
+  UploadSlot* acquire_upload_slot_locked(VkDeviceSize required_bytes) noexcept;
   bool create_image_plane(VkFormat format, std::uint32_t width, std::uint32_t height,
                           VkImageUsageFlags usage, VulkanPlane& out) noexcept;
   bool create_buffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties,
                      VkBuffer& out_buffer, VkDeviceMemory& out_memory) noexcept;
+
+  // 以下 *_locked 接口要求调用方已持有 queue_mutex（提交顺序即 timeline 序号顺序）。
+  std::uint64_t last_timeline_seq_locked() const noexcept { return timeline_value; }
+  std::uint64_t next_timeline_seq_locked() noexcept;
+  bool submit_locked(VkCommandBuffer cmd, VkFence fence, std::uint64_t wait_seq,
+                     std::uint64_t signal_seq) noexcept;
   bool upload_planes_locked(VulkanTextureStorage& storage, const std::uint8_t* src,
-                            hal::PixelFormat fmt, std::uint32_t width,
-                            std::uint32_t height) noexcept;
+                            hal::PixelFormat fmt, std::uint32_t width, std::uint32_t height,
+                            std::uint64_t* out_seq) noexcept;
+
+  bool wait_timeline(std::uint64_t seq) noexcept;
+  bool timeline_available() const noexcept { return timeline_sem != VK_NULL_HANDLE; }
 
   core::FrameBufferPool& texture_pool(const hal::TextureDescriptor& descriptor);
   void enqueue_fence(VkFence fence, std::shared_ptr<core::CallbackAwaiter> awaiter,
@@ -100,23 +124,25 @@ struct VulkanGpuContext::Impl {
   core::SerialExecutor strand;
 
   VkInstance instance = VK_NULL_HANDLE;
+  std::uint32_t instance_api_version = VK_API_VERSION_1_0;
   VkPhysicalDevice physical_device = VK_NULL_HANDLE;
   VkDevice device = VK_NULL_HANDLE;
   VkQueue graphics_queue = VK_NULL_HANDLE;
   std::uint32_t graphics_queue_family = UINT32_MAX;
   bool has_swapchain = false;
   bool has_swapchain_colorspace = false;
+  bool has_timeline = false;
 
-  // 保护 graphics_queue 提交、upload_cmd_pool 与 staging_buffer（供 render / import / swapchain 共用）。
+  // 共享 timeline semaphore：所有渲染/上传提交在此 semaphore 上单调递增取值。
+  // 帧只需携带序号即可跨节点表达依赖；驱动不支持 timeline 时保持 VK_NULL_HANDLE，
+  // 各提交退回同步等待（行为与引入异步前一致）。
+  VkSemaphore timeline_sem = VK_NULL_HANDLE;
+  std::uint64_t timeline_value = 0;
+
+  // 保护 graphics_queue 提交、upload_slots 与 timeline 计数（render / import / swapchain 共用）。
   std::mutex queue_mutex;
-  VkCommandPool upload_cmd_pool = VK_NULL_HANDLE;
-  VkCommandBuffer upload_cmd = VK_NULL_HANDLE;
-  VkFence upload_fence = VK_NULL_HANDLE;
-
-  VkBuffer staging_buffer = VK_NULL_HANDLE;
-  VkDeviceMemory staging_memory = VK_NULL_HANDLE;
-  void* staging_mapped = nullptr;
-  VkDeviceSize staging_capacity = 0;
+  std::vector<UploadSlot> upload_slots;
+  std::size_t upload_cursor = 0;
 
   std::mutex pools_mutex;
   std::vector<PoolEntry> pools;

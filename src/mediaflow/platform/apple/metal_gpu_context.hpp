@@ -37,9 +37,18 @@ class MetalGpuContext final : public hal::IGpuContext {
   // 停播排空后调用：释放池中持有的 MTLTexture 与上游 FrameRef owner，避免析构顺序 UAF。
   void clear_pools() noexcept;
 
+  // GPU 侧 timeline：MTLSharedEvent 的 signaledValue 天然是 timeline 值，
+  // 提交时 encodeSignalEvent 推进，CPU 侧 waitUntilSignaledValue 等待同一数值。
+  // 设备不支持共享事件时返回 false，各提交退回"提交后阻塞等待"的同步语义。
+  bool timeline_available() const noexcept;
+  std::uint64_t next_timeline_value() noexcept;
+  bool wait_cpu(core::FrameSync sync) override;
+
   // 供同层 MetalRenderer 与 macOS CAMetalLayer 呈现器读取底层 Metal 对象（不透明指针）。
   void* native_device() const noexcept;
   void* native_command_queue() const noexcept;
+  // id<MTLSharedEvent>；仅 timeline_available() 为真时非空。
+  void* native_shared_event() const noexcept;
 
   // 从 FrameRef（载荷为 MetalTextureStorage）提取第 plane_index 个 id<MTLTexture>（无所有权）。
   static const void* plane_texture(const core::FrameRef& frame,

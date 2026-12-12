@@ -112,7 +112,7 @@ OpContext::OpContext(EditorRuntime& rt, hal::IRenderer& rend,
         }
         return std::make_unique<RealClipDecodeSession>(
             *path, runtime.backends, clip_io_exec(clip_id), clip_decode_exec(clip_id),
-            runtime.clock.fps_numerator(), renderer.color_processor() != nullptr,
+            runtime.clock.fps_numerator(), renderer.color_convert_renderer() != nullptr,
             probe_cache_.get());
       });
 }
@@ -140,7 +140,7 @@ core::SerialExecutor& OpContext::clip_io_exec(core::ClipId clip_id) {
 }
 
 core::Executor& OpContext::gpu_or_render_exec() noexcept {
-  if (renderer.color_processor() != nullptr) {
+  if (renderer.color_convert_renderer() != nullptr) {
     return renderer.context().executor();
   }
   return runtime.render;
@@ -161,7 +161,7 @@ core::FrameBufferPool& OpContext::cpu_bgra_pool(std::uint32_t width, std::uint32
 
 core::Status OpContext::ensure_renderer_configured(std::uint32_t width, std::uint32_t height) {
   const hal::TextureKind out_kind =
-      (prefer_gpu_native_output && renderer.color_processor() != nullptr)
+      (prefer_gpu_native_output && renderer.color_convert_renderer() != nullptr)
           ? hal::TextureKind::native_texture
           : hal::TextureKind::cpu_buffer;
   if (renderer_configured_ && configured_w_ == width && configured_h_ == height &&
@@ -171,7 +171,7 @@ core::Status OpContext::ensure_renderer_configured(std::uint32_t width, std::uin
   hal::RendererConfig rcfg;
   rcfg.output = hal::TextureDescriptor{out_kind, hal::PixelFormat::bgra8, width, height};
   rcfg.output_color = kWorkingColor;
-  const core::Status st = renderer.configure(rcfg);
+  const core::Status st = renderer.compositor_renderer()->configure(rcfg);
   if (st.ok()) {
     renderer_configured_ = true;
     configured_w_ = width;

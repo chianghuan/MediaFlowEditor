@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -185,6 +186,9 @@ struct MetalGpuContext::Impl {
       device = shared_metal_device();
       if (device != nil) {
         command_queue = [device newCommandQueue];
+        if ([device respondsToSelector:@selector(newSharedEvent)]) {
+          shared_event = [device newSharedEvent];
+        }
         if (command_queue != nil) {
           CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, device, nullptr, &cv_cache);
         }
@@ -200,6 +204,7 @@ struct MetalGpuContext::Impl {
         CFRelease(cv_cache);
         cv_cache = nullptr;
       }
+      shared_event = nil;
       command_queue = nil;
       device = nil;
     }
@@ -231,6 +236,9 @@ struct MetalGpuContext::Impl {
   core::SerialExecutor strand;
   id<MTLDevice> device = nil;
   id<MTLCommandQueue> command_queue = nil;
+  id<MTLSharedEvent> shared_event = nil;
+  // 提交序号在所有 GPU 提交点共享，必须单调且与 commit 顺序一致。
+  std::atomic<std::uint64_t> timeline_value{0};
   CVMetalTextureCacheRef cv_cache = nullptr;
   std::mutex pools_mutex;
   std::vector<PoolEntry> pools;
@@ -412,6 +420,34 @@ void* MetalGpuContext::native_device() const noexcept {
 
 void* MetalGpuContext::native_command_queue() const noexcept {
   return (__bridge void*)impl_->command_queue;
+}
+
+void* MetalGpuContext::native_shared_event() const noexcept {
+  return (__bridge void*)impl_->shared_event;
+}
+
+bool MetalGpuContext::timeline_available() const noexcept {
+  return impl_ != nullptr && impl_->shared_event != nil;
+}
+
+std::uint64_t MetalGpuContext::next_timeline_value() noexcept {
+  return impl_->timeline_value.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+bool MetalGpuContext::wait_cpu(core::FrameSync sync) {
+  if (sync.seq == 0 || !timeline_available()) {
+    return true;
+  }
+  @autoreleasepool {
+    id<MTLSharedEvent> event = impl_->shared_event;
+    // 分片等待：单次超时不代表失败，同时避免设备异常时永久挂死呈现线程。
+    for (int attempt = 0; attempt < 50; ++attempt) {
+      if ([event waitUntilSignaledValue:sync.seq timeoutMS:100]) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 const void* MetalGpuContext::plane_texture(const core::FrameRef& frame,

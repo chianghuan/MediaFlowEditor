@@ -36,7 +36,7 @@ core::Task<core::NodeOutputs> dissolve(OpContext& ctx, std::span<const core::Eva
       .pts = token.timeline_ts,
       .epoch = token.context.epoch,
   };
-  auto rendered = co_await ctx.renderer.render(req, token);
+  auto rendered = co_await ctx.renderer.compositor_renderer()->render(req, token);
   if (!rendered || !rendered.value().frame.valid()) {
     co_return core::NodeOutputs::failed(core::ExecError::execution_failed);
   }

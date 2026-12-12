@@ -78,7 +78,7 @@ Expected<RenderResult> render_layers(DesktopCpuRenderer& renderer,
   request.pts = std::chrono::milliseconds(33);
   VideoToken token;
   token.context.epoch = 1;
-  return mediaflow::core::sync_wait(renderer.render(request, token));
+  return mediaflow::core::sync_wait(renderer.compositor_renderer()->render(request, token));
 }
 
 const std::uint8_t* output_pixel(const RenderResult& result, std::size_t x, std::size_t y) {
@@ -218,7 +218,7 @@ TEST(DesktopGpuContext, NativeTextureImportIsUnsupported) {
 
 TEST(DesktopCpuRenderer, SourceOverRespectsLayerOrderAndOpacity) {
   DesktopCpuRenderer renderer;
-  ASSERT_TRUE(renderer.configure(make_renderer_config(1, 1)).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(make_renderer_config(1, 1)).ok());
 
   std::vector<RenderLayer> layers(2);
   layers[0].texture = make_solid_frame(renderer.context(), 1, 1, PixelFormat::bgra8,
@@ -235,7 +235,7 @@ TEST(DesktopCpuRenderer, SourceOverRespectsLayerOrderAndOpacity) {
 
 TEST(DesktopCpuRenderer, AddBlendAddsOpacityScaledColorAndSaturates) {
   DesktopCpuRenderer renderer;
-  ASSERT_TRUE(renderer.configure(make_renderer_config(1, 1)).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(make_renderer_config(1, 1)).ok());
 
   std::vector<RenderLayer> layers(2);
   layers[0].texture = make_solid_frame(renderer.context(), 1, 1, PixelFormat::bgra8,
@@ -252,7 +252,7 @@ TEST(DesktopCpuRenderer, AddBlendAddsOpacityScaledColorAndSaturates) {
 
 TEST(DesktopCpuRenderer, MultiplyBlendAppliesSourceColorAndOpacity) {
   DesktopCpuRenderer renderer;
-  ASSERT_TRUE(renderer.configure(make_renderer_config(1, 1)).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(make_renderer_config(1, 1)).ok());
 
   std::vector<RenderLayer> layers(2);
   layers[0].texture = make_solid_frame(renderer.context(), 1, 1, PixelFormat::bgra8,
@@ -269,7 +269,7 @@ TEST(DesktopCpuRenderer, MultiplyBlendAppliesSourceColorAndOpacity) {
 
 TEST(DesktopCpuRenderer, MatrixScaleAndTranslationUseNearestNeighbor) {
   DesktopCpuRenderer renderer;
-  ASSERT_TRUE(renderer.configure(make_renderer_config(4, 4)).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(make_renderer_config(4, 4)).ok());
 
   std::vector<RenderLayer> layers(1);
   layers[0].texture = make_solid_frame(renderer.context(), 1, 1, PixelFormat::bgra8,
@@ -289,7 +289,7 @@ TEST(DesktopCpuRenderer, MatrixScaleAndTranslationUseNearestNeighbor) {
 
 TEST(DesktopCpuRenderer, RgbaInputAndOutputConfigurationProduceBgra) {
   DesktopCpuRenderer renderer;
-  ASSERT_TRUE(renderer.configure(make_renderer_config(1, 1, PixelFormat::rgba8)).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(make_renderer_config(1, 1, PixelFormat::rgba8)).ok());
 
   std::vector<RenderLayer> layers(1);
   layers[0].texture = make_solid_frame(renderer.context(), 1, 1, PixelFormat::rgba8,
@@ -304,18 +304,18 @@ TEST(DesktopCpuRenderer, RgbaInputAndOutputConfigurationProduceBgra) {
 
 TEST(DesktopCpuRenderer, UnsupportedOutputFormatIsRejected) {
   DesktopCpuRenderer renderer;
-  EXPECT_EQ(renderer.configure(make_renderer_config(16, 16, PixelFormat::nv12)).error(),
+  EXPECT_EQ(renderer.compositor_renderer()->configure(make_renderer_config(16, 16, PixelFormat::nv12)).error(),
             ErrorCode::unsupported_format);
 
   RendererConfig native_output = make_renderer_config(16, 16);
   native_output.output.kind = TextureKind::native_texture;
-  EXPECT_EQ(renderer.configure(native_output).error(), ErrorCode::unsupported_format);
+  EXPECT_EQ(renderer.compositor_renderer()->configure(native_output).error(), ErrorCode::unsupported_format);
 }
 
 TEST(DesktopCpuRenderer, FullCoverSimdBgraAndPipBoundingBoxCompositeAccurately) {
   // 40x8：覆盖 1:1 满画布跳过清黑 + NEON(16px)/AVX2(8px) SIMD 直拷路径，以及画中画包围盒裁剪。
   DesktopCpuRenderer renderer;
-  ASSERT_TRUE(renderer.configure(make_renderer_config(40, 8, PixelFormat::bgra8)).ok());
+  ASSERT_TRUE(renderer.compositor_renderer()->configure(make_renderer_config(40, 8, PixelFormat::bgra8)).ok());
 
   std::vector<RenderLayer> layers(2);
   layers[0].texture =

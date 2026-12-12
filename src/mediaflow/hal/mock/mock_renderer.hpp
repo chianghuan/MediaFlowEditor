@@ -47,16 +47,20 @@ class MockGpuContext final : public IGpuContext {
   std::vector<Entry> pools_;
 };
 
-class MockRenderer final : public IRenderer {
+class MockRenderer final : public IRenderer, public ICompositorRenderer {
  public:
   explicit MockRenderer(std::chrono::nanoseconds fixed_latency = std::chrono::milliseconds(2));
 
+  // ---- hal::ICompositorRenderer ----------------------------------------
   RendererCapabilities query_capabilities() const noexcept override;
   core::Status configure(const RendererConfig& config) override;
   core::Task<core::Expected<RenderResult>> render(const RenderRequest& request,
                                                   const core::VideoToken& token) override;
   std::chrono::nanoseconds latency() const noexcept override;
+
+  // ---- hal::IRenderer --------------------------------------------------
   IGpuContext& context() noexcept override;
+  ICompositorRenderer* compositor_renderer() noexcept override { return this; }
 
   bool configured() const noexcept { return configured_; }
   std::size_t render_count() const noexcept { return calls_.size(); }

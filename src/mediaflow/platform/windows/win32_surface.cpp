@@ -122,6 +122,13 @@ core::Status DesktopVideoSurface::present(const core::VideoToken& /*token*/,
     return core::ErrorCode::shutting_down;
   }
 
+  // 上游合成是异步提交：呈现前必须等到该帧的 GPU 工作完成，否则会读到未写完的画面。
+  // CPU 渲染路径的帧序号恒为 0，wait_cpu 默认实现直接返回。
+  const core::FrameSync sync = frame.sync();
+  if (!sync.ready()) {
+    renderer().context().wait_cpu(sync);
+  }
+
   const auto [viewport_width, viewport_height] = window_.client_size();
   const editor::PresentRect rect =
       editor::fit_into(texture->width, texture->height, viewport_width, viewport_height);

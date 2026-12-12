@@ -74,46 +74,59 @@ class MediaFlowEditor::RendererProxy final : public hal::IRenderer {
     RendererProxy& owner_;
   };
 
-  RendererProxy() : context_proxy_(*this) {}
+  // 合成能力同样需要拦截：切换外部/内部渲染器时要重放缓存的输出配置。
+  class CompositorProxy final : public hal::ICompositorRenderer {
+   public:
+    explicit CompositorProxy(RendererProxy& owner) noexcept : owner_(owner) {}
+
+    hal::RendererCapabilities query_capabilities() const noexcept override {
+      return owner_.active().compositor_renderer()->query_capabilities();
+    }
+
+    Status configure(const hal::RendererConfig& config) override {
+      owner_.last_config_ = config;
+      owner_.has_config_ = true;
+      return owner_.active().compositor_renderer()->configure(config);
+    }
+
+    core::Task<Expected<hal::RenderResult>> render(const hal::RenderRequest& request,
+                                                   const core::VideoToken& token) override {
+      return owner_.active().compositor_renderer()->render(request, token);
+    }
+
+    std::chrono::nanoseconds latency() const noexcept override {
+      return owner_.active().compositor_renderer()->latency();
+    }
+
+   private:
+    RendererProxy& owner_;
+  };
+
+  RendererProxy() : context_proxy_(*this), compositor_proxy_(*this) {}
 
   void bind_external(hal::IRenderer* external) noexcept {
     external_ = external;
     // 切换目标渲染器时若已有缓存配置，立即同步配置以保证首次渲染即处于 configured 态。
     if (has_config_) {
-      static_cast<void>(active().configure(last_config_));
+      static_cast<void>(active().compositor_renderer()->configure(last_config_));
     }
   }
 
   void bind_internal() noexcept {
     external_ = nullptr;
     if (has_config_) {
-      static_cast<void>(internal_.configure(last_config_));
+      static_cast<void>(internal_.compositor_renderer()->configure(last_config_));
     }
   }
 
   void release_internal_resources() noexcept { internal_.release_resources(); }
 
-  hal::RendererCapabilities query_capabilities() const noexcept override {
-    return active().query_capabilities();
-  }
-
-  Status configure(const hal::RendererConfig& config) override {
-    last_config_ = config;
-    has_config_ = true;
-    return active().configure(config);
-  }
-
-  core::Task<Expected<hal::RenderResult>> render(const hal::RenderRequest& request,
-                                                 const core::VideoToken& token) override {
-    return active().render(request, token);
-  }
-
-  std::chrono::nanoseconds latency() const noexcept override { return active().latency(); }
-
   hal::IGpuContext& context() noexcept override { return context_proxy_; }
 
-  hal::IGpuColorProcessor* color_processor() noexcept override {
-    return active().color_processor();
+  hal::ICompositorRenderer* compositor_renderer() noexcept override { return &compositor_proxy_; }
+
+  hal::IColorConvertRenderer* color_convert_renderer() noexcept override {
+    return active().color_convert_renderer();
   }
 
  private:
@@ -133,6 +146,7 @@ class MediaFlowEditor::RendererProxy final : public hal::IRenderer {
   platform::common::DesktopCpuRenderer internal_;
   hal::IRenderer* external_ = nullptr;
   ContextProxy context_proxy_;
+  CompositorProxy compositor_proxy_;
   hal::RendererConfig last_config_{};
   bool has_config_ = false;
 };
@@ -387,7 +401,7 @@ Status MediaFlowEditor::detach_target() {
   if (target_ == EditorTarget::player) {
     preview_bookmark_playhead_ = player_->snapshot().playhead;
     has_preview_bookmark_ = true;
-    const bool gpu_graph = (renderer_proxy_->color_processor() != nullptr);
+    const bool gpu_graph = (renderer_proxy_->color_convert_renderer() != nullptr);
     const Status st = player_->shutdown(/*preserve_shared_graph=*/!gpu_graph);
     if (gpu_graph) {
       shared_graph_.reset();
